@@ -151,6 +151,7 @@ export interface AppBindings {
   };
   SHARED_NODE_WORKSPACE_SIGNER?: unknown;
   SHARED_PROFILES_DB?: D1Database;
+  TRANSLATION_DB?: D1Database;
   TRANSLATION_CACHE?: unknown;
   DPOP_REPLAY?: DurableObjectNamespace;
   [key: string]: unknown;

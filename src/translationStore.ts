@@ -1,4 +1,8 @@
+import type { D1Database } from "./cloudflare/types.ts";
 import type { AppConfig } from "./config.ts";
+import { D1TranslationStore } from "./translationD1Store.ts";
+
+export { D1TranslationStore } from "./translationD1Store.ts";
 
 export type TranslationType = "modrinth" | "curseforge";
 export type TranslationContentType = "text/markdown" | "text/html";
@@ -382,6 +386,16 @@ export class AzureTableTranslationStore implements TranslationStore {
 }
 
 const stores = new Map<string, AzureTableTranslationStore>();
+
+export function resolveTranslationStore(
+  env: (AppConfig & { TRANSLATION_DB?: D1Database }) | undefined,
+  fallbackConfig: () => AppConfig = () => env ?? {},
+): TranslationStore | undefined {
+  const db = env?.TRANSLATION_DB;
+  return typeof db?.prepare === "function"
+    ? new D1TranslationStore(db)
+    : getTranslationStore(fallbackConfig());
+}
 
 export function getTranslationStore(
   config: AppConfig,

@@ -7,7 +7,7 @@ import { runSharedHostingBillingScheduledSweep } from "../../src/sharedHostingSc
 import { runSharedNodeScheduledSweep } from "../../src/sharedNodeScheduling.ts";
 import { getTranslationEdgeCache } from "../../src/translationEdgeCache.ts";
 import { runTranslationScheduledSweep } from "../../src/translationScheduling.ts";
-import { getTranslationStore } from "../../src/translationStore.ts";
+import { resolveTranslationStore } from "../../src/translationStore.ts";
 import {
   createCloudflareApp,
   getCloudflareDb,
@@ -83,11 +83,11 @@ export default {
             );
           }
           if (
-            env.AZURE_TRANSLATION_TABLE_URL &&
+            (env.TRANSLATION_DB || env.AZURE_TRANSLATION_TABLE_URL) &&
             env.AGNES_API_KEYS
           ) {
             try {
-              const translationStore = getTranslationStore(env);
+              const translationStore = resolveTranslationStore(env);
               if (!translationStore) {
                 throw new Error("Translation store is not configured");
               }

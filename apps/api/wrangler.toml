@@ -31,6 +31,13 @@ binding = "SHARED_PROFILES_DB"
 database_name = "xmcl-shared-profiles"
 database_id = "ef6d2ec3-d1aa-4ed6-a346-ab0b4a7d6012"
 
+# Optional: create xmcl-translations and apply its migrations before enabling.
+# See scripts/TRANSLATIONS_D1.md for the import and cutover commands.
+# [[d1_databases]]
+# binding = "TRANSLATION_DB"
+# database_name = "xmcl-translations"
+# database_id = "<ID returned by wrangler d1 create>"
+
 # Secrets and optional bindings are configured per Worker. The API Worker owns
 # Mongo-backed routes, payment webhooks, and scheduled work.
 

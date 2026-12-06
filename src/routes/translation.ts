@@ -3,7 +3,8 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { getConfig } from "../config.ts";
 import {
-  getTranslationStore,
+  D1TranslationStore,
+  resolveTranslationStore,
   type TranslationKey,
   type TranslationStore,
   type TranslationType,
@@ -49,10 +50,11 @@ const staticInFlight = new Map<
 let staticCooldownUntil = 0;
 
 export function createTranslationRoutes(
-  resolveStore: StoreResolver = (c) => getTranslationStore(getConfig(c)),
+  resolveStore: StoreResolver = (c) =>
+    resolveTranslationStore(c.env, () => getConfig(c)),
   staticTranslationBase?: string,
   resolveEdgeCache: EdgeCacheResolver = (c) =>
-    getTranslationEdgeCache(c.env.TRANSLATION_CACHE),
+    getTranslationEdgeCache(c.env?.TRANSLATION_CACHE),
 ) {
   return new Hono<AppEnv>().get("/translation", async (c) => {
     const permit = acquireTranslationPermit(translationClientKey(c));
@@ -117,7 +119,7 @@ export function createTranslationRoutes(
           dynamic.content,
           dynamic.contentType,
           key.locale,
-          "azure-table",
+          store instanceof D1TranslationStore ? "cloudflare-d1" : "azure-table",
         );
       }
 
@@ -368,7 +370,7 @@ function translationResponse(
   content: string,
   contentType: "text/html" | "text/markdown",
   locale: string,
-  source: "cloudflare-kv" | "azure-table" | "static",
+  source: "cloudflare-kv" | "cloudflare-d1" | "azure-table" | "static",
 ) {
   return c.body(content, 200, {
     "content-language": locale,
