@@ -310,7 +310,7 @@ test("reports malformed backup lines, refuses ambiguous inputs, oversized rows, 
   await docs(backup, "coturn__ru_translation.ndjson", [{
     ...mod,
     _id: "valid",
-    content: "text",
+    content: "text\u2028line-sep\u2029para-sep",
   }]);
   await writeFile(sqlite, "existing db placeholder");
   await assert.rejects(exportTranslations(backup, output, { sqlite }), {

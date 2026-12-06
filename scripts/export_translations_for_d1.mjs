@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { closeSync, createReadStream, openSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { createGunzip } from "node:zlib";
@@ -225,22 +224,40 @@ async function* documents(path) {
   const gzip = path.endsWith(".gz");
   const stream = gzip ? source.pipe(createGunzip()) : source;
   if (gzip) source.on("error", (error) => stream.destroy(error));
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  // Split strictly on LF (\n) instead of readline, which also splits on
+  // Unicode line/paragraph separators (U+2028/U+2029) valid inside JSON strings.
+  const decoder = new TextDecoder("utf-8");
+  let remainder = "";
   let lineNumber = 0;
+  const parseLine = (raw) => {
+    lineNumber++;
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (!line.trim()) return undefined;
+    try {
+      return JSON.parse(line);
+    } catch (cause) {
+      throw new Error(`Invalid JSON in ${path}:${lineNumber}`, { cause });
+    }
+  };
   try {
-    for await (const line of lines) {
-      lineNumber++;
-      if (!line.trim()) continue;
-      let doc;
-      try {
-        doc = JSON.parse(line);
-      } catch (cause) {
-        throw new Error(`Invalid JSON in ${path}:${lineNumber}`, { cause });
+    for await (const chunk of stream) {
+      remainder += decoder.decode(chunk, { stream: true });
+      let start = 0;
+      let nl = remainder.indexOf("\n", start);
+      while (nl !== -1) {
+        const doc = parseLine(remainder.slice(start, nl));
+        if (doc !== undefined) yield doc;
+        start = nl + 1;
+        nl = remainder.indexOf("\n", start);
       }
-      yield doc;
+      if (start > 0) remainder = remainder.slice(start);
+    }
+    remainder += decoder.decode();
+    if (remainder.length > 0) {
+      const doc = parseLine(remainder);
+      if (doc !== undefined) yield doc;
     }
   } finally {
-    lines.close();
     stream.destroy();
     if (gzip) source.destroy();
   }
