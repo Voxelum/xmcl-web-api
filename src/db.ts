@@ -29,6 +29,10 @@ export interface MongoCollection {
   deleteOne(filter: Record<string, unknown>): Promise<unknown>;
   insertOne?(document: Record<string, unknown>): Promise<unknown>;
   countDocuments?(filter: Record<string, unknown>): Promise<number>;
+  find?(filter: Record<string, unknown>): {
+    sort?(spec: Record<string, 1 | -1>): { toArray(): Promise<any[]> };
+    toArray(): Promise<any[]>;
+  };
 }
 
 export interface Db {

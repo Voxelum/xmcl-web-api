@@ -26,6 +26,11 @@ custom_domain = true
 name = "DPOP_REPLAY"
 class_name = "DpopReplayObject"
 
+[[d1_databases]]
+binding = "SHARED_PROFILES_DB"
+database_name = "xmcl-shared-profiles"
+database_id = "ef6d2ec3-d1aa-4ed6-a346-ab0b4a7d6012"
+
 # Secrets and optional bindings are configured per Worker. The API Worker owns
 # Mongo-backed routes, payment webhooks, and scheduled work.
 

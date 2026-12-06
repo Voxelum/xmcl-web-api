@@ -3,6 +3,8 @@ import type { Context } from "hono";
 import { AccountError } from "../account.ts";
 import { handleAccountError, jsonBody } from "../accountHttp.ts";
 import { getAccountRuntime } from "../accountRuntime.ts";
+import type { D1Database } from "../cloudflare/types.ts";
+import type { MongoCollection } from "../db.ts";
 import type { AccountRuntimeResolver } from "../middleware/xmclAuth.ts";
 import { xmclAuth } from "../middleware/xmclAuth.ts";
 import type { AppEnv } from "../types.ts";
@@ -32,6 +34,17 @@ export interface SharedProfileRecord {
   updatedAt: string;
 }
 
+export interface SharedProfileSummaryRecord {
+  _id: string;
+  ownerAccountId: string;
+  name: string;
+  revision: number;
+  runtime: SharedProfileRuntime;
+  modCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface SharedProfileResponse {
   id: string;
   url: string;
@@ -43,10 +56,35 @@ export interface SharedProfileResponse {
   updatedAt: string;
 }
 
+export interface SharedProfileSummaryResponse {
+  id: string;
+  url: string;
+  name: string;
+  revision: number;
+  runtime: SharedProfileRuntime;
+  modCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SharedProfileListResponse {
+  profiles: SharedProfileSummaryResponse[];
+  limit: number;
+}
+
 export interface SharedProfileInput {
   name: string;
   runtime: SharedProfileRuntime;
   mods: SharedProfileModEntry[];
+}
+
+export interface SharedProfileStore {
+  getById(id: string): Promise<SharedProfileRecord | null>;
+  listByOwner(ownerAccountId: string): Promise<SharedProfileSummaryRecord[]>;
+  countByOwner(ownerAccountId: string): Promise<number>;
+  insert(record: SharedProfileRecord): Promise<void>;
+  replace(record: SharedProfileRecord): Promise<void>;
+  deleteById(id: string): Promise<void>;
 }
 
 export interface SharedProfileRouteOptions {
@@ -54,6 +92,7 @@ export interface SharedProfileRouteOptions {
   publicOrigin?: string;
   now?: () => string;
   generateId?: () => string;
+  store?: SharedProfileStore;
 }
 
 export const SHARED_PROFILES_COLLECTION = "shared_profiles";
@@ -69,6 +108,194 @@ const OPTIONAL_RUNTIME_KEYS = [
   "optifine",
   "labyMod",
 ] as const;
+
+interface D1ProfileRow {
+  id: string;
+  owner_account_id: string;
+  name: string;
+  revision: number;
+  runtime_json: string;
+  mods_json: string;
+  mod_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface D1ProfileSummaryRow {
+  id: string;
+  owner_account_id: string;
+  name: string;
+  revision: number;
+  runtime_json: string;
+  mod_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export class D1SharedProfileStore implements SharedProfileStore {
+  constructor(private readonly db: D1Database) {}
+
+  async getById(id: string): Promise<SharedProfileRecord | null> {
+    const row = await this.db
+      .prepare(
+        "SELECT id, owner_account_id, name, revision, runtime_json, mods_json, mod_count, created_at, updated_at FROM shared_profiles WHERE id = ?1",
+      )
+      .bind(id)
+      .first<D1ProfileRow>();
+    if (!row) return null;
+    return {
+      _id: row.id,
+      ownerAccountId: row.owner_account_id,
+      name: row.name,
+      revision: Number(row.revision),
+      runtime: JSON.parse(row.runtime_json) as SharedProfileRuntime,
+      mods: JSON.parse(row.mods_json) as SharedProfileModEntry[],
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  async listByOwner(
+    ownerAccountId: string,
+  ): Promise<SharedProfileSummaryRecord[]> {
+    const { results } = await this.db
+      .prepare(
+        "SELECT id, owner_account_id, name, revision, runtime_json, mod_count, created_at, updated_at FROM shared_profiles WHERE owner_account_id = ?1 ORDER BY updated_at DESC",
+      )
+      .bind(ownerAccountId)
+      .all<D1ProfileSummaryRow>();
+    return results.map((row) => ({
+      _id: row.id,
+      ownerAccountId: row.owner_account_id,
+      name: row.name,
+      revision: Number(row.revision),
+      runtime: JSON.parse(row.runtime_json) as SharedProfileRuntime,
+      modCount: Number(row.mod_count),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  async countByOwner(ownerAccountId: string): Promise<number> {
+    const row = await this.db
+      .prepare(
+        "SELECT COUNT(*) AS total FROM shared_profiles WHERE owner_account_id = ?1",
+      )
+      .bind(ownerAccountId)
+      .first<{ total: number }>();
+    return Number(row?.total ?? 0);
+  }
+
+  async insert(record: SharedProfileRecord): Promise<void> {
+    await this.db
+      .prepare(
+        "INSERT INTO shared_profiles (id, owner_account_id, name, revision, runtime_json, mods_json, mod_count, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+      )
+      .bind(
+        record._id,
+        record.ownerAccountId,
+        record.name,
+        record.revision,
+        JSON.stringify(record.runtime),
+        JSON.stringify(record.mods),
+        record.mods.length,
+        record.createdAt,
+        record.updatedAt,
+      )
+      .run();
+  }
+
+  async replace(record: SharedProfileRecord): Promise<void> {
+    await this.db
+      .prepare(
+        "UPDATE shared_profiles SET name = ?2, revision = ?3, runtime_json = ?4, mods_json = ?5, mod_count = ?6, updated_at = ?7 WHERE id = ?1",
+      )
+      .bind(
+        record._id,
+        record.name,
+        record.revision,
+        JSON.stringify(record.runtime),
+        JSON.stringify(record.mods),
+        record.mods.length,
+        record.updatedAt,
+      )
+      .run();
+  }
+
+  async deleteById(id: string): Promise<void> {
+    await this.db
+      .prepare("DELETE FROM shared_profiles WHERE id = ?1")
+      .bind(id)
+      .run();
+  }
+}
+
+export class MongoSharedProfileStore implements SharedProfileStore {
+  constructor(private readonly collection: MongoCollection) {}
+
+  async getById(id: string): Promise<SharedProfileRecord | null> {
+    const doc = await this.collection.findOne({ _id: id }) as
+      | SharedProfileRecord
+      | null
+      | undefined;
+    return doc ?? null;
+  }
+
+  async listByOwner(
+    ownerAccountId: string,
+  ): Promise<SharedProfileSummaryRecord[]> {
+    if (!this.collection.find) return [];
+    const cursor = this.collection.find({ ownerAccountId });
+    const docs = (cursor.sort
+      ? await cursor.sort({ updatedAt: -1 }).toArray()
+      : await cursor.toArray()) as SharedProfileRecord[];
+    return docs
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map((doc) => ({
+        _id: doc._id,
+        ownerAccountId: doc.ownerAccountId,
+        name: doc.name,
+        revision: doc.revision,
+        runtime: doc.runtime,
+        modCount: Array.isArray(doc.mods) ? doc.mods.length : 0,
+        createdAt: doc.createdAt,
+        updatedAt: doc.updatedAt,
+      }));
+  }
+
+  async countByOwner(ownerAccountId: string): Promise<number> {
+    if (this.collection.countDocuments) {
+      return await this.collection.countDocuments({ ownerAccountId });
+    }
+    const items = await this.listByOwner(ownerAccountId);
+    return items.length;
+  }
+
+  async insert(record: SharedProfileRecord): Promise<void> {
+    if (this.collection.insertOne) {
+      await this.collection.insertOne(
+        record as unknown as Record<string, unknown>,
+      );
+      return;
+    }
+    await this.collection.replaceOne(
+      { _id: record._id },
+      record as unknown as Record<string, unknown>,
+      { upsert: true },
+    );
+  }
+
+  async replace(record: SharedProfileRecord): Promise<void> {
+    await this.collection.replaceOne(
+      { _id: record._id },
+      record as unknown as Record<string, unknown>,
+    );
+  }
+
+  async deleteById(id: string): Promise<void> {
+    await this.collection.deleteOne({ _id: id });
+  }
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -278,6 +505,22 @@ function toPublicProfile(
   };
 }
 
+function toSummaryProfile(
+  record: SharedProfileSummaryRecord,
+  origin: string,
+): SharedProfileSummaryResponse {
+  return {
+    id: record._id,
+    url: `${origin}/p/${record._id}`,
+    name: record.name,
+    revision: record.revision,
+    runtime: record.runtime,
+    modCount: record.modCount,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
 function matchesIfNoneMatch(header: string | undefined, etag: string): boolean {
   if (!header) return false;
   return header.split(",").some((part) => {
@@ -292,6 +535,19 @@ function resolveOrigin(c: Context<AppEnv>, configuredOrigin?: string): string {
   return new URL(c.req.url).origin;
 }
 
+async function resolveStore(
+  c: Context<AppEnv>,
+  explicitStore?: SharedProfileStore,
+): Promise<SharedProfileStore> {
+  if (explicitStore) return explicitStore;
+  const d1 = c.env?.SHARED_PROFILES_DB;
+  if (d1 && typeof d1.prepare === "function") {
+    return new D1SharedProfileStore(d1);
+  }
+  const db = await c.var.getDb();
+  return new MongoSharedProfileStore(db.collection(SHARED_PROFILES_COLLECTION));
+}
+
 export function createSharedProfileRoutes(
   resolve: AccountRuntimeResolver = getAccountRuntime,
   options: SharedProfileRouteOptions = {},
@@ -301,18 +557,15 @@ export function createSharedProfileRoutes(
     DEFAULT_MAX_PROFILES_PER_ACCOUNT;
   const now = options.now ?? (() => new Date().toISOString());
   const generateId = options.generateId ?? generateShortId;
+  const requireReadAuth = xmclAuth(["account:read"], resolve);
   const requireWriteAuth = xmclAuth(["account:write"], resolve);
 
   app.onError(handleAccountError);
 
   const readProfileHandler = async (c: Context<AppEnv>) => {
     const id = assertValidProfileId(c.req.param("id"));
-    const db = await c.var.getDb();
-    const collection = db.collection(SHARED_PROFILES_COLLECTION);
-    const record = await collection.findOne({ _id: id }) as
-      | SharedProfileRecord
-      | null
-      | undefined;
+    const store = await resolveStore(c, options.store);
+    const record = await store.getById(id);
     if (!record) {
       throw new AccountError(
         404,
@@ -336,29 +589,36 @@ export function createSharedProfileRoutes(
   app.get("/p/:id", readProfileHandler);
   app.get("/v1/profiles/:id", readProfileHandler);
 
+  app.get("/v1/profiles", requireReadAuth, async (c) => {
+    const principal = c.get("xmclPrincipal")!;
+    const store = await resolveStore(c, options.store);
+    const rows = await store.listByOwner(principal.accountId);
+    const origin = resolveOrigin(c, options.publicOrigin);
+    const payload: SharedProfileListResponse = {
+      profiles: rows.map((row) => toSummaryProfile(row, origin)),
+      limit: maxProfilesPerAccount,
+    };
+    return c.json(payload, 200);
+  });
+
   app.post("/v1/profiles", requireWriteAuth, async (c) => {
     const principal = c.get("xmclPrincipal")!;
     const input = validateSharedProfileInput(await jsonBody(c));
-    const db = await c.var.getDb();
-    const collection = db.collection(SHARED_PROFILES_COLLECTION);
+    const store = await resolveStore(c, options.store);
 
-    if (collection.countDocuments) {
-      const existingCount = await collection.countDocuments({
-        ownerAccountId: principal.accountId,
-      });
-      if (existingCount >= maxProfilesPerAccount) {
-        throw new AccountError(
-          409,
-          "profile_limit_exceeded",
-          `Account cannot exceed ${maxProfilesPerAccount} shared profiles`,
-        );
-      }
+    const existingCount = await store.countByOwner(principal.accountId);
+    if (existingCount >= maxProfilesPerAccount) {
+      throw new AccountError(
+        409,
+        "profile_limit_exceeded",
+        `Account cannot exceed ${maxProfilesPerAccount} shared profiles`,
+      );
     }
 
     const timestamp = now();
     let id = generateId();
     for (let attempt = 0; attempt < 5; attempt++) {
-      const collision = await collection.findOne({ _id: id });
+      const collision = await store.getById(id);
       if (!collision) break;
       id = generateId();
     }
@@ -374,15 +634,7 @@ export function createSharedProfileRoutes(
       updatedAt: timestamp,
     };
 
-    if (collection.insertOne) {
-      await collection.insertOne(record as unknown as Record<string, unknown>);
-    } else {
-      await collection.replaceOne(
-        { _id: record._id },
-        record as unknown as Record<string, unknown>,
-        { upsert: true },
-      );
-    }
+    await store.insert(record);
 
     return c.json(
       toPublicProfile(record, resolveOrigin(c, options.publicOrigin)),
@@ -394,12 +646,8 @@ export function createSharedProfileRoutes(
     const principal = c.get("xmclPrincipal")!;
     const id = assertValidProfileId(c.req.param("id"));
     const input = validateSharedProfileInput(await jsonBody(c));
-    const db = await c.var.getDb();
-    const collection = db.collection(SHARED_PROFILES_COLLECTION);
-    const existing = await collection.findOne({ _id: id }) as
-      | SharedProfileRecord
-      | null
-      | undefined;
+    const store = await resolveStore(c, options.store);
+    const existing = await store.getById(id);
     if (!existing) {
       throw new AccountError(
         404,
@@ -426,10 +674,7 @@ export function createSharedProfileRoutes(
       updatedAt: now(),
     };
 
-    await collection.replaceOne(
-      { _id: id },
-      updated as unknown as Record<string, unknown>,
-    );
+    await store.replace(updated);
 
     return c.json(
       toPublicProfile(updated, resolveOrigin(c, options.publicOrigin)),
@@ -440,12 +685,8 @@ export function createSharedProfileRoutes(
   app.delete("/v1/profiles/:id", requireWriteAuth, async (c) => {
     const principal = c.get("xmclPrincipal")!;
     const id = assertValidProfileId(c.req.param("id"));
-    const db = await c.var.getDb();
-    const collection = db.collection(SHARED_PROFILES_COLLECTION);
-    const existing = await collection.findOne({ _id: id }) as
-      | SharedProfileRecord
-      | null
-      | undefined;
+    const store = await resolveStore(c, options.store);
+    const existing = await store.getById(id);
     if (!existing) {
       throw new AccountError(
         404,
@@ -461,7 +702,7 @@ export function createSharedProfileRoutes(
       );
     }
 
-    await collection.deleteOne({ _id: id });
+    await store.deleteById(id);
     return c.body(null, 204);
   });
 

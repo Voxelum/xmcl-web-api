@@ -39,7 +39,7 @@ import type {
   SharedModdedRuntimeService,
 } from "./sharedModdedRuntime.ts";
 import type { SharedWorldSeedService } from "./sharedWorldSeed.ts";
-import type { DurableObjectNamespace } from "./cloudflare/types.ts";
+import type { D1Database, DurableObjectNamespace } from "./cloudflare/types.ts";
 
 export interface MicrosoftMinecraftProfile {
   id: string;
@@ -150,6 +150,7 @@ export interface AppBindings {
     limit(options: { key: string }): Promise<{ success: boolean }>;
   };
   SHARED_NODE_WORKSPACE_SIGNER?: unknown;
+  SHARED_PROFILES_DB?: D1Database;
   TRANSLATION_CACHE?: unknown;
   DPOP_REPLAY?: DurableObjectNamespace;
   [key: string]: unknown;
