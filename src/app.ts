@@ -33,6 +33,7 @@ import sharedHosting from "./routes/sharedHosting.ts";
 import sharedHostingServices from "./routes/sharedHostingServices.ts";
 import sharedNodeTransport from "./routes/sharedNodeTransport.ts";
 import sharedModdedRuntime from "./routes/sharedModdedRuntime.ts";
+import sharedProfiles from "./routes/sharedProfiles.ts";
 import sharedWorldSeeds from "./routes/sharedWorldSeeds.ts";
 import chatCompletions from "./routes/chatCompletions.ts";
 import xmclPlus from "./routes/xmclPlus.ts";
@@ -112,6 +113,7 @@ export function createApp(
     app.route("/", databaseDownloads);
     app.route("/", prebuilds);
     app.route("/", backupStoragePolicy);
+    app.route("/", sharedProfiles);
   }
   if (signalingRoutes) {
     app.route("/", multiplayer);

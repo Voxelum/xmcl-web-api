@@ -28,6 +28,7 @@ export interface MongoCollection {
   ): Promise<unknown>;
   deleteOne(filter: Record<string, unknown>): Promise<unknown>;
   insertOne?(document: Record<string, unknown>): Promise<unknown>;
+  countDocuments?(filter: Record<string, unknown>): Promise<number>;
 }
 
 export interface Db {
