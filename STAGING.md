@@ -42,20 +42,18 @@ For staging-only runs, trigger `workflow_dispatch` with
    ```bash
    npm run deploy:workers:staging
    ```
-3. **Staging D1 databases**:
-   - **Translations (`TRANSLATION_DB`)**: already provisioned as
-     `xmcl-translations-staging` (`c9255318-dbed-451e-9da2-95e03f430eb1`) with
-     `apps/api/migrations/0002_translations.sql` applied and bound under
-     `[env.staging]` in `apps/api/wrangler.toml`.
-   - **Optional Shared Profiles (`SHARED_PROFILES_DB`)**: without a staging D1
-     binding, `sharedProfiles` automatically uses the isolated staging MongoDB
-     database (`coturn_staging`). To test D1 parity in staging:
-     ```bash
-     npx wrangler d1 create xmcl-shared-profiles-staging
-     npx wrangler d1 migrations apply xmcl-shared-profiles-staging --remote --config apps/api/wrangler.toml --env staging
-     ```
-     Then uncomment `[[env.staging.d1_databases]]` for `SHARED_PROFILES_DB` in
-     `apps/api/wrangler.toml` with the returned `database_id`.
+3. **Staging D1 databases (shared with production to reduce complexity)**:
+   - **`SHARED_PROFILES_DB`**: Staging shares `xmcl-shared-profiles`
+     (`ef6d2ec3-d1aa-4ed6-a346-ab0b4a7d6012`) with production.
+   - **`TRANSLATION_DB`**: Currently bound to `xmcl-translations-staging`
+     (`c9255318-dbed-451e-9da2-95e03f430eb1`) because production has not yet
+     created/cut over `xmcl-translations` D1. Once production creates and binds
+     its `TRANSLATION_DB` (`xmcl-translations`), point `[env.staging]` to that
+     same `database_id` (and optionally delete `xmcl-translations-staging`) so
+     both environments share one D1 database.
+   - Stateful/commercial data remains strictly isolated: MongoDB
+     (`coturn_staging` vs `coturn`), Durable Objects, Waffo (`test` vs `prod`),
+     and OAuth redirect policies.
 
 ### 2. GitHub Environments
 
@@ -108,5 +106,7 @@ Set via `npx wrangler secret put <NAME> --config apps/<app>/wrangler.toml --env 
   web callbacks automatically (`includeProductionDefaults: false`).
 - **Wrangler isolation check**: `node scripts/production-worker-config.mjs --validate-wrangler-isolation`
   runs in CI to prevent `[env.staging]` from referencing production domains,
-  production D1 IDs, production cross-script DOs (`xmcl-web-api`), production
-  rate-limit namespace `47001`, or the production `xmcl-translation` queue.
+  production cross-script DOs (`xmcl-web-api`), production rate-limit namespace
+  `47001`, or the production `xmcl-translation` queue. (Low-risk content D1
+  bindings `SHARED_PROFILES_DB` and `TRANSLATION_DB` are intentionally allowed
+  to be shared.)
