@@ -20,6 +20,9 @@ import type {
   ExecutionContext,
   ScheduledController,
 } from "../../src/cloudflare/types.ts";
+import {
+  enforceConfiguredRuntimeEnvironment,
+} from "../../src/runtimeEnvironment.ts";
 import { isRetiredServicePath } from "../../src/realtime.ts";
 import { MongoBillingStore } from "../../src/ledger.ts";
 import { XmclPlusService } from "../../src/xmclPlus.ts";
@@ -32,6 +35,13 @@ async function dispatchApiRequest(
   env: any,
   ctx: ExecutionContext,
 ) {
+  const envError = enforceConfiguredRuntimeEnvironment(env);
+  if (envError) {
+    return Response.json(
+      { error: envError, message: "Worker environment configuration is invalid" },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
+  }
   if (isRetiredServicePath(request)) {
     return new Response("This API path has been retired", { status: 410 });
   }
@@ -76,6 +86,10 @@ export default {
     ctx.waitUntil(
       (async () => {
         try {
+          const envError = enforceConfiguredRuntimeEnvironment(env);
+          if (envError) {
+            throw new Error(`Invalid runtime environment: ${envError}`);
+          }
           if (env.SERVER_CONTROL_SCHEDULED_WORK) {
             await runServerControlScheduledSweep(
               env.SERVER_CONTROL_SCHEDULED_WORK,

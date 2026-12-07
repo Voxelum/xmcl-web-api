@@ -15,13 +15,62 @@ on:
       - "package-lock.json"
       - "scripts/production-worker-config.mjs"
       - "scripts/production-worker-config.test.mjs"
+      - "scripts/smoke-workers.mjs"
+      - "scripts/smoke-workers.test.mjs"
       - ".github/workflows/main_xmcl-core-api.yml"
   workflow_dispatch:
+    inputs:
+      skip_production:
+        description: "Deploy and smoke-test staging only (do not promote to production)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: xmcl-web-api-workers-deploy
+  cancel-in-progress: false
 
 jobs:
-  deploy:
+  verify:
+    name: Verify build, isolation & tests
     runs-on: ubuntu-latest
-    environment: production
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install application dependencies
+        run: npm ci
+
+      - name: Type-check and dry-run Workers (production & staging)
+        run: npm run typecheck:workers
+
+      - name: Test Worker config, smoke harness & staging isolation
+        run: |
+          node --test scripts/production-worker-config.test.mjs scripts/smoke-workers.test.mjs
+          node scripts/production-worker-config.mjs --validate-wrangler-isolation
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Run Deno unit and route test suite
+        run: deno test --frozen --allow-env --allow-read src apps
+
+  deploy_staging:
+    name: Deploy Staging (3 subdomains) & Smoke Test
+    needs: verify
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: https://api-staging.xmcl.app
     permissions:
       contents: read
     env:
@@ -43,13 +92,69 @@ jobs:
           node-version: 22
 
       - name: Install application dependencies
-        run: npm ci --omit=optional
+        run: npm ci
 
-      - name: Type-check Workers
-        run: npm run typecheck:workers
+      - name: Require Cloudflare staging deployment credentials
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN is not configured for staging."
+            exit 1
+          fi
 
-      - name: Test production Worker configuration
-        run: node --test scripts/production-worker-config.test.mjs
+      - name: Synchronize API staging configuration
+        run: node scripts/production-worker-config.mjs --env=staging | npx wrangler secret bulk --config apps/api/wrangler.toml --env staging
+
+      - name: Synchronize AI staging database
+        run: node scripts/production-worker-config.mjs --env=staging --database-only | npx wrangler secret bulk --config apps/ai/wrangler.toml --env staging
+
+      - name: Synchronize signaling staging database
+        run: node scripts/production-worker-config.mjs --env=staging --database-only | npx wrangler secret bulk --config apps/signaling/wrangler.toml --env staging
+
+      - name: Verify API staging bindings
+        run: npx wrangler secret list --config apps/api/wrangler.toml --env staging | node scripts/production-worker-config.mjs --validate-bindings --surface=api
+
+      - name: Verify AI staging bindings
+        run: npx wrangler secret list --config apps/ai/wrangler.toml --env staging | node scripts/production-worker-config.mjs --validate-bindings --surface=ai
+
+      - name: Verify signaling staging bindings
+        run: npx wrangler secret list --config apps/signaling/wrangler.toml --env staging | node scripts/production-worker-config.mjs --validate-bindings --surface=signaling
+
+      - name: Deploy Staging Workers (api first so DPOP_REPLAY DO exists)
+        run: npm run deploy:workers:staging
+
+      - name: Smoke test 3 Staging subdomains
+        run: node scripts/smoke-workers.mjs --env=staging
+
+  deploy_production:
+    name: Promote to Production (requires Environment approval)
+    needs: deploy_staging
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_production) }}
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://api.xmcl.app
+    permissions:
+      contents: read
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      MONGODB_NAME: ${{ secrets.MONGODB_NAME }}
+      BILLING_CURRENCY: ${{ vars.BILLING_CURRENCY }}
+      BILLING_RATES_JSON: ${{ vars.BILLING_RATES_JSON }}
+      WAFFO_STORE_ID: ${{ vars.WAFFO_STORE_ID }}
+      WAFFO_PRODUCT_ID: ${{ vars.WAFFO_PRODUCT_ID }}
+      WAFFO_ENVIRONMENT: ${{ vars.WAFFO_ENVIRONMENT }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install application dependencies
+        run: npm ci
 
       - name: Require Cloudflare deployment credentials
         run: |
@@ -59,22 +164,25 @@ jobs:
           fi
 
       - name: Synchronize API production configuration
-        run: node scripts/production-worker-config.mjs | npx wrangler secret bulk --config apps/api/wrangler.toml
+        run: node scripts/production-worker-config.mjs --env=production | npx wrangler secret bulk --config apps/api/wrangler.toml --env ""
 
       - name: Synchronize AI production database
-        run: node scripts/production-worker-config.mjs --database-only | npx wrangler secret bulk --config apps/ai/wrangler.toml
+        run: node scripts/production-worker-config.mjs --env=production --database-only | npx wrangler secret bulk --config apps/ai/wrangler.toml --env ""
 
       - name: Synchronize signaling production database
-        run: node scripts/production-worker-config.mjs --database-only | npx wrangler secret bulk --config apps/signaling/wrangler.toml
+        run: node scripts/production-worker-config.mjs --env=production --database-only | npx wrangler secret bulk --config apps/signaling/wrangler.toml --env ""
 
       - name: Verify API production bindings
-        run: npx wrangler secret list --config apps/api/wrangler.toml | node scripts/production-worker-config.mjs --validate-bindings --surface=api
+        run: npx wrangler secret list --config apps/api/wrangler.toml --env "" | node scripts/production-worker-config.mjs --validate-bindings --surface=api
 
       - name: Verify AI production bindings
-        run: npx wrangler secret list --config apps/ai/wrangler.toml | node scripts/production-worker-config.mjs --validate-bindings --surface=ai
+        run: npx wrangler secret list --config apps/ai/wrangler.toml --env "" | node scripts/production-worker-config.mjs --validate-bindings --surface=ai
 
       - name: Verify signaling production bindings
-        run: npx wrangler secret list --config apps/signaling/wrangler.toml | node scripts/production-worker-config.mjs --validate-bindings --surface=signaling
+        run: npx wrangler secret list --config apps/signaling/wrangler.toml --env "" | node scripts/production-worker-config.mjs --validate-bindings --surface=signaling
 
-      - name: Deploy Workers
+      - name: Deploy Production Workers
         run: npm run deploy:workers
+
+      - name: Smoke test 3 Production subdomains
+        run: node scripts/smoke-workers.mjs --env=production

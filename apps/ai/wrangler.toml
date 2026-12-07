@@ -4,6 +4,9 @@ main = "worker.ts"
 compatibility_date = "2025-03-20"
 compatibility_flags = ["nodejs_compat_v2"]
 
+[vars]
+XMCL_DEPLOYMENT_ENVIRONMENT = "production"
+
 [observability]
 enabled = true
 head_sampling_rate = 1
@@ -23,3 +26,21 @@ custom_domain = true
 name = "DPOP_REPLAY"
 class_name = "DpopReplayObject"
 script_name = "xmcl-web-api"
+
+# ---------------------------------------------------------------------------
+# Staging environment (`xmcl-web-ai-staging` -> https://ai-staging.xmcl.app)
+# ---------------------------------------------------------------------------
+[env.staging]
+name = "xmcl-web-ai-staging"
+
+[env.staging.vars]
+XMCL_DEPLOYMENT_ENVIRONMENT = "staging"
+
+[[env.staging.routes]]
+pattern = "ai-staging.xmcl.app"
+custom_domain = true
+
+[[env.staging.durable_objects.bindings]]
+name = "DPOP_REPLAY"
+class_name = "DpopReplayObject"
+script_name = "xmcl-web-api-staging"

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   productionDatabaseConfig,
@@ -6,8 +7,11 @@ import {
   REQUIRED_AI_BINDINGS,
   REQUIRED_API_BINDINGS,
   REQUIRED_SIGNALING_BINDINGS,
+  stagingDatabaseConfig,
+  stagingWorkerConfig,
   validateApiBindingNames,
   validateWorkerBindingNames,
+  validateWranglerStagingIsolation,
 } from "./production-worker-config.mjs";
 
 test("normalizes required billing configuration", () => {
@@ -25,7 +29,7 @@ test("normalizes required billing configuration", () => {
   );
 });
 
-test("requires the production database for every Worker", () => {
+test("requires the production database for every production Worker", () => {
   assert.deepEqual(
     productionDatabaseConfig({ MONGODB_NAME: " coturn " }),
     { MONGODB_NAME: "coturn" },
@@ -37,6 +41,44 @@ test("requires the production database for every Worker", () => {
   assert.throws(
     () => productionDatabaseConfig({ MONGODB_NAME: "coturn_staging" }),
     /must be coturn/,
+  );
+});
+
+test("enforces staging database and Waffo test isolation", () => {
+  assert.deepEqual(
+    stagingDatabaseConfig({ MONGODB_NAME: " coturn_staging " }),
+    { MONGODB_NAME: "coturn_staging" },
+  );
+  assert.throws(
+    () => stagingDatabaseConfig({ MONGODB_NAME: "coturn" }),
+    /must include "staging"/,
+  );
+  assert.throws(
+    () =>
+      stagingWorkerConfig({
+        MONGODB_NAME: "coturn_staging",
+        BILLING_CURRENCY: "USD",
+        BILLING_RATES_JSON: "[]",
+        WAFFO_STORE_ID: "store",
+        WAFFO_ENVIRONMENT: "prod",
+      }),
+    /staging WAFFO_ENVIRONMENT must be test/,
+  );
+  assert.deepEqual(
+    stagingWorkerConfig({
+      MONGODB_NAME: "coturn_staging",
+      BILLING_CURRENCY: "USD",
+      BILLING_RATES_JSON: "[]",
+      WAFFO_STORE_ID: "store",
+      WAFFO_ENVIRONMENT: "test",
+    }),
+    {
+      MONGODB_NAME: "coturn_staging",
+      BILLING_CURRENCY: "USD",
+      BILLING_RATES_JSON: "[]",
+      WAFFO_STORE_ID: "store",
+      WAFFO_ENVIRONMENT: "test",
+    },
   );
 });
 
@@ -69,7 +111,7 @@ test("rejects missing or malformed billing configuration", () => {
   );
 });
 
-test("requires the Waffo store and environment together", () => {
+test("requires the Waffo store and prod environment together in production", () => {
   const billing = {
     MONGODB_NAME: "coturn",
     BILLING_CURRENCY: "USD",
@@ -82,6 +124,15 @@ test("requires the Waffo store and environment together", () => {
         WAFFO_STORE_ID: "store",
       }),
     /WAFFO_ENVIRONMENT/,
+  );
+  assert.throws(
+    () =>
+      productionWorkerConfig({
+        ...billing,
+        WAFFO_STORE_ID: "store",
+        WAFFO_ENVIRONMENT: "test",
+      }),
+    /production WAFFO_ENVIRONMENT must be prod/,
   );
   assert.deepEqual(
     productionWorkerConfig({
@@ -140,5 +191,33 @@ test("verifies required bindings after synchronization", () => {
         "signaling",
       ),
     /CLOUDFLARE_ANALYTICS_API_TOKEN/,
+  );
+});
+
+test("repo wrangler configs keep staging strictly isolated from production", () => {
+  const configs = {
+    api: readFileSync("apps/api/wrangler.toml", "utf8"),
+    ai: readFileSync("apps/ai/wrangler.toml", "utf8"),
+    signaling: readFileSync("apps/signaling/wrangler.toml", "utf8"),
+  };
+  assert.doesNotThrow(() => validateWranglerStagingIsolation(configs));
+  assert.throws(
+    () =>
+      validateWranglerStagingIsolation({
+        ...configs,
+        ai: configs.ai.replace(
+          'script_name = "xmcl-web-api-staging"',
+          'script_name = "xmcl-web-api"',
+        ),
+      }),
+    /DPOP_REPLAY must point to xmcl-web-api-staging/,
+  );
+  assert.throws(
+    () =>
+      validateWranglerStagingIsolation({
+        ...configs,
+        api: `${configs.api}\ndatabase_id = "ef6d2ec3-d1aa-4ed6-a346-ab0b4a7d6012"\n`,
+      }),
+    /production SHARED_PROFILES_DB/,
   );
 });

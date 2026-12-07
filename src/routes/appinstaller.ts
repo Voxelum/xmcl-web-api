@@ -9,10 +9,10 @@ import type { AppEnv } from "../types.ts";
 const PUBLISHER =
   "CN=SignPath Foundation, O=SignPath Foundation, L=Lewes, S=Delaware, C=US";
 
-const MANIFEST_URI = "https://api.xmcl.app/appinstaller";
-
 // Generates the AppInstaller manifest for the latest stable launcher release.
 export default new Hono<AppEnv>().get("/appinstaller", async (c) => {
+  const origin = new URL(c.req.url).origin;
+  const manifestUri = `${origin}/appinstaller`;
   const latest = await getLatest(false, null, null, getConfig(c).GITHUB_PAT, {
     gte,
     lt,
@@ -24,13 +24,13 @@ export default new Hono<AppEnv>().get("/appinstaller", async (c) => {
 <AppInstaller
     xmlns="http://schemas.microsoft.com/appx/appinstaller/2018"
     Version="${version}.0"
-    Uri="${MANIFEST_URI}" >
+    Uri="${manifestUri}" >
     <MainPackage
         Name="XMCL"
         Publisher="${PUBLISHER}"
         Version="${version}.0"
         ProcessorArchitecture="x64"
-        Uri="https://api.xmcl.app/appx?version=${version}" />
+        Uri="${origin}/appx?version=${version}" />
     <UpdateSettings>
     </UpdateSettings>
 </AppInstaller>`;

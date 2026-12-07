@@ -4,6 +4,9 @@ main = "worker.ts"
 compatibility_date = "2025-03-20"
 compatibility_flags = ["nodejs_compat_v2"]
 
+[vars]
+XMCL_DEPLOYMENT_ENVIRONMENT = "production"
+
 [observability]
 enabled = true
 head_sampling_rate = 1
@@ -45,3 +48,42 @@ database_id = "ef6d2ec3-d1aa-4ed6-a346-ab0b4a7d6012"
 queue = "xmcl-translation"
 max_batch_size = 1
 max_retries = 3
+
+# ---------------------------------------------------------------------------
+# Staging environment (`xmcl-web-api-staging` -> https://api-staging.xmcl.app)
+# ---------------------------------------------------------------------------
+# Intentionally omits the production `xmcl-translation` queue consumer and
+# high-frequency crons so staging never competes with production workloads.
+[env.staging]
+name = "xmcl-web-api-staging"
+
+[env.staging.vars]
+XMCL_DEPLOYMENT_ENVIRONMENT = "staging"
+XMCL_OAUTH_REDIRECT_URIS = "https://staging.xmcl.app/oauth/callback,https://xmcl-page-staging.pages.dev/oauth/callback,https://staging.xmcl-page.pages.dev/oauth/callback"
+
+[env.staging.triggers]
+crons = []
+
+[env.staging.queues]
+consumers = []
+
+[[env.staging.routes]]
+pattern = "api-staging.xmcl.app"
+custom_domain = true
+
+[[env.staging.durable_objects.bindings]]
+name = "DPOP_REPLAY"
+class_name = "DpopReplayObject"
+
+[[env.staging.migrations]]
+tag = "v1-dpop-replay"
+new_sqlite_classes = ["DpopReplayObject"]
+
+# Optional staging D1 database for Shared Profiles:
+# Create with `npx wrangler d1 create xmcl-shared-profiles-staging`, then
+# uncomment and set the returned database_id below (without it, Shared Profiles
+# automatically falls back to the isolated staging MongoDB database).
+# [[env.staging.d1_databases]]
+# binding = "SHARED_PROFILES_DB"
+# database_name = "xmcl-shared-profiles-staging"
+# database_id = "<ID returned by wrangler d1 create xmcl-shared-profiles-staging>"

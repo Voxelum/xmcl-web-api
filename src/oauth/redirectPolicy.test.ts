@@ -54,3 +54,19 @@ Deno.test("OAuth redirect policy allows only exact configured HTTPS web callback
     true,
   );
 });
+
+Deno.test("OAuth redirect policy omits production defaults when disabled for staging", () => {
+  const stagingCallback = "https://staging.xmcl.app/oauth/callback";
+  const policy = createOAuthRedirectPolicy([stagingCallback], {
+    includeProductionDefaults: false,
+  });
+
+  assert.deepEqual(policy.declaredRedirectUris, [stagingCallback]);
+  assert.equal(policy.allows(stagingCallback), true);
+  assert.equal(policy.allows("https://xmcl.app/oauth/callback"), false);
+  assert.equal(policy.allows("https://www.xmcl.app/oauth/callback"), false);
+  assert.equal(
+    policy.allows("http://127.0.0.1:25555/commercial-auth"),
+    true,
+  );
+});
