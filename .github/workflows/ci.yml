@@ -1,0 +1,41 @@
+name: CI — XMCL Web API
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install application dependencies
+        run: npm ci
+
+      - name: Type-check and dry-run Workers (production & staging)
+        run: npm run typecheck:workers
+
+      - name: Validate Worker config & staging isolation
+        run: |
+          node --test scripts/*.test.mjs
+          node scripts/production-worker-config.mjs --validate-wrangler-isolation
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Run Deno unit and route test suite
+        run: deno test --frozen --allow-env --allow-read src apps

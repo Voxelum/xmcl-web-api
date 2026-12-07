@@ -52,3 +52,32 @@ async function routeIndex(worker: WorkerEntrypoint) {
   assert.equal(response.status, 200);
   return await response.json() as string[];
 }
+Deno.test("Cloudflare entrypoints enforce XMCL_DEPLOYMENT_ENVIRONMENT guardrails", async () => {
+  const workers = [apiWorker, aiWorker, signalingWorker];
+
+  for (const worker of workers) {
+    const misconfigured = await worker.fetch(
+      new Request("https://worker.test/"),
+      {
+        XMCL_DEPLOYMENT_ENVIRONMENT: "staging",
+        MONGODB_NAME: "coturn",
+      },
+      context,
+    );
+    assert.equal(misconfigured.status, 503);
+    assert.deepEqual(await misconfigured.json(), {
+      error: "staging_database_required",
+      message: "Worker environment configuration is invalid",
+    });
+
+    const validStaging = await worker.fetch(
+      new Request("https://worker.test/"),
+      {
+        XMCL_DEPLOYMENT_ENVIRONMENT: "staging",
+        MONGODB_NAME: "coturn_staging",
+      },
+      context,
+    );
+    assert.equal(validStaging.status, 200);
+  }
+});

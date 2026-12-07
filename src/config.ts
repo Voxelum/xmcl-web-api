@@ -18,6 +18,8 @@ export interface AppConfig {
   CLOUDFLARE_ANALYTICS_API_TOKEN?: string;
   CURSEFORGE_KEY?: string;
   TURNS?: string;
+  /** Explicit deployment environment guardrail (`staging` or `production`). */
+  XMCL_DEPLOYMENT_ENVIRONMENT?: "staging" | "production";
   MONGO_CONNECION_STRING?: string;
   MONGODB_NAME?: string;
   /**

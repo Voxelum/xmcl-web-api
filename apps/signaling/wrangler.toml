@@ -5,6 +5,7 @@ compatibility_date = "2025-03-20"
 compatibility_flags = ["nodejs_compat_v2"]
 
 [vars]
+XMCL_DEPLOYMENT_ENVIRONMENT = "production"
 CLOUDFLARE_ACCOUNT_ID = "7af57e4bbecec7133ccf33d2b530b4b5"
 
 [triggers]
@@ -62,3 +63,41 @@ new_sqlite_classes = ["SignalingRoom"]
 tag = "v5"
 new_sqlite_classes = ["MultiplayerRoomObject"]
 deleted_classes = ["MultiplayerRoom", "SignalingRoom"]
+
+# ---------------------------------------------------------------------------
+# Staging environment (`xmcl-web-signaling-staging` -> https://signaling-staging.xmcl.app)
+# ---------------------------------------------------------------------------
+[env.staging]
+name = "xmcl-web-signaling-staging"
+
+[env.staging.vars]
+XMCL_DEPLOYMENT_ENVIRONMENT = "staging"
+CLOUDFLARE_ACCOUNT_ID = "7af57e4bbecec7133ccf33d2b530b4b5"
+
+[env.staging.triggers]
+crons = ["*/5 * * * *"]
+
+[[env.staging.routes]]
+pattern = "signaling-staging.xmcl.app"
+custom_domain = true
+
+[[env.staging.durable_objects.bindings]]
+name = "DPOP_REPLAY"
+class_name = "DpopReplayObject"
+script_name = "xmcl-web-api-staging"
+
+[[env.staging.durable_objects.bindings]]
+name = "MULTIPLAYER_ROOMS"
+class_name = "MultiplayerRoomObject"
+
+[[env.staging.ratelimits]]
+name = "MULTIPLAYER_TELEMETRY_RATE_LIMITER"
+namespace_id = "47002"
+
+  [env.staging.ratelimits.simple]
+  limit = 120
+  period = 60
+
+[[env.staging.migrations]]
+tag = "v1-staging"
+new_sqlite_classes = ["MultiplayerRoomObject"]

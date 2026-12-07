@@ -49,7 +49,13 @@ async function connect(config: AppConfig): Promise<Db> {
     socketTimeoutMS: DB_CONNECT_TIMEOUT_MS,
   });
   await withConnectionTimeout(client.connect());
-  const database = client.db(config.MONGODB_NAME || "coturn");
+  const configuredName = config.MONGODB_NAME?.trim();
+  if (config.XMCL_DEPLOYMENT_ENVIRONMENT && !configuredName) {
+    throw new Error(
+      `MONGODB_NAME is required when XMCL_DEPLOYMENT_ENVIRONMENT=${config.XMCL_DEPLOYMENT_ENVIRONMENT}`,
+    );
+  }
+  const database = client.db(configuredName || "coturn");
   return {
     collection(name: string): MongoCollection {
       return database.collection(name) as unknown as MongoCollection;

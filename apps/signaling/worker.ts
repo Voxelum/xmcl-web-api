@@ -11,6 +11,9 @@ import type {
 import { MongoBillingStore } from "../../src/ledger.ts";
 import { matchMultiplayerUpgrade } from "../../src/realtime.ts";
 import {
+  enforceConfiguredRuntimeEnvironment,
+} from "../../src/runtimeEnvironment.ts";
+import {
   runTurnMeteringSweep,
   TurnCredentialMeter,
 } from "../../src/turnMetering.ts";
@@ -22,6 +25,13 @@ async function dispatchSignalingRequest(
   env: any,
   ctx: ExecutionContext,
 ) {
+  const envError = enforceConfiguredRuntimeEnvironment(env);
+  if (envError) {
+    return Response.json(
+      { error: envError, message: "Worker environment configuration is invalid" },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
+  }
   const roomId = matchMultiplayerUpgrade(request);
   if (roomId !== undefined) {
     const internalUrl = new URL(request.url);
@@ -46,6 +56,10 @@ export default {
     ctx: ExecutionContext,
   ): void {
     ctx.waitUntil((async () => {
+      const envError = enforceConfiguredRuntimeEnvironment(env);
+      if (envError) {
+        throw new Error(`Invalid runtime environment: ${envError}`);
+      }
       if (
         !env.CLOUDFLARE_ACCOUNT_ID ||
         !env.CLOUDFLARE_ANALYTICS_API_TOKEN
