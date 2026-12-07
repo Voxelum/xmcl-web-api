@@ -1,9 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 const ACCOUNT_ID = "7af57e4bbecec7133ccf33d2b530b4b5";
 const STAGING_API_HOST = "api-staging.xmcl.app";
 const LEGACY_STAGING_SERVICE = "xmcl-web-api-shared-sgp-staging";
+const STAGING_TRANSLATIONS_D1_NAME = "xmcl-translations-staging";
 const ALLOWED_STAGING_SERVICES = new Set([
   "xmcl-web-api-staging",
   "xmcl-web-ai-staging",
@@ -35,6 +37,57 @@ async function cfRequest(token, path, init = {}) {
     throw new Error(`Cloudflare API ${init.method ?? "GET"} ${path} failed (${res.status}): ${detail}`);
   }
   return body.result;
+}
+
+/**
+ * Ensures the isolated staging D1 database `xmcl-translations-staging` exists
+ * and has the `0002_translations.sql` schema applied (idempotent). Never
+ * touches any production D1 database.
+ */
+async function ensureStagingTranslationsD1(token) {
+  const existing = await cfRequest(
+    token,
+    `/d1/database?name=${encodeURIComponent(STAGING_TRANSLATIONS_D1_NAME)}`,
+  );
+  let db = Array.isArray(existing)
+    ? existing.find((item) => item.name === STAGING_TRANSLATIONS_D1_NAME)
+    : undefined;
+
+  if (!db) {
+    console.log(`[bootstrap] Creating staging D1 database "${STAGING_TRANSLATIONS_D1_NAME}"...`);
+    db = await cfRequest(token, "/d1/database", {
+      method: "POST",
+      body: JSON.stringify({ name: STAGING_TRANSLATIONS_D1_NAME }),
+    });
+    console.log(`[bootstrap] Created staging D1 database: name=${db.name} uuid=${db.uuid}`);
+  } else {
+    console.log(`[bootstrap] Reusing existing staging D1 database: name=${db.name} uuid=${db.uuid}`);
+  }
+
+  const migrationSql = readFileSync("apps/api/migrations/0002_translations.sql", "utf8");
+  console.log(`[bootstrap] Applying apps/api/migrations/0002_translations.sql to ${db.name} (${db.uuid})...`);
+  await cfRequest(token, `/d1/database/${encodeURIComponent(db.uuid)}/query`, {
+    method: "POST",
+    body: JSON.stringify({ sql: migrationSql }),
+  });
+
+  // Verify table exists via sqlite_master
+  const check = await cfRequest(
+    token,
+    `/d1/database/${encodeURIComponent(db.uuid)}/query`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        sql: "SELECT name FROM sqlite_master WHERE type='table' AND name='translations';",
+      }),
+    },
+  );
+  const rows = check?.[0]?.results ?? [];
+  if (!rows.some((row) => row.name === "translations")) {
+    throw new Error(`Migration verification failed: translations table missing in ${db.uuid}`);
+  }
+  console.log(`[bootstrap] Verified translations table in ${db.name} (database_id=${db.uuid}).`);
+  return db;
 }
 
 /**
@@ -133,6 +186,13 @@ async function waitForDnsAndTls(hosts, maxAttempts = 20, intervalMs = 6000) {
 
 async function main() {
   const token = requiredEnv("CLOUDFLARE_API_TOKEN");
+
+  if (process.argv.includes("--ensure-translations-d1-only")) {
+    const db = await ensureStagingTranslationsD1(token);
+    console.log(`STAGING_TRANSLATIONS_D1_ID=${db.uuid}`);
+    return;
+  }
+
   const mongoUri = requiredEnv("MONGO_CONNECION_STRING");
   const mongoDbName = requiredEnv("MONGODB_NAME");
   if (!mongoDbName.toLowerCase().includes("staging") || mongoDbName.toLowerCase() === "coturn") {
@@ -146,6 +206,9 @@ async function main() {
   }
   const waffoStoreId = requiredEnv("WAFFO_STORE_ID");
   const waffoProductId = process.env.WAFFO_PRODUCT_ID?.trim();
+
+  // 0. Ensure isolated staging translations D1 exists with migration 0002 applied.
+  await ensureStagingTranslationsD1(token);
 
   // 1. Detach api-staging.xmcl.app from legacy MOT staging Worker if needed.
   await detachLegacyApiStagingDomain(token);
