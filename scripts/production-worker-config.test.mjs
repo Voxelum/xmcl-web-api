@@ -220,4 +220,15 @@ test("repo wrangler configs keep staging strictly isolated from production", () 
       }),
     /production SHARED_PROFILES_DB/,
   );
+  assert.throws(
+    () =>
+      validateWranglerStagingIsolation({
+        ...configs,
+        api: configs.api.replace(
+          'database_name = "xmcl-translations-staging"',
+          'database_name = "xmcl-translations"',
+        ),
+      }),
+    /production xmcl-translations/,
+  );
 });

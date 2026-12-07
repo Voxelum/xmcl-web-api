@@ -79,6 +79,11 @@ class_name = "DpopReplayObject"
 tag = "v1-dpop-replay"
 new_sqlite_classes = ["DpopReplayObject"]
 
+[[env.staging.d1_databases]]
+binding = "TRANSLATION_DB"
+database_name = "xmcl-translations-staging"
+database_id = "c9255318-dbed-451e-9da2-95e03f430eb1"
+
 # Optional staging D1 database for Shared Profiles:
 # Create with `npx wrangler d1 create xmcl-shared-profiles-staging`, then
 # uncomment and set the returned database_id below (without it, Shared Profiles

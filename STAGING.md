@@ -42,16 +42,20 @@ For staging-only runs, trigger `workflow_dispatch` with
    ```bash
    npm run deploy:workers:staging
    ```
-3. **Optional dedicated D1 for Shared Profiles in staging**:
-   Without a staging D1 binding, `sharedProfiles` automatically uses the
-   isolated staging MongoDB database (`coturn_staging`). To test D1 parity in
-   staging:
-   ```bash
-   npx wrangler d1 create xmcl-shared-profiles-staging
-   npx wrangler d1 migrations apply xmcl-shared-profiles-staging --remote --config apps/api/wrangler.toml --env staging
-   ```
-   Then uncomment `[[env.staging.d1_databases]]` in `apps/api/wrangler.toml`
-   with the returned `database_id`.
+3. **Staging D1 databases**:
+   - **Translations (`TRANSLATION_DB`)**: already provisioned as
+     `xmcl-translations-staging` (`c9255318-dbed-451e-9da2-95e03f430eb1`) with
+     `apps/api/migrations/0002_translations.sql` applied and bound under
+     `[env.staging]` in `apps/api/wrangler.toml`.
+   - **Optional Shared Profiles (`SHARED_PROFILES_DB`)**: without a staging D1
+     binding, `sharedProfiles` automatically uses the isolated staging MongoDB
+     database (`coturn_staging`). To test D1 parity in staging:
+     ```bash
+     npx wrangler d1 create xmcl-shared-profiles-staging
+     npx wrangler d1 migrations apply xmcl-shared-profiles-staging --remote --config apps/api/wrangler.toml --env staging
+     ```
+     Then uncomment `[[env.staging.d1_databases]]` for `SHARED_PROFILES_DB` in
+     `apps/api/wrangler.toml` with the returned `database_id`.
 
 ### 2. GitHub Environments
 

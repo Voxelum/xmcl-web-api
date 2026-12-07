@@ -234,6 +234,16 @@ export function validateWranglerStagingIsolation(configs) {
   );
   assertNotContains(
     apiStaging,
+    'database_name = "xmcl-translations"',
+    "api staging must not reference production xmcl-translations D1 database",
+  );
+  assertContains(
+    apiStaging,
+    'database_name = "xmcl-translations-staging"',
+    "api staging must bind isolated xmcl-translations-staging D1 database",
+  );
+  assertNotContains(
+    apiStaging,
     'queue = "xmcl-translation"',
     "api staging must not consume production xmcl-translation queue",
   );
