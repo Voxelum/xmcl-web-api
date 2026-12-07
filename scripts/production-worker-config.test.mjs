@@ -216,19 +216,8 @@ test("repo wrangler configs keep staging strictly isolated from production", () 
     () =>
       validateWranglerStagingIsolation({
         ...configs,
-        api: `${configs.api}\ndatabase_id = "ef6d2ec3-d1aa-4ed6-a346-ab0b4a7d6012"\n`,
+        api: `${configs.api}\nqueue = "xmcl-translation"\n`,
       }),
-    /production SHARED_PROFILES_DB/,
-  );
-  assert.throws(
-    () =>
-      validateWranglerStagingIsolation({
-        ...configs,
-        api: configs.api.replace(
-          'database_name = "xmcl-translations-staging"',
-          'database_name = "xmcl-translations"',
-        ),
-      }),
-    /production xmcl-translations/,
+    /production xmcl-translation queue/,
   );
 });

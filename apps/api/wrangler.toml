@@ -79,16 +79,16 @@ class_name = "DpopReplayObject"
 tag = "v1-dpop-replay"
 new_sqlite_classes = ["DpopReplayObject"]
 
+# Intentionally shared with production to keep staging simple:
+# Shared Profiles and Translations D1 are low-risk content stores, while
+# MongoDB (`coturn_staging`), Durable Objects, Waffo (`test`), and OAuth remain
+# strictly isolated.
+[[env.staging.d1_databases]]
+binding = "SHARED_PROFILES_DB"
+database_name = "xmcl-shared-profiles"
+database_id = "ef6d2ec3-d1aa-4ed6-a346-ab0b4a7d6012"
+
 [[env.staging.d1_databases]]
 binding = "TRANSLATION_DB"
 database_name = "xmcl-translations-staging"
 database_id = "c9255318-dbed-451e-9da2-95e03f430eb1"
-
-# Optional staging D1 database for Shared Profiles:
-# Create with `npx wrangler d1 create xmcl-shared-profiles-staging`, then
-# uncomment and set the returned database_id below (without it, Shared Profiles
-# automatically falls back to the isolated staging MongoDB database).
-# [[env.staging.d1_databases]]
-# binding = "SHARED_PROFILES_DB"
-# database_name = "xmcl-shared-profiles-staging"
-# database_id = "<ID returned by wrangler d1 create xmcl-shared-profiles-staging>"

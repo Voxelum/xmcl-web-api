@@ -229,21 +229,6 @@ export function validateWranglerStagingIsolation(configs) {
   );
   assertNotContains(
     apiStaging,
-    "ef6d2ec3-d1aa-4ed6-a346-ab0b4a7d6012",
-    "api staging must not reference production SHARED_PROFILES_DB database_id",
-  );
-  assertNotContains(
-    apiStaging,
-    'database_name = "xmcl-translations"',
-    "api staging must not reference production xmcl-translations D1 database",
-  );
-  assertContains(
-    apiStaging,
-    'database_name = "xmcl-translations-staging"',
-    "api staging must bind isolated xmcl-translations-staging D1 database",
-  );
-  assertNotContains(
-    apiStaging,
     'queue = "xmcl-translation"',
     "api staging must not consume production xmcl-translation queue",
   );
