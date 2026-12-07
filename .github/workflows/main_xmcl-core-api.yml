@@ -24,6 +24,10 @@ on:
         description: "Deploy and smoke-test staging only (do not promote to production)"
         type: boolean
         default: false
+      bootstrap_staging:
+        description: "One-time staging bootstrap: detach legacy api-staging domain, deploy 3 staging Workers, sync DB/random keys, and skip production"
+        type: boolean
+        default: false
 
 concurrency:
   group: xmcl-web-api-workers-deploy
@@ -64,9 +68,48 @@ jobs:
       - name: Run Deno unit and route test suite
         run: deno test --frozen --allow-env --allow-read src apps
 
+  bootstrap_staging:
+    name: One-Time Staging Bootstrap (3 subdomains)
+    needs: verify
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap_staging }}
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: https://api-staging.xmcl.app
+    permissions:
+      contents: read
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      MONGO_CONNECION_STRING: ${{ secrets.MONGO_CONNECION_STRING }}
+      MONGODB_NAME: ${{ secrets.MONGODB_NAME }}
+      BILLING_CURRENCY: ${{ vars.BILLING_CURRENCY }}
+      BILLING_RATES_JSON: ${{ vars.BILLING_RATES_JSON }}
+      WAFFO_STORE_ID: ${{ vars.WAFFO_STORE_ID }}
+      WAFFO_PRODUCT_ID: ${{ vars.WAFFO_PRODUCT_ID }}
+      WAFFO_ENVIRONMENT: ${{ vars.WAFFO_ENVIRONMENT }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install application dependencies
+        run: npm ci
+
+      - name: Bootstrap 3 Staging Workers, domains, DB & random keys
+        run: node scripts/bootstrap-staging.mjs
+
+      - name: Smoke test 3 Staging subdomains
+        run: node scripts/smoke-workers.mjs --env=staging
+
   deploy_staging:
     name: Deploy Staging (3 subdomains) & Smoke Test
     needs: verify
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.bootstrap_staging) }}
     runs-on: ubuntu-latest
     environment:
       name: staging
@@ -128,7 +171,7 @@ jobs:
   deploy_production:
     name: Promote to Production (requires Environment approval)
     needs: deploy_staging
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_production) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.skip_production || inputs.bootstrap_staging)) }}
     runs-on: ubuntu-latest
     environment:
       name: production
