@@ -13,12 +13,43 @@ const DEFAULT_ENDPOINTS = {
   },
 };
 
-export async function runSmokeSuite(endpoints, fetchImpl = fetch) {
+async function fetchWithRetry(
+  fetchImpl,
+  url,
+  init,
+  { attempts = 5, retryDelayMs = 2000 } = {},
+) {
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const res = await fetchImpl(url, init);
+      // Newly deployed Workers / updated secrets / Custom Domains can briefly
+      // return 503 during Cloudflare edge propagation.
+      if (res.status !== 503 || attempt === attempts) {
+        return res;
+      }
+    } catch (error) {
+      lastError = error;
+      if (attempt === attempts) throw error;
+    }
+    if (retryDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
+  }
+  throw lastError;
+}
+
+export async function runSmokeSuite(
+  endpoints,
+  fetchImpl = fetch,
+  retryOptions = { attempts: 1, retryDelayMs: 0 },
+) {
   const results = [];
+  const request = (url, init) => fetchWithRetry(fetchImpl, url, init, retryOptions);
 
   // 1. API surface: GET /, HEAD / (DPoP clock Date header), GET /flights
   {
-    const res = await fetchImpl(`${endpoints.api}/`);
+    const res = await request(`${endpoints.api}/`);
     assert.equal(res.status, 200, `API GET / expected 200, got ${res.status}`);
     const routes = await res.json();
     assert.ok(Array.isArray(routes), "API GET / must return route array");
@@ -38,7 +69,7 @@ export async function runSmokeSuite(endpoints, fetchImpl = fetch) {
   }
 
   {
-    const res = await fetchImpl(`${endpoints.api}/`, { method: "HEAD" });
+    const res = await request(`${endpoints.api}/`, { method: "HEAD" });
     assert.equal(
       res.status,
       200,
@@ -53,7 +84,7 @@ export async function runSmokeSuite(endpoints, fetchImpl = fetch) {
   }
 
   {
-    const res = await fetchImpl(`${endpoints.api}/flights`);
+    const res = await request(`${endpoints.api}/flights`);
     assert.equal(
       res.status,
       200,
@@ -65,7 +96,7 @@ export async function runSmokeSuite(endpoints, fetchImpl = fetch) {
   }
 
   {
-    const res = await fetchImpl(`${endpoints.api}/v1/account`);
+    const res = await request(`${endpoints.api}/v1/account`);
     assert.equal(
       res.status,
       401,
@@ -76,7 +107,7 @@ export async function runSmokeSuite(endpoints, fetchImpl = fetch) {
 
   // 2. AI surface: GET /, POST /v1/chat/completions unauthenticated -> 401
   {
-    const res = await fetchImpl(`${endpoints.ai}/`);
+    const res = await request(`${endpoints.ai}/`);
     assert.equal(res.status, 200, `AI GET / expected 200, got ${res.status}`);
     const routes = await res.json();
     assert.ok(Array.isArray(routes), "AI GET / must return route array");
@@ -92,7 +123,7 @@ export async function runSmokeSuite(endpoints, fetchImpl = fetch) {
   }
 
   {
-    const res = await fetchImpl(`${endpoints.ai}/v1/chat/completions`, {
+    const res = await request(`${endpoints.ai}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ messages: [] }),
@@ -107,7 +138,7 @@ export async function runSmokeSuite(endpoints, fetchImpl = fetch) {
 
   // 3. Signaling surface: GET /, POST /v1/multiplayer/rooms unauthenticated -> 401
   {
-    const res = await fetchImpl(`${endpoints.signaling}/`);
+    const res = await request(`${endpoints.signaling}/`);
     assert.equal(
       res.status,
       200,
@@ -134,7 +165,7 @@ export async function runSmokeSuite(endpoints, fetchImpl = fetch) {
   }
 
   {
-    const res = await fetchImpl(`${endpoints.signaling}/v1/multiplayer/rooms`, {
+    const res = await request(`${endpoints.signaling}/v1/multiplayer/rooms`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
@@ -164,7 +195,10 @@ async function main() {
     ai: process.env.SMOKE_AI_URL || defaults.ai,
     signaling: process.env.SMOKE_SIGNALING_URL || defaults.signaling,
   };
-  const results = await runSmokeSuite(endpoints);
+  const results = await runSmokeSuite(endpoints, fetch, {
+    attempts: 6,
+    retryDelayMs: 3000,
+  });
   for (const line of results) {
     console.log(`[smoke:${envName}] ${line}`);
   }
