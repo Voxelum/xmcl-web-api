@@ -29,10 +29,6 @@ on:
         type: boolean
         default: false
 
-concurrency:
-  group: xmcl-web-api-workers-deploy
-  cancel-in-progress: false
-
 jobs:
   verify:
     name: Verify build, isolation & tests
@@ -73,6 +69,9 @@ jobs:
     needs: verify
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap_staging }}
     runs-on: ubuntu-latest
+    concurrency:
+      group: xmcl-web-api-workers-deploy-staging
+      cancel-in-progress: false
     environment:
       name: staging
       url: https://api-staging.xmcl.app
@@ -111,6 +110,9 @@ jobs:
     needs: verify
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.bootstrap_staging) }}
     runs-on: ubuntu-latest
+    concurrency:
+      group: xmcl-web-api-workers-deploy-staging
+      cancel-in-progress: false
     environment:
       name: staging
       url: https://api-staging.xmcl.app
@@ -173,6 +175,9 @@ jobs:
     needs: deploy_staging
     if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.skip_production || inputs.bootstrap_staging)) }}
     runs-on: ubuntu-latest
+    concurrency:
+      group: xmcl-web-api-workers-deploy-production
+      cancel-in-progress: false
     environment:
       name: production
       url: https://api.xmcl.app
