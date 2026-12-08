@@ -26,10 +26,13 @@ export type AgentSessionContext =
   | { releaseContext: string }
   | { shaderLangContext: string };
 
+export type AiProviderName = "agnes" | "deepseek" | "cloudflare";
+
 export interface LauncherAgentRequestContext {
   promptVersion: 1;
   agentType: LauncherAgentType;
   locale: string;
+  provider?: AiProviderName;
   documents?: AgentDocumentMetadata[];
   sessionContext?: AgentSessionContext;
 }
@@ -73,6 +76,16 @@ export function parseLauncherAgentRequestContext(
   const documents = parseDocuments(value.documents);
   if (value.documents !== undefined && !documents) return undefined;
 
+  let provider: AiProviderName | undefined;
+  if (value.provider !== undefined) {
+    if (
+      value.provider !== "agnes" &&
+      value.provider !== "deepseek" &&
+      value.provider !== "cloudflare"
+    ) return undefined;
+    provider = value.provider;
+  }
+
   let sessionContext: AgentSessionContext | undefined;
   if (agentType === "launcher") {
     sessionContext = parseLauncherSessionContext(value.sessionContext);
@@ -98,6 +111,7 @@ export function parseLauncherAgentRequestContext(
     promptVersion: LAUNCHER_AGENT_PROMPT_VERSION,
     agentType,
     locale: value.locale,
+    ...(provider ? { provider } : {}),
     documents,
     sessionContext,
   };

@@ -399,9 +399,23 @@ Deno.test("chat completions falls back from Agnes to DeepSeek", async () => {
   );
 
   const response = await routed.request({
+    xmcl: {
+      promptVersion: 1,
+      agentType: "launcher",
+      locale: "en-US",
+      provider: "agnes",
+      sessionContext: {
+        instancePath: "/instances/default",
+        instanceName: "Default",
+        runtime: { minecraft: "1.21.4" },
+        page: "home",
+      },
+    },
     messages: [{ role: "user", content: "hello" }],
   });
   assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-xmcl-ai-provider"), "deepseek");
+  assert.equal(response.headers.get("x-xmcl-ai-model"), "deepseek-v4-flash");
   assert.deepEqual(calls.map((call) => call.model), [
     "agnes-3.5-flash",
     "deepseek-v4-flash",

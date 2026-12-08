@@ -44,6 +44,18 @@ export interface AppConfig {
   DEEPSEEK_DEFAULT_MODEL?: string;
   /** Default model when a chat-completions request omits `model`. */
   AGNES_DEFAULT_MODEL?: string;
+  /** Cloudflare Workers AI model used by the chat-completions proxy (e.g. minimax/m4). */
+  CLOUDFLARE_AI_DEFAULT_MODEL?: string;
+  /** Optional Cloudflare API token for REST fallback when Workers AI binding is absent. */
+  CLOUDFLARE_AI_API_TOKEN?: string;
+  /**
+   * Optional comma-separated list of account IDs or identity emails/displayNames
+   * (e.g. `cijhn@hotmail.com`) for staging developer/admin access:
+   * - grants unlimited AI access without a paid subscription;
+   * - restricts real Cloudflare TURN credentials exclusively to listed accounts
+   *   (preventing test-mode Waffo subscribers from consuming paid TURN).
+   */
+  XMCL_STAGING_ALLOWLIST_ACCOUNTS?: string;
   XMCL_SESSION_SECRET?: string;
   /** New signing key during a zero-downtime session-key rotation. */
   XMCL_SESSION_SECRET_PRIMARY?: string;

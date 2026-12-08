@@ -140,11 +140,20 @@ export interface AppVariables {
   modpackDeploymentWorkerStaging?: WorkerDeploymentGateway;
 }
 
+export interface CloudflareAiBinding {
+  run(
+    model: string,
+    input: Record<string, unknown>,
+    options?: { returnRawResponse?: boolean },
+  ): Promise<unknown>;
+}
+
 /**
  * Cloudflare resource bindings. Secret/text vars are read through hono/adapter
  * `env(c)` and typed in `AppConfig`, so they are intentionally loose here.
  */
 export interface AppBindings {
+  AI?: CloudflareAiBinding;
   MULTIPLAYER_ROOMS?: unknown;
   MULTIPLAYER_TELEMETRY_RATE_LIMITER?: {
     limit(options: { key: string }): Promise<{ success: boolean }>;
