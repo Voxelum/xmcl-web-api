@@ -2,7 +2,7 @@ import type { CloudflareAiBinding } from "./types.ts";
 
 export const AGNES_CHAT_COMPLETIONS_URL =
   "https://apihub.agnes-ai.com/v1/chat/completions";
-export const DEFAULT_AGNES_MODEL = "agnes-2.5-flash";
+export const DEFAULT_AGNES_MODEL = "agnes-3.5-flash";
 export const DEEPSEEK_CHAT_COMPLETIONS_URL =
   "https://api.deepseek.com/v1/chat/completions";
 export const DEFAULT_DEEPSEEK_MODEL = "deepseek-v4-flash";
@@ -460,7 +460,12 @@ export class AiProviderClient {
       const hasMore = i < order.length - 1;
       try {
         const response = await entry.call(body, signal);
-        if (response.status !== 429 && response.status < 500) {
+        const shouldFallback = response.status === 401 ||
+          response.status === 402 ||
+          response.status === 403 ||
+          response.status === 429 ||
+          response.status >= 500;
+        if (!shouldFallback) {
           await lastResponse?.response.body?.cancel().catch(() => {});
           return { provider: entry.name, model: entry.model, response };
         }

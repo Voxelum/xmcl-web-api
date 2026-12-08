@@ -151,13 +151,13 @@ Deno.test("AI provider falls back to DeepSeek and replaces the model", async () 
   );
 
   const response = await client.chatCompletions(
-    JSON.stringify({ model: "agnes-2.5-flash", messages: [] }),
+    JSON.stringify({ model: "agnes-3.5-flash", messages: [] }),
     undefined,
     "agnes",
   );
   assert.equal(response.status, 200);
   assert.deepEqual(calls, [
-    { url: AGNES_CHAT_COMPLETIONS_URL, model: "agnes-2.5-flash" },
+    { url: AGNES_CHAT_COMPLETIONS_URL, model: "agnes-3.5-flash" },
     { url: DEEPSEEK_CHAT_COMPLETIONS_URL, model: "deepseek-v4-flash" },
   ]);
 });

@@ -206,7 +206,7 @@ Deno.test("Launcher envelope reaches mocked Agnes with a server-owned prompt and
     },
   });
   assert.equal(response.status, 200);
-  assert.equal(upstreamBody?.model, "agnes-2.5-flash");
+  assert.equal(upstreamBody?.model, "agnes-3.5-flash");
   assert.equal(upstreamBody?.max_tokens, 8192);
   assert.equal(upstreamBody?.xmcl, undefined);
   const messages = upstreamBody?.messages as Array<Record<string, unknown>>;
@@ -243,7 +243,7 @@ Deno.test("chat completions retries a 429 with the next key", async () => {
   });
 
   const response = await request({
-    model: "agnes-2.5-flash",
+    model: "agnes-3.5-flash",
     messages: [{ role: "user", content: "hello" }],
   });
   assert.equal(response.status, 200);
@@ -297,7 +297,7 @@ Deno.test("chat completions falls back from Agnes to DeepSeek", async () => {
   assert.equal(response.headers.get("x-xmcl-ai-provider"), "deepseek");
   assert.equal(response.headers.get("x-xmcl-ai-model"), "deepseek-v4-flash");
   assert.deepEqual(calls.map((call) => call.model), [
-    "agnes-2.5-flash",
+    "agnes-3.5-flash",
     "deepseek-v4-flash",
   ]);
   assert.deepEqual(routed.settlements[0]?.usage, {
