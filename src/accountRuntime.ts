@@ -7,7 +7,7 @@ import { createDiscordOAuth } from "./oauth/discord.ts";
 import { createGoogleOAuth } from "./oauth/google.ts";
 import { createMicrosoftOAuth } from "./oauth/microsoft.ts";
 import { createModrinthOAuth } from "./oauth/modrinth.ts";
-import { createOAuthRedirectPolicy } from "./oauth/redirectPolicy.ts";
+import { createOAuthRedirectPolicy, type OAuthRedirectPolicy } from "./oauth/redirectPolicy.ts";
 import type { OAuthRegistry } from "./oauth/types.ts";
 import {
   AccessTokenVerifier,
@@ -20,6 +20,7 @@ export interface AccountRuntime {
   sessions: SessionService;
   merges: AccountMergeService;
   oauth: OAuthRegistry;
+  redirectPolicy?: OAuthRedirectPolicy;
 }
 
 function configuredSessionSecrets(config: AppConfig) {
@@ -105,5 +106,6 @@ export async function getAccountRuntime(
     ),
     merges: new AccountMergeService(repository),
     oauth,
+    redirectPolicy,
   };
 }
