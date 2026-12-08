@@ -111,3 +111,49 @@ Deno.test("launcher prompt rejects unsupported versions and malformed context", 
     undefined,
   );
 });
+
+Deno.test("launcher prompt renders new 4-tool capabilities, v:* resources, skills, and shader-lang role", () => {
+  const context = parseLauncherAgentRequestContext({
+    promptVersion: 1,
+    agentType: "launcher",
+    locale: "zh-CN",
+    documents: [
+      { id: "shaderpack-enable", description: "Install and enable shader packs" },
+    ],
+    sessionContext: {
+      instancePath: "/instances/main",
+      instanceName: "Main",
+      runtime: { minecraft: "1.21.4", fabricLoader: "0.16.10" },
+      page: "home",
+    },
+  });
+  assert(context);
+  const prompt = buildLauncherAgentSystemPrompt(context, [
+    "read",
+    "write",
+    "search",
+    "invoke_tool",
+  ]);
+  assert(prompt.includes("### Core Tools"));
+  assert(prompt.includes("### Virtual Resources (`v:*`)"));
+  assert(prompt.includes("<available_skills>"));
+  assert(
+    prompt.includes(
+      '<skill id="shaderpack-enable">Install and enable shader packs</skill>',
+    ),
+  );
+  assert(prompt.includes("### Staged Installs & Artifacts"));
+
+  const shaderCtx = parseLauncherAgentRequestContext({
+    promptVersion: 1,
+    agentType: "shader-lang",
+    locale: "zh-CN",
+    sessionContext: { shaderLangContext: "Shader: BSL, Target: zh_cn" },
+  });
+  assert(shaderCtx);
+  const shaderPrompt = buildLauncherAgentSystemPrompt(shaderCtx, [
+    "submit_translations",
+  ]);
+  assert(shaderPrompt.includes("XMCL shader pack localization editor"));
+  assert(shaderPrompt.includes("Shader: BSL, Target: zh_cn"));
+});
