@@ -71,6 +71,7 @@ test("enforces staging database and Waffo test isolation", () => {
       BILLING_RATES_JSON: "[]",
       WAFFO_STORE_ID: "store",
       WAFFO_ENVIRONMENT: "test",
+      GITHUB_PAT: " ghp_staging_token ",
     }),
     {
       MONGODB_NAME: "coturn_staging",
@@ -78,6 +79,7 @@ test("enforces staging database and Waffo test isolation", () => {
       BILLING_RATES_JSON: "[]",
       WAFFO_STORE_ID: "store",
       WAFFO_ENVIRONMENT: "test",
+      GITHUB_PAT: "ghp_staging_token",
     },
   );
 });
