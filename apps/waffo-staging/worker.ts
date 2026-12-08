@@ -217,6 +217,12 @@ export class MotStagingReplay {
   }
 }
 
+export class AlertCooldownObject {
+  fetch(): Response {
+    return new Response("Not Found", { status: 404 });
+  }
+}
+
 export default {
   async fetch(
     request: Request,
