@@ -143,6 +143,10 @@ Deno.test("launcher prompt renders new 4-tool capabilities, v:* resources, skill
     ),
   );
   assert(prompt.includes("### Staged Installs & Artifacts"));
+  assert(prompt.includes("`crash-reports`"));
+  assert(prompt.includes("background tasks (`task_status`, `task_cancel`)"));
+  assert(prompt.includes("Background task tools (`install_apply`, `runtime_install`, `import_modpack`, `launch`)"));
+  assert(!prompt.includes("vfs_rollback"));
 
   const shaderCtx = parseLauncherAgentRequestContext({
     promptVersion: 1,
