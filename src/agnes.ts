@@ -460,7 +460,12 @@ export class AiProviderClient {
       const hasMore = i < order.length - 1;
       try {
         const response = await entry.call(body, signal);
-        if (response.status !== 429 && response.status < 500) {
+        const shouldFallback = response.status === 401 ||
+          response.status === 402 ||
+          response.status === 403 ||
+          response.status === 429 ||
+          response.status >= 500;
+        if (!shouldFallback) {
           await lastResponse?.response.body?.cancel().catch(() => {});
           return { provider: entry.name, model: entry.model, response };
         }

@@ -363,7 +363,7 @@ Deno.test("chat completions retries a 429 with the next key", async () => {
   });
 
   const response = await request({
-    model: "agnes-2.5-flash",
+    model: "agnes-3.5-flash",
     messages: [{ role: "user", content: "hello" }],
   });
   assert.equal(response.status, 200);
