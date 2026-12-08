@@ -152,10 +152,70 @@ Deno.test("AI provider falls back to DeepSeek and replaces the model", async () 
 
   const response = await client.chatCompletions(
     JSON.stringify({ model: "agnes-2.5-flash", messages: [] }),
+    undefined,
+    "agnes",
   );
   assert.equal(response.status, 200);
   assert.deepEqual(calls, [
     { url: AGNES_CHAT_COMPLETIONS_URL, model: "agnes-2.5-flash" },
     { url: DEEPSEEK_CHAT_COMPLETIONS_URL, model: "deepseek-v4-flash" },
   ]);
+});
+Deno.test("AI provider supports Cloudflare AI, override, random dispatch, and 3-way fallback", async () => {
+  const attempts: string[] = [];
+  const client = new AiProviderClient({
+    agnesKeys: ["agnes-key"],
+    deepSeekKeys: ["deepseek-key"],
+    cloudflare: {
+      binding: {
+        run: (model, input) => {
+          attempts.push(`cloudflare:${model}:${String(input.stream)}`);
+          return Promise.resolve(
+            new Response(
+              'data: {"id":"cf_1","choices":[{"delta":{"content":"ok"}}]}\n\n' +
+                'data: {"id":"cf_1","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n' +
+                "data: [DONE]\n\n",
+              {
+                status: 200,
+                headers: { "content-type": "text/event-stream; charset=utf-8" },
+              },
+            ),
+          );
+        },
+      },
+      model: "minimax/m3.1-flash",
+    },
+    fetcher: (input) => {
+      const url = String(input);
+      if (url.includes("agnes-ai.com")) {
+        attempts.push("agnes");
+        return Promise.resolve(new Response("down", { status: 503 }));
+      }
+      attempts.push("deepseek");
+      return Promise.resolve(new Response("rate limited", { status: 429 }));
+    },
+    random: () => 0,
+  });
+
+  // Override to agnes -> fails 503 -> falls back to remaining providers -> succeeds on cloudflare
+  const result = await client.chatCompletionsWithMeta(
+    JSON.stringify({ messages: [{ role: "user", content: "hi" }], stream: true }),
+    undefined,
+    "agnes",
+  );
+  assert.equal(result.provider, "cloudflare");
+  assert.equal(result.model, "minimax/m3.1-flash");
+  assert.equal(result.response.status, 200);
+  assert.equal(attempts[0], "agnes");
+  assert.equal(attempts.at(-1), "cloudflare:minimax/m3.1-flash:true");
+
+  // Override directly to cloudflare
+  attempts.length = 0;
+  const direct = await client.chatCompletionsWithMeta(
+    JSON.stringify({ messages: [{ role: "user", content: "hi" }], stream: true }),
+    undefined,
+    "cloudflare",
+  );
+  assert.equal(direct.provider, "cloudflare");
+  assert.deepEqual(attempts, ["cloudflare:minimax/m3.1-flash:true"]);
 });
