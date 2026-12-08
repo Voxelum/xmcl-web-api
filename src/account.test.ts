@@ -803,3 +803,118 @@ Deno.test("provider declarations gate launcher availability and declare verifica
     "User.Read",
   ]);
 });
+
+Deno.test("staging OAuth authorize routes reject production web callbacks while allowing staging and launcher callbacks", async () => {
+  const stagingCallback = "https://staging.xmcl.app/oauth/callback";
+  const repository = new MemoryAccountRepository();
+  const accounts = new AccountService(repository);
+  const sessions = new SessionService(repository, secret);
+  const redirectPolicy = createOAuthRedirectPolicy([stagingCallback], {
+    includeProductionDefaults: false,
+  });
+  const declarations = (
+    ["microsoft", "modrinth", "google", "discord"] as const
+  ).map((provider) =>
+    new FixtureOAuth({
+      provider,
+      issuer: `https://${provider}.fixture.invalid`,
+      authorizationEndpoint: "https://fixture.invalid/authorize",
+      tokenEndpoint: "https://fixture.invalid/token",
+      userInfoEndpoint: "https://fixture.invalid/me",
+      clientId: `${provider}-fixture-client`,
+      audience: `${provider}-fixture-client`,
+      subjectClaim: "id",
+      scopes: ["openid"],
+      redirectUris: [...redirectPolicy.declaredRedirectUris],
+      credentialVerification: "provider_userinfo",
+      launcherAvailable: provider === "microsoft" || provider === "modrinth",
+    })
+  );
+  const runtime: AccountRuntime = {
+    accounts,
+    sessions,
+    merges: new AccountMergeService(repository),
+    oauth: {
+      microsoft: declarations[0],
+      modrinth: declarations[1],
+      google: declarations[2],
+      discord: declarations[3],
+    },
+    redirectPolicy,
+  };
+  const resolve = () => Promise.resolve(runtime);
+  const app = new Hono<AppEnv>();
+  app.route("/", createSessionRoutes(resolve));
+  app.route("/", createAccountRoutes(resolve));
+
+  const codeChallenge = await sha256("staging-redirect-policy-verifier");
+
+  // Production web callbacks must be rejected on both sign-in and account-link routes.
+  for (
+    const prodCallback of [
+      "https://xmcl.app/oauth/callback",
+      "https://www.xmcl.app/oauth/callback",
+    ]
+  ) {
+    const signInRejected = await app.request(
+      `/v1/auth/modrinth/authorize?redirectUri=${
+        encodeURIComponent(prodCallback)
+      }&state=staging-prod-reject&codeChallenge=${codeChallenge}`,
+    );
+    assert.equal(signInRejected.status, 422, prodCallback);
+    assert.equal((await signInRejected.json()).error, "invalid_oauth_request");
+  }
+
+  // Staging web callback and launcher loopback callback remain allowed.
+  for (
+    const allowedCallback of [
+      stagingCallback,
+      "http://127.0.0.1:25555/commercial-auth",
+    ]
+  ) {
+    const signInAllowed = await app.request(
+      `/v1/auth/modrinth/authorize?redirectUri=${
+        encodeURIComponent(allowedCallback)
+      }&state=staging-allowed&codeChallenge=${codeChallenge}`,
+    );
+    assert.equal(signInAllowed.status, 200, allowedCallback);
+  }
+
+  // Same enforcement on POST /v1/account/identities/:provider/authorize
+  const signedIn = await (await launcher(app, "microsoft", "staging-link"))
+    .json();
+  const linkRejected = await app.request(
+    "/v1/account/identities/discord/authorize",
+    {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${signedIn.session.accessToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        redirectUri: "https://xmcl.app/oauth/callback",
+        state: "staging-link-reject",
+        codeChallenge,
+      }),
+    },
+  );
+  assert.equal(linkRejected.status, 422);
+  assert.equal((await linkRejected.json()).error, "invalid_oauth_request");
+
+  const linkAllowed = await app.request(
+    "/v1/account/identities/discord/authorize",
+    {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${signedIn.session.accessToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        redirectUri: stagingCallback,
+        state: "staging-link-allow",
+        codeChallenge,
+      }),
+    },
+  );
+  assert.equal(linkAllowed.status, 200);
+});

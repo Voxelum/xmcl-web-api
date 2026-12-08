@@ -95,8 +95,9 @@ export function createAccountRoutes(
       redirectUri: String(body.redirectUri ?? ""),
       state: String(body.state ?? ""),
       codeChallenge: String(body.codeChallenge ?? ""),
-      redirectPolicy: createOAuthRedirectPolicy(
+      redirectPolicy: runtime.redirectPolicy ?? createOAuthRedirectPolicy(
         adapter.declaration.redirectUris,
+        { includeProductionDefaults: false },
       ),
     });
     return c.json({

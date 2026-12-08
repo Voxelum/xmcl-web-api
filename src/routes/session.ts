@@ -90,8 +90,9 @@ export function createSessionRoutes(
       redirectUri: c.req.query("redirectUri") ?? "",
       state: c.req.query("state") ?? "",
       codeChallenge: c.req.query("codeChallenge") ?? "",
-      redirectPolicy: createOAuthRedirectPolicy(
+      redirectPolicy: runtime.redirectPolicy ?? createOAuthRedirectPolicy(
         adapter.declaration.redirectUris,
+        { includeProductionDefaults: false },
       ),
     });
     return c.json({
