@@ -223,6 +223,12 @@ export class AlertCooldownObject {
   }
 }
 
+export class MotStagingAccount {
+  fetch(): Response {
+    return new Response("Not Found", { status: 404 });
+  }
+}
+
 export default {
   async fetch(
     request: Request,
