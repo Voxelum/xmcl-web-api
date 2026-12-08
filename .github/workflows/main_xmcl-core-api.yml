@@ -126,6 +126,7 @@ jobs:
       WAFFO_STORE_ID: ${{ vars.WAFFO_STORE_ID }}
       WAFFO_PRODUCT_ID: ${{ vars.WAFFO_PRODUCT_ID }}
       WAFFO_ENVIRONMENT: ${{ vars.WAFFO_ENVIRONMENT }}
+      GITHUB_PAT: ${{ secrets.GITHUB_PAT || secrets.PAT }}
 
     steps:
       - name: Checkout

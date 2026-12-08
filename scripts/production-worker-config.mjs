@@ -143,6 +143,10 @@ export function workerConfig(environment, targetEnv = "production") {
       if (environment[name]?.trim()) config[name] = environment[name].trim();
     }
   }
+  const githubPat = environment.GITHUB_PAT?.trim();
+  if (githubPat) {
+    config.GITHUB_PAT = githubPat;
+  }
   return config;
 }
 
