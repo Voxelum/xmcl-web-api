@@ -23,6 +23,8 @@ import { createSharedHostingServiceRoutes } from "../../src/routes/sharedHosting
 import { createSharedNodeTransportRoutes } from "../../src/routes/sharedNodeTransport.ts";
 import { createWaffoRoutes } from "../../src/routes/waffo.ts";
 import { createXmclPlusRoutes } from "../../src/routes/xmclPlus.ts";
+import { createChatCompletionsRoutes } from "../../src/routes/chatCompletions.ts";
+import { createRtcRoutes } from "../../src/routes/rtc.ts";
 import { createSessionRoutes } from "../../src/routes/session.ts";
 import { createAccountRoutes } from "../../src/routes/account.ts";
 import operations from "../../src/routes/operations.ts";
@@ -60,6 +62,10 @@ const app = new Hono<AppEnv>();
 type StagingBindings = AppConfig & AppEnv["Bindings"];
 
 app.use("*", createDbMiddleware(getCloudflareDb));
+app.use("*", async (c, next) => {
+  c.set("waitUntil", (promise) => c.executionCtx.waitUntil(promise));
+  await next();
+});
 const stagingCors = () =>
   cors({
     origin: (origin, c) => {
@@ -75,6 +81,7 @@ const stagingCors = () =>
       "DPoP",
       "Idempotency-Key",
       "X-Request-Id",
+      "X-XMCL-AI-Provider",
     ],
     maxAge: 86400,
   });
@@ -86,6 +93,8 @@ app.use("/v1/sessions/*", stagingCors());
 app.use("/v1/account", stagingCors());
 app.use("/v1/account/*", stagingCors());
 app.use("/v1/admin/*", stagingCors());
+app.use("/v1/chat/completions", stagingCors());
+app.use("/v1/rtc/*", stagingCors());
 app.use("/v1/shared-hosting/*", async (c, next) => {
   await getBillingRuntime(c);
   await next();
@@ -147,6 +156,8 @@ app.route("/", createSharedHostingRoutes());
 app.route("/", createSharedHostingServiceRoutes());
 app.route("/", createSharedNodeTransportRoutes());
 app.route("/", createXmclPlusRoutes());
+app.route("/", createChatCompletionsRoutes());
+app.route("/", createRtcRoutes());
 app.route("/", createWaffoRoutes());
 app.route("/", createSessionRoutes());
 app.route("/", createAccountRoutes());
@@ -268,12 +279,19 @@ export default {
     const isSharedNodeTransport = url.pathname.startsWith(
       "/v1/internal/shared-nodes/",
     );
+    const isChatCompletions =
+      (request.method === "POST" || request.method === "OPTIONS") &&
+      url.pathname === "/v1/chat/completions";
+    const isRtcOfficial =
+      (request.method === "POST" || request.method === "OPTIONS") &&
+      url.pathname === "/v1/rtc/official";
     if (
       !isBillingRead && !isBillingMutation && !isBillingPreflight &&
       !isSharedHostingRead && !isSharedHostingMutation &&
       !isSharedHostingPreflight && !isPlusRead && !isPlusMutation &&
       !isPlusPreflight && !isAccountSurface && !isAdminSurface &&
-      !isWebhook && !isSharedNodeTransport
+      !isWebhook && !isSharedNodeTransport && !isChatCompletions &&
+      !isRtcOfficial
     ) {
       return new Response("Not Found", { status: 404 });
     }
