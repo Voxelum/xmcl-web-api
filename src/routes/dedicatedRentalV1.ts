@@ -73,6 +73,12 @@ function resolveRuntimeEnv(c: Context<AppEnv>): DedicatedV1RuntimeEnv {
     MOT_V1_SERVER_JAR_URL: pick("MOT_V1_SERVER_JAR_URL"),
     MOT_V1_SERVER_JAR_SHA256: pick("MOT_V1_SERVER_JAR_SHA256"),
     MOT_V1_CONTROL_PLANE_URL: pick("MOT_V1_CONTROL_PLANE_URL"),
+    MOT_V1_DNS_BASE_DOMAIN: pick("MOT_V1_DNS_BASE_DOMAIN"),
+    CLOUDFLARE_DNS_API_TOKEN: (rawEnv.CLOUDFLARE_DNS_API_TOKEN ??
+      cfg.CLOUDFLARE_DNS_API_TOKEN) as DedicatedV1RuntimeEnv[
+        "CLOUDFLARE_DNS_API_TOKEN"
+      ],
+    CLOUDFLARE_DNS_ZONE_ID: pick("CLOUDFLARE_DNS_ZONE_ID"),
     CURSEFORGE_API_KEY: (rawEnv.CURSEFORGE_API_KEY ??
       rawEnv.CURSEFORGE_KEY ??
       cfg.CURSEFORGE_KEY) as DedicatedV1RuntimeEnv["CURSEFORGE_API_KEY"],
@@ -124,7 +130,8 @@ export function createDedicatedRentalV1Routes(
     if (
       typeof body.offerId !== "string" ||
       typeof body.offerVersion !== "number" ||
-      (body.name !== undefined && typeof body.name !== "string")
+      (body.name !== undefined && typeof body.name !== "string") ||
+      (body.subdomain !== undefined && typeof body.subdomain !== "string")
     ) {
       throw new AccountError(422, "dedicated_invalid_purchase");
     }
@@ -134,6 +141,7 @@ export function createDedicatedRentalV1Routes(
       offerId: body.offerId,
       offerVersion: body.offerVersion,
       name: body.name,
+      subdomain: body.subdomain,
       idempotencyKey: requireIdempotencyKey(c),
     });
     return c.json(created, 201);
@@ -147,6 +155,36 @@ export function createDedicatedRentalV1Routes(
         c.req.param("serviceId"),
       ),
     );
+  });
+
+  app.put("/v1/dedicated-rental/services/:serviceId/subdomain", async (c) => {
+    const principal = c.get("xmclPrincipal")!;
+    requireAccountWrite(principal.scopes);
+    const body = await jsonBody(c);
+    if (typeof body.subdomain !== "string") {
+      throw new AccountError(422, "invalid_subdomain");
+    }
+    const svc = await serviceFor(c, injected);
+    const updated = await svc.updateServiceSubdomain({
+      accountId: principal.accountId,
+      serviceId: c.req.param("serviceId"),
+      subdomain: body.subdomain,
+    });
+    const alloc = updated.activeAllocation;
+    if (
+      alloc?.ip &&
+      (alloc.stage === "bootstrapping" ||
+        alloc.stage === "enrolled" ||
+        alloc.stage === "ready")
+    ) {
+      const orch = orchestratorFor(c, svc, orchestratorDeps);
+      await orch.syncDnsSubdomainChange({
+        previousHostname: updated.previousHostname,
+        nextHostname: updated.nextHostname,
+        ip: alloc.ip,
+      });
+    }
+    return c.json(updated.service);
   });
 
   // Prepare an Azure Blob PUT SAS URL for uploading a lean `.xmcl-server-bundle` ZIP
@@ -310,11 +348,14 @@ export function createDedicatedRentalV1Routes(
     const principal = c.get("xmclPrincipal")!;
     requireAccountWrite(principal.scopes);
     const svc = await serviceFor(c, injected);
+    const serviceId = c.req.param("serviceId");
     const allocation = await svc.stopService({
       accountId: principal.accountId,
-      serviceId: c.req.param("serviceId"),
+      serviceId,
       idempotencyKey: requireIdempotencyKey(c),
     });
+    const orch = orchestratorFor(c, svc, orchestratorDeps);
+    await orch.syncDnsDeleteForService(serviceId);
     return c.json(allocation, 202);
   });
 
@@ -462,6 +503,7 @@ async function serviceFor(
   const db = await c.get("getDb")();
   const service = new DedicatedRentalV1Service(new MongoBillingStore(db), {
     currency: config.BILLING_CURRENCY ?? "USD",
+    dnsBaseDomain: resolveRuntimeEnv(c).MOT_V1_DNS_BASE_DOMAIN,
   });
   c.set("dedicatedRentalV1", service);
   return service;

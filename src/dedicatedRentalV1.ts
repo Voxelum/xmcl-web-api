@@ -16,7 +16,19 @@ import {
   requirePositiveSafeInteger,
   stableFingerprint,
 } from "./billing.ts";
+import {
+  buildServiceHostname,
+  normalizeDnsBaseDomain,
+  sanitizeSubdomainCandidate,
+  validateSubdomainLabel,
+} from "./dedicatedV1Dns.ts";
 import type { DedicatedV1ModpackConfig } from "./dedicatedV1Modpack.ts";
+export {
+  DEDICATED_V1_RESERVED_SUBDOMAINS,
+  DEDICATED_V1_SUBDOMAIN_RE,
+  sanitizeSubdomainCandidate,
+  validateSubdomainLabel,
+} from "./dedicatedV1Dns.ts";
 import type { BillingState, BillingStore, LedgerEntry, Money } from "./ledger.ts";
 
 function addCalendarMonth(value: Date): Date {
@@ -34,7 +46,10 @@ function addCalendarMonth(value: Date): Date {
 export interface DedicatedV1Offer {
   offerId: string;
   version: number;
+  tier?: "camp" | "lodge" | "village";
   displayName: string;
+  description?: string;
+  recommendedPlayers?: string;
   provider: "lightnode";
   regionCode: string;
   zoneCode: string;
@@ -72,6 +87,8 @@ export interface DedicatedV1ServiceRecord {
   serviceId: string;
   accountId: string;
   name: string;
+  subdomain?: string;
+  hostname?: string;
   offer: DedicatedV1Offer;
   status: DedicatedV1ServiceStatus;
   generation: number;
@@ -165,11 +182,33 @@ export interface DedicatedV1Accrual {
   settledMinor: number;
 }
 
+/**
+ * Legacy offerId aliases kept for backward compatibility with existing staging
+ * services and clients created before the 3-tier Together catalog rollout.
+ */
+export const LEGACY_DEDICATED_V1_OFFER_ALIASES: Readonly<Record<string, string>> = {
+  "dedicated-tpe-4g": "together-camp-tpe",
+};
+
+/**
+ * Approved 3-tier Dedicated Rental v1 catalog for Taipei II (`cn-taiwan-2-a`).
+ *
+ * LightNode SKU availability in `cn-taiwan-2-a` (verified via live discover):
+ * - 2c/4g: `intel-c2m4-bgp-t2000-s50-d100` (50G sys + 100G data, 2000G traffic)
+ * - 4c/8g: `intel-c4m8-bgp-t4000-s50-d100` (50G sys + 100G data, 4000G traffic)
+ * - 4c/8g high-storage/traffic: `intel-c4m8-bgp-t6000-s50-d300` (50G sys + 300G data, 6000G traffic)
+ * Note: No 8c/16g SKU is currently exposed in `cn-taiwan-2-a`; Village maps to
+ * the highest available Taipei II SKU (`intel-c4m8-bgp-t6000-s50-d300`) until
+ * 8c/16g capacity is listed.
+ */
 export const DEFAULT_DEDICATED_V1_OFFERS: readonly DedicatedV1Offer[] = [
   {
-    offerId: "dedicated-tpe-4g",
+    offerId: "together-camp-tpe",
     version: 1,
-    displayName: "Dedicated 2 vCPU / 4 GiB (Taipei II)",
+    tier: "camp",
+    displayName: "Together Camp (Taipei II)",
+    description: "2 vCPU / 4 GiB RAM — Vanilla & light modpacks",
+    recommendedPlayers: "2–6 players",
     provider: "lightnode",
     regionCode: "cn-taiwan-2",
     zoneCode: "cn-taiwan-2-a",
@@ -182,6 +221,44 @@ export const DEFAULT_DEDICATED_V1_OFFERS: readonly DedicatedV1Offer[] = [
     hourlyMinor: 25,
     minimumSeconds: 3600,
   },
+  {
+    offerId: "together-lodge-tpe",
+    version: 1,
+    tier: "lodge",
+    displayName: "Together Lodge (Taipei II)",
+    description: "4 vCPU / 8 GiB RAM — Medium-to-heavy modpacks",
+    recommendedPlayers: "4–12 players",
+    provider: "lightnode",
+    regionCode: "cn-taiwan-2",
+    zoneCode: "cn-taiwan-2-a",
+    packageCode: "intel-c4m8-bgp-t4000-s50-d100",
+    vcpu: 4,
+    memoryGiB: 8,
+    maxStorageGiB: 25,
+    currency: "USD",
+    monthlyBaseMinor: 699,
+    hourlyMinor: 45,
+    minimumSeconds: 3600,
+  },
+  {
+    offerId: "together-village-tpe",
+    version: 1,
+    tier: "village",
+    displayName: "Together Village (Taipei II)",
+    description: "4 vCPU / 8 GiB RAM / 50 GiB world quota — Large worlds & busy communities",
+    recommendedPlayers: "8–20 players",
+    provider: "lightnode",
+    regionCode: "cn-taiwan-2",
+    zoneCode: "cn-taiwan-2-a",
+    packageCode: "intel-c4m8-bgp-t6000-s50-d300",
+    vcpu: 4,
+    memoryGiB: 8,
+    maxStorageGiB: 50,
+    currency: "USD",
+    monthlyBaseMinor: 899,
+    hourlyMinor: 55,
+    minimumSeconds: 3600,
+  },
 ];
 
 export interface DedicatedV1ServiceOptions {
@@ -191,6 +268,8 @@ export interface DedicatedV1ServiceOptions {
   createId?: (prefix: string) => string;
   /** Initial reservation window per cold start (defaults to 2 hours = 1h min + headroom). */
   initialReservationSeconds?: number;
+  /** Optional DNS suffix for dynamic subdomains (e.g. "play-staging.xmcl.app" or "play.xmcl.app"). */
+  dnsBaseDomain?: string;
 }
 
 function checkedMoneyInteger(value: bigint): number {
@@ -236,6 +315,7 @@ export class DedicatedRentalV1Service {
   private readonly now: () => Date;
   private readonly createId: (prefix: string) => string;
   private readonly initialReservationSeconds: number;
+  private readonly dnsBaseDomain?: string;
 
   constructor(
     private readonly store: BillingStore,
@@ -246,13 +326,39 @@ export class DedicatedRentalV1Service {
     this.now = options.now ?? (() => new Date());
     this.createId = options.createId ?? randomId;
     this.initialReservationSeconds = options.initialReservationSeconds ?? 7200;
+    this.dnsBaseDomain = normalizeDnsBaseDomain(options.dnsBaseDomain);
   }
 
-  listOffers(): { offers: DedicatedV1Offer[] } {
+  private hydrateServiceRecord(
+    service: DedicatedV1ServiceRecord,
+  ): DedicatedV1ServiceRecord {
+    const cloned = structuredClone(service);
+    if (cloned.subdomain && this.dnsBaseDomain) {
+      cloned.hostname = buildServiceHostname(cloned.subdomain, this.dnsBaseDomain);
+    }
+    return cloned;
+  }
+
+  private assertSubdomainAvailable(
+    state: BillingState,
+    subdomain: string,
+    excludeServiceId?: string,
+  ) {
+    for (const existing of state.dedicatedV1Services.values()) {
+      if (existing.serviceId === excludeServiceId) continue;
+      if (existing.status === "cancelled") continue;
+      if (existing.subdomain === subdomain) {
+        throw new AccountError(409, "subdomain_taken");
+      }
+    }
+  }
+
+  listOffers(): { offers: DedicatedV1Offer[]; dnsBaseDomain?: string } {
     return {
       offers: structuredClone(
         this.offers.filter((o) => o.currency === this.currency),
       ),
+      ...(this.dnsBaseDomain ? { dnsBaseDomain: this.dnsBaseDomain } : {}),
     };
   }
 
@@ -270,7 +376,7 @@ export class DedicatedRentalV1Service {
             ? state.dedicatedV1Allocations.get(service.activeAllocationId)
             : undefined;
           return {
-            ...structuredClone(service),
+            ...this.hydrateServiceRecord(service),
             ...(active
               ? { activeAllocation: sanitizeAllocationForPublic(active) }
               : {}),
@@ -293,11 +399,20 @@ export class DedicatedRentalV1Service {
         ? state.dedicatedV1Allocations.get(service.activeAllocationId)
         : undefined;
       return {
-        service: structuredClone(service),
+        service: this.hydrateServiceRecord(service),
         ...(activeAllocation
           ? { activeAllocation: sanitizeAllocationForPublic(activeAllocation) }
           : {}),
       };
+    });
+  }
+
+  async getServiceInternal(
+    serviceId: string,
+  ): Promise<DedicatedV1ServiceRecord | undefined> {
+    return await this.store.read((state) => {
+      const service = state.dedicatedV1Services.get(serviceId);
+      return service ? this.hydrateServiceRecord(service) : undefined;
     });
   }
 
@@ -306,11 +421,15 @@ export class DedicatedRentalV1Service {
     offerId: string;
     offerVersion: number;
     name?: string;
+    subdomain?: string;
     idempotencyKey: string;
   }): Promise<DedicatedV1ServiceRecord> {
+    const canonicalOfferId =
+      LEGACY_DEDICATED_V1_OFFER_ALIASES[input.offerId] ?? input.offerId;
     const offer = this.offers.find(
       (candidate) =>
-        candidate.offerId === input.offerId &&
+        (candidate.offerId === input.offerId ||
+          candidate.offerId === canonicalOfferId) &&
         candidate.version === input.offerVersion &&
         candidate.currency === this.currency,
     );
@@ -321,12 +440,16 @@ export class DedicatedRentalV1Service {
     if (name.length < 1 || name.length > 64) {
       throw new AccountError(422, "dedicated_invalid_service_name");
     }
+    const rawSubdomain = input.subdomain?.trim();
+    const subdomain = rawSubdomain ? validateSubdomainLabel(rawSubdomain) : undefined;
+    const hostname = buildServiceHostname(subdomain, this.dnsBaseDomain);
 
     const idempKey = scopeKey(input.accountId, "create_service", input.idempotencyKey);
     const fingerprint = stableFingerprint({
       offerId: offer.offerId,
       offerVersion: offer.version,
       name,
+      ...(subdomain ? { subdomain } : {}),
     });
 
     return await this.store.transaction((state) => {
@@ -335,7 +458,13 @@ export class DedicatedRentalV1Service {
         if (existingIdemp.fingerprint !== fingerprint) {
           throw new AccountError(409, "idempotency_conflict");
         }
-        return structuredClone(existingIdemp.response as DedicatedV1ServiceRecord);
+        return this.hydrateServiceRecord(
+          existingIdemp.response as DedicatedV1ServiceRecord,
+        );
+      }
+
+      if (subdomain) {
+        this.assertSubdomainAvailable(state, subdomain);
       }
 
       const balance = balanceOf(state, input.accountId);
@@ -362,6 +491,8 @@ export class DedicatedRentalV1Service {
         serviceId,
         accountId: input.accountId,
         name,
+        ...(subdomain ? { subdomain } : {}),
+        ...(hostname ? { hostname } : {}),
         offer: structuredClone(offer),
         status: "active",
         generation: 0,
@@ -375,7 +506,73 @@ export class DedicatedRentalV1Service {
         fingerprint,
         response: structuredClone(record),
       });
-      return structuredClone(record);
+      return this.hydrateServiceRecord(record);
+    });
+  }
+
+  async updateServiceSubdomain(input: {
+    accountId: string;
+    serviceId: string;
+    subdomain: string;
+  }): Promise<{
+    service: DedicatedV1ServiceRecord;
+    previousHostname?: string;
+    nextHostname?: string;
+    activeAllocation?: DedicatedV1AllocationRecord;
+  }> {
+    const nextSubdomain = validateSubdomainLabel(input.subdomain);
+    return await this.store.transaction((state) => {
+      const service = state.dedicatedV1Services.get(input.serviceId);
+      if (!service || service.accountId !== input.accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      if (service.status !== "active") {
+        throw new AccountError(409, "dedicated_service_not_active");
+      }
+
+      const previousHostname = service.hostname ??
+        buildServiceHostname(service.subdomain, this.dnsBaseDomain);
+      const nextHostname = buildServiceHostname(
+        nextSubdomain,
+        this.dnsBaseDomain,
+      );
+      const activeAllocation = service.activeAllocationId
+        ? state.dedicatedV1Allocations.get(service.activeAllocationId)
+        : undefined;
+
+      if (service.subdomain === nextSubdomain) {
+        if (nextHostname && service.hostname !== nextHostname) {
+          service.hostname = nextHostname;
+          service.updatedAt = this.now().toISOString();
+        }
+        return {
+          service: this.hydrateServiceRecord(service),
+          previousHostname,
+          nextHostname,
+          ...(activeAllocation
+            ? { activeAllocation: sanitizeAllocationForPublic(activeAllocation) }
+            : {}),
+        };
+      }
+
+      this.assertSubdomainAvailable(state, nextSubdomain, service.serviceId);
+
+      service.subdomain = nextSubdomain;
+      if (nextHostname) {
+        service.hostname = nextHostname;
+      } else {
+        delete service.hostname;
+      }
+      service.updatedAt = this.now().toISOString();
+
+      return {
+        service: this.hydrateServiceRecord(service),
+        previousHostname,
+        nextHostname,
+        ...(activeAllocation
+          ? { activeAllocation: sanitizeAllocationForPublic(activeAllocation) }
+          : {}),
+      };
     });
   }
 

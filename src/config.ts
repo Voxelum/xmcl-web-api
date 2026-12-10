@@ -162,6 +162,9 @@ export interface AppConfig {
   MOT_V1_SERVER_JAR_URL?: string;
   MOT_V1_SERVER_JAR_SHA256?: string;
   MOT_V1_CONTROL_PLANE_URL?: string;
+  MOT_V1_DNS_BASE_DOMAIN?: string;
+  CLOUDFLARE_DNS_API_TOKEN?: string;
+  CLOUDFLARE_DNS_ZONE_ID?: string;
 }
 
 export function getConfig(c: Context): AppConfig {
