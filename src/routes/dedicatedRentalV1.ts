@@ -4,6 +4,11 @@ import { handleAccountError, jsonBody } from "../accountHttp.ts";
 import { getAccountRuntime } from "../accountRuntime.ts";
 import { getConfig } from "../config.ts";
 import { DedicatedRentalV1Service } from "../dedicatedRentalV1.ts";
+import {
+  DedicatedV1Orchestrator,
+  type DedicatedV1RuntimeDeps,
+  type DedicatedV1RuntimeEnv,
+} from "../dedicatedV1Orchestrator.ts";
 import { MongoBillingStore } from "../ledger.ts";
 import type { AccountRuntimeResolver } from "../middleware/xmclAuth.ts";
 import { xmclAuth } from "../middleware/xmclAuth.ts";
@@ -22,19 +27,79 @@ export function isMotV1Enabled(
   return config?.MOT_V1_ENABLED === "true";
 }
 
+function readAgentBearer(c: Context<AppEnv>): string {
+  const auth = c.req.header("authorization") ?? "";
+  if (!auth.startsWith("Bearer ") || auth.length <= 7) {
+    throw new AccountError(401, "unauthorized");
+  }
+  return auth.slice("Bearer ".length);
+}
+
+function resolveRuntimeEnv(c: Context<AppEnv>): DedicatedV1RuntimeEnv {
+  const cfg = getConfig(c);
+  const rawEnv = (c.env ?? {}) as Record<string, unknown>;
+  const pick = (key: keyof DedicatedV1RuntimeEnv): string | undefined => {
+    const raw = rawEnv[key];
+    if (typeof raw === "string" && raw.length > 0) return raw;
+    const fromCfg = cfg[key as keyof typeof cfg];
+    return typeof fromCfg === "string" ? fromCfg : undefined;
+  };
+  return {
+    MOT_V1_ENABLED: pick("MOT_V1_ENABLED"),
+    LIGHTNODE_API_TOKEN: (rawEnv.LIGHTNODE_API_TOKEN ??
+      cfg.LIGHTNODE_API_TOKEN) as DedicatedV1RuntimeEnv["LIGHTNODE_API_TOKEN"],
+    XMCL_AZURE_BLOB_ENDPOINT: pick("XMCL_AZURE_BLOB_ENDPOINT"),
+    XMCL_AZURE_BLOB_CONTAINER: pick("XMCL_AZURE_BLOB_CONTAINER"),
+    XMCL_AZURE_STORAGE_ACCOUNT_NAME: pick("XMCL_AZURE_STORAGE_ACCOUNT_NAME"),
+    XMCL_AZURE_STORAGE_ACCOUNT_KEY: (rawEnv.XMCL_AZURE_STORAGE_ACCOUNT_KEY ??
+      cfg.XMCL_AZURE_STORAGE_ACCOUNT_KEY) as DedicatedV1RuntimeEnv[
+        "XMCL_AZURE_STORAGE_ACCOUNT_KEY"
+      ],
+    MOT_V1_BLOB_PREFIX: pick("MOT_V1_BLOB_PREFIX"),
+    MOT_V1_SSH_PRIVATE_KEY: (rawEnv.MOT_V1_SSH_PRIVATE_KEY ??
+      cfg.MOT_V1_SSH_PRIVATE_KEY) as DedicatedV1RuntimeEnv[
+        "MOT_V1_SSH_PRIVATE_KEY"
+      ],
+    MOT_V1_SSH_PRIVATE_KEY_B64: (rawEnv.MOT_V1_SSH_PRIVATE_KEY_B64 ??
+      cfg.MOT_V1_SSH_PRIVATE_KEY_B64) as DedicatedV1RuntimeEnv[
+        "MOT_V1_SSH_PRIVATE_KEY_B64"
+      ],
+    MOT_V1_LIGHTNODE_IMAGE_UUID: pick("MOT_V1_LIGHTNODE_IMAGE_UUID"),
+    MOT_V1_LIGHTNODE_FIREWALL_UUID: pick("MOT_V1_LIGHTNODE_FIREWALL_UUID"),
+    MOT_V1_LIGHTNODE_SSH_KEY_UUID: pick("MOT_V1_LIGHTNODE_SSH_KEY_UUID"),
+    MOT_V1_AGENT_BLOB_KEY: pick("MOT_V1_AGENT_BLOB_KEY"),
+    MOT_V1_AGENT_SHA256: pick("MOT_V1_AGENT_SHA256"),
+    MOT_V1_SERVER_JAR_URL: pick("MOT_V1_SERVER_JAR_URL"),
+    MOT_V1_SERVER_JAR_SHA256: pick("MOT_V1_SERVER_JAR_SHA256"),
+    MOT_V1_CONTROL_PLANE_URL: pick("MOT_V1_CONTROL_PLANE_URL"),
+  };
+}
+
 export function createDedicatedRentalV1Routes(
   injected?: DedicatedRentalV1Service,
   resolve: AccountRuntimeResolver = getAccountRuntime,
+  orchestratorDeps?: DedicatedV1RuntimeDeps,
 ) {
   const app = new Hono<AppEnv>();
   app.onError(handleAccountError);
 
-  app.use("/v1/dedicated-rental/*", async (c, next) => {
-    if (!injected && !c.var.dedicatedRentalV1 && !isMotV1Enabled(getConfig(c))) {
+  const requireEnabled = async (
+    c: Context<AppEnv>,
+    next: () => Promise<void>,
+  ) => {
+    if (
+      !injected &&
+      !c.var.dedicatedRentalV1 &&
+      !isMotV1Enabled(getConfig(c))
+    ) {
       throw new AccountError(404, "not_found");
     }
     await next();
-  });
+  };
+
+  app.use("/v1/dedicated-rental/*", requireEnabled);
+  app.use("/internal/poc/v1/*", requireEnabled);
+  app.use("/internal/dedicated-v1/*", requireEnabled);
 
   app.use("/v1/dedicated-rental/*", xmclAuth(["account:read"], resolve));
 
@@ -89,7 +154,61 @@ export function createDedicatedRentalV1Routes(
       serviceId: c.req.param("serviceId"),
       idempotencyKey: requireIdempotencyKey(c),
     });
+
+    // If LightNode profile is configured (or injected in tests), submit VM create immediately.
+    const runtimeEnv = resolveRuntimeEnv(c);
+    if (
+      orchestratorDeps?.lightnode ||
+      (runtimeEnv.LIGHTNODE_API_TOKEN &&
+        runtimeEnv.MOT_V1_LIGHTNODE_IMAGE_UUID &&
+        runtimeEnv.MOT_V1_LIGHTNODE_FIREWALL_UUID &&
+        runtimeEnv.MOT_V1_LIGHTNODE_SSH_KEY_UUID)
+    ) {
+      const orch = orchestratorFor(c, svc, orchestratorDeps);
+      const receipt = await orch.provisionAllocation(allocation.allocationId);
+      return c.json(
+        {
+          ...allocation,
+          instanceId: receipt.instanceId,
+          createTaskUUID: receipt.createTaskUUID,
+        },
+        202,
+      );
+    }
     return c.json(allocation, 202);
+  });
+
+  app.post("/v1/dedicated-rental/services/:serviceId/reconcile", async (c) => {
+    const principal = c.get("xmclPrincipal")!;
+    requireAccountWrite(principal.scopes);
+    const svc = await serviceFor(c, injected);
+    const { activeAllocation } = await svc.getService(
+      principal.accountId,
+      c.req.param("serviceId"),
+    );
+    if (!activeAllocation) {
+      throw new AccountError(409, "dedicated_no_active_allocation");
+    }
+    const orch = orchestratorFor(c, svc, orchestratorDeps);
+    return c.json(await orch.reconcileAllocation(activeAllocation.allocationId));
+  });
+
+  app.post("/v1/dedicated-rental/services/:serviceId/bootstrap", async (c) => {
+    const principal = c.get("xmclPrincipal")!;
+    requireAccountWrite(principal.scopes);
+    const svc = await serviceFor(c, injected);
+    const { activeAllocation } = await svc.getService(
+      principal.accountId,
+      c.req.param("serviceId"),
+    );
+    if (!activeAllocation) {
+      throw new AccountError(409, "dedicated_no_active_allocation");
+    }
+    const orch = orchestratorFor(c, svc, orchestratorDeps);
+    const origin = new URL(c.req.url).origin;
+    return c.json(
+      await orch.bootstrapAllocation(activeAllocation.allocationId, origin),
+    );
   });
 
   app.post("/v1/dedicated-rental/services/:serviceId/stop", async (c) => {
@@ -104,7 +223,115 @@ export function createDedicatedRentalV1Routes(
     return c.json(allocation, 202);
   });
 
+  app.post("/v1/dedicated-rental/services/:serviceId/release", async (c) => {
+    const principal = c.get("xmclPrincipal")!;
+    requireAccountWrite(principal.scopes);
+    const svc = await serviceFor(c, injected);
+    const { activeAllocation } = await svc.getService(
+      principal.accountId,
+      c.req.param("serviceId"),
+    );
+    if (!activeAllocation) {
+      throw new AccountError(409, "dedicated_no_active_allocation");
+    }
+    const body = await c.req.json().catch(() => ({})) as {
+      forceEmergency?: boolean;
+    };
+    const orch = orchestratorFor(c, svc, orchestratorDeps);
+    return c.json(
+      await orch.releaseAllocation(activeAllocation.allocationId, {
+        forceEmergency: body.forceEmergency === true,
+      }),
+    );
+  });
+
+  // Outbound Agent HTTPS endpoints (mounted under both /internal/dedicated-v1/*
+  // and /internal/poc/v1/* for compatibility with the verified xmcl-poc-agent binary).
+  for (const prefix of ["/internal/dedicated-v1", "/internal/poc/v1"]) {
+    app.post(`${prefix}/enroll`, async (c) => {
+      const body = await jsonBody(c);
+      if (
+        typeof body.allocationId !== "string" ||
+        typeof body.instanceId !== "string" ||
+        typeof body.enrollmentToken !== "string"
+      ) {
+        throw new AccountError(401, "invalid_enrollment");
+      }
+      const svc = await serviceFor(c, injected);
+      const orch = orchestratorFor(c, svc, orchestratorDeps);
+      return c.json(
+        await orch.enrollAgent({
+          allocationId: body.allocationId,
+          instanceId: body.instanceId,
+          enrollmentToken: body.enrollmentToken,
+        }),
+      );
+    });
+
+    app.post(`${prefix}/ready`, async (c) => {
+      const token = readAgentBearer(c);
+      const svc = await serviceFor(c, injected);
+      await svc.markAgentReady(token);
+      return c.json({ ok: true });
+    });
+
+    app.post(`${prefix}/heartbeat`, async (c) => {
+      const token = readAgentBearer(c);
+      const svc = await serviceFor(c, injected);
+      return c.json(await svc.agentHeartbeat(token));
+    });
+
+    app.post(`${prefix}/snapshot/prepare`, async (c) => {
+      const token = readAgentBearer(c);
+      const body = await jsonBody(c);
+      if (
+        typeof body.sha256 !== "string" ||
+        typeof body.sizeBytes !== "number"
+      ) {
+        throw new AccountError(400, "invalid_snapshot_metadata");
+      }
+      const svc = await serviceFor(c, injected);
+      const orch = orchestratorFor(c, svc, orchestratorDeps);
+      return c.json(
+        await orch.prepareAgentSnapshot({
+          agentToken: token,
+          sha256: body.sha256,
+          sizeBytes: body.sizeBytes,
+        }),
+      );
+    });
+
+    app.post(`${prefix}/snapshot/commit`, async (c) => {
+      const token = readAgentBearer(c);
+      const body = await jsonBody(c);
+      if (
+        typeof body.revisionId !== "string" ||
+        typeof body.sha256 !== "string" ||
+        typeof body.sizeBytes !== "number"
+      ) {
+        throw new AccountError(400, "invalid_snapshot_metadata");
+      }
+      const svc = await serviceFor(c, injected);
+      const orch = orchestratorFor(c, svc, orchestratorDeps);
+      const result = await orch.commitAgentSnapshot({
+        agentToken: token,
+        revisionId: body.revisionId,
+        sha256: body.sha256,
+        sizeBytes: body.sizeBytes,
+      });
+      return c.json({ ok: true, canonicalRevisionId: result.canonicalRevisionId });
+    });
+  }
+
   return app;
+}
+
+function orchestratorFor(
+  c: Context<AppEnv>,
+  service: DedicatedRentalV1Service,
+  deps?: DedicatedV1RuntimeDeps,
+): DedicatedV1Orchestrator {
+  return new DedicatedV1Orchestrator(service, resolveRuntimeEnv(c), deps);
 }
 
 async function serviceFor(

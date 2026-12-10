@@ -4,6 +4,14 @@ main = "worker.ts"
 compatibility_date = "2025-03-20"
 compatibility_flags = ["nodejs_compat_v2"]
 
+[alias]
+"cpu-features" = "./no-cpu-features.cjs"
+"./crypto/build/Release/sshcrypto.node" = "./no-sshcrypto.cjs"
+"./crypto/poly1305.js" = "./no-poly1305.cjs"
+
+[define]
+__dirname = "\"/bundle\""
+
 [vars]
 XMCL_DEPLOYMENT_ENVIRONMENT = "production"
 
@@ -55,10 +63,40 @@ max_retries = 3
 [env.staging]
 name = "xmcl-web-api-staging"
 
+[env.staging.define]
+__dirname = "\"/bundle\""
+
 [env.staging.vars]
 XMCL_DEPLOYMENT_ENVIRONMENT = "staging"
 MOT_V1_ENABLED = "true"
 XMCL_OAUTH_REDIRECT_URIS = "https://staging.xmcl.app/oauth/callback,https://xmcl-page-staging.pages.dev/oauth/callback,https://staging.xmcl-page.pages.dev/oauth/callback"
+XMCL_AZURE_BLOB_ENDPOINT = "https://xmclcampstaging.blob.core.windows.net"
+XMCL_AZURE_BLOB_CONTAINER = "camp-staging"
+XMCL_AZURE_STORAGE_ACCOUNT_NAME = "xmclcampstaging"
+MOT_V1_BLOB_PREFIX = "mot-v1-staging"
+MOT_V1_LIGHTNODE_IMAGE_UUID = "img-es0001955d7s"
+MOT_V1_LIGHTNODE_FIREWALL_UUID = "fw-d000003acxkl"
+MOT_V1_LIGHTNODE_SSH_KEY_UUID = "key-d000003aemcx"
+MOT_V1_AGENT_BLOB_KEY = "mot-poc/artifacts/xmcl-poc-agent-f9e50ca693df"
+MOT_V1_AGENT_SHA256 = "f9e50ca693dfdee9c68abff8f802acf7ff3478de833dd03a3c826f97fa4f8117"
+MOT_V1_SERVER_JAR_URL = "https://piston-data.mojang.com/v1/objects/84194a2f286ef7c14ed7ce0090dba59902951553/server.jar"
+MOT_V1_SERVER_JAR_SHA256 = "3af73a9dc5a102e38147946360dd27d4d70bae7055bf91cf2151cd5d121b79e0"
+MOT_V1_CONTROL_PLANE_URL = "https://api-staging.xmcl.app"
+
+[[env.staging.secrets_store_secrets]]
+binding = "LIGHTNODE_API_TOKEN"
+store_id = "0cad074810f64be3b6ebe45c0189f558"
+secret_name = "STAGING_LIGHTNODE_API_TOKEN"
+
+[[env.staging.secrets_store_secrets]]
+binding = "XMCL_AZURE_STORAGE_ACCOUNT_KEY"
+store_id = "0cad074810f64be3b6ebe45c0189f558"
+secret_name = "STAGING_AZURE_STORAGE_KEY"
+
+[[env.staging.secrets_store_secrets]]
+binding = "MOT_V1_SSH_PRIVATE_KEY_B64"
+store_id = "0cad074810f64be3b6ebe45c0189f558"
+secret_name = "STAGING_MOT_SSH_PRIVATE_KEY_B64"
 
 [env.staging.triggers]
 crons = []

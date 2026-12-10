@@ -7,6 +7,8 @@
  * + single-document MongoBillingStore CAS transactions) without pulling in the
  * deprecated v0 SSH/SFTP/tree-storage protocol layers.
  */
+import { timingSafeEqual } from "node:crypto";
+import { Buffer } from "node:buffer";
 import { AccountError, randomId } from "./account.ts";
 import {
   BillingService,
@@ -93,6 +95,14 @@ export interface DedicatedV1Usage {
   finalized: boolean;
 }
 
+export interface DedicatedV1PendingUpload {
+  revisionId: string;
+  blobKey: string;
+  sha256: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
 export interface DedicatedV1AllocationRecord {
   allocationId: string;
   serviceId: string;
@@ -105,11 +115,22 @@ export interface DedicatedV1AllocationRecord {
   reservedMinor: number;
   instanceName: string;
   instanceId?: string;
+  createTaskUUID?: string;
+  deleteTaskUUID?: string;
   ip?: string;
   mcPort: number;
   sshPort: number;
   sshHostFingerprint?: string;
+  sshPinnedAt?: string;
+  /** Single-use enrollment token written by one-shot SSH bootstrap; redacted in public API views. */
+  enrollmentToken?: string;
+  enrollmentConsumed?: boolean;
+  /** Scoped agent bearer token issued after enrollment; redacted in public API views. */
+  agentToken?: string;
+  pendingUpload?: DedicatedV1PendingUpload;
   savedRevisionId?: string;
+  lastError?: string;
+  lastHeartbeatAt?: string;
   leaseExpiresAt: string;
   usage: DedicatedV1Usage;
   createdAt: string;
@@ -117,6 +138,15 @@ export interface DedicatedV1AllocationRecord {
   stoppedAt?: string;
   releasedAt?: string;
   updatedAt: string;
+}
+
+export function sanitizeAllocationForPublic(
+  alloc: DedicatedV1AllocationRecord,
+): DedicatedV1AllocationRecord {
+  const copy = structuredClone(alloc);
+  delete copy.enrollmentToken;
+  delete copy.agentToken;
+  return copy;
 }
 
 export interface DedicatedV1Accrual {
@@ -173,6 +203,13 @@ function appendLedger(state: BillingState, entry: LedgerEntry) {
   state.ledger.push(entry);
 }
 
+function safeTokenEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ab.length !== bb.length) return false;
+  return timingSafeEqual(ab, bb);
+}
+
 function balanceOf(state: BillingState, accountId: string) {
   let entry = state.balances.get(accountId);
   if (!entry) {
@@ -217,16 +254,17 @@ export class DedicatedRentalV1Service {
       const services = [...state.dedicatedV1Services.values()]
         .filter((s) => s.accountId === accountId)
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-        .map((service) => ({
-          ...structuredClone(service),
-          ...(service.activeAllocationId
-            ? {
-              activeAllocation: structuredClone(
-                state.dedicatedV1Allocations.get(service.activeAllocationId),
-              ),
-            }
-            : {}),
-        }));
+        .map((service) => {
+          const active = service.activeAllocationId
+            ? state.dedicatedV1Allocations.get(service.activeAllocationId)
+            : undefined;
+          return {
+            ...structuredClone(service),
+            ...(active
+              ? { activeAllocation: sanitizeAllocationForPublic(active) }
+              : {}),
+          };
+        });
       return { services };
     });
   }
@@ -246,7 +284,7 @@ export class DedicatedRentalV1Service {
       return {
         service: structuredClone(service),
         ...(activeAllocation
-          ? { activeAllocation: structuredClone(activeAllocation) }
+          ? { activeAllocation: sanitizeAllocationForPublic(activeAllocation) }
           : {}),
       };
     });
@@ -444,6 +482,8 @@ export class DedicatedRentalV1Service {
         instanceName,
         mcPort: 25565,
         sshPort: 22,
+        enrollmentToken: this.createId("enr"),
+        enrollmentConsumed: false,
         leaseExpiresAt,
         usage: {
           reachedReadiness: false,
@@ -462,11 +502,12 @@ export class DedicatedRentalV1Service {
       service.activeAllocationId = allocationId;
       service.updatedAt = nowIso;
       state.dedicatedV1Allocations.set(allocationId, allocation);
+      const publicAlloc = sanitizeAllocationForPublic(allocation);
       state.idempotencies.set(idempKey, {
         fingerprint,
-        response: structuredClone(allocation),
+        response: publicAlloc,
       });
-      return structuredClone(allocation);
+      return structuredClone(publicAlloc);
     });
   }
 
@@ -520,11 +561,329 @@ export class DedicatedRentalV1Service {
       allocation.updatedAt = nowIso;
       service.updatedAt = nowIso;
 
+      const publicAlloc = sanitizeAllocationForPublic(allocation);
       state.idempotencies.set(idempKey, {
         fingerprint,
-        response: structuredClone(allocation),
+        response: publicAlloc,
       });
-      return structuredClone(allocation);
+      return structuredClone(publicAlloc);
+    });
+  }
+
+  /** Internal read of raw allocation (includes tokens for SSH bootstrap & provider reconciliation). */
+  async getAllocationInternal(
+    allocationId: string,
+  ): Promise<DedicatedV1AllocationRecord | undefined> {
+    return await this.store.read((state) => {
+      const alloc = state.dedicatedV1Allocations.get(allocationId);
+      return alloc ? structuredClone(alloc) : undefined;
+    });
+  }
+
+  /** Record LightNode create receipt or error after durable startService(). */
+  async recordCreateReceipt(input: {
+    allocationId: string;
+    instanceId?: string;
+    createTaskUUID?: string;
+    lastError?: string;
+  }): Promise<DedicatedV1AllocationRecord> {
+    return await this.store.transaction((state) => {
+      const alloc = state.dedicatedV1Allocations.get(input.allocationId);
+      if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
+      if (input.instanceId) alloc.instanceId = input.instanceId;
+      if (input.createTaskUUID) alloc.createTaskUUID = input.createTaskUUID;
+      alloc.lastError = input.lastError;
+      alloc.updatedAt = this.now().toISOString();
+      return sanitizeAllocationForPublic(alloc);
+    });
+  }
+
+  /** Record reconciled provider state (IP / RUNNING|STARTED -> bootstrapping, or absent -> released). */
+  async recordReconciledProviderState(input: {
+    allocationId: string;
+    providerFound: boolean;
+    instanceId?: string;
+    status?: string;
+    ip?: string;
+  }): Promise<DedicatedV1AllocationRecord> {
+    return await this.store.transaction((state) => {
+      const alloc = state.dedicatedV1Allocations.get(input.allocationId);
+      if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
+      const nowIso = this.now().toISOString();
+      if (!input.providerFound) {
+        if (alloc.stage === "releasing") {
+          alloc.stage = "released";
+          alloc.releasedAt = nowIso;
+        }
+        alloc.updatedAt = nowIso;
+        return sanitizeAllocationForPublic(alloc);
+      }
+      if (input.instanceId) alloc.instanceId = input.instanceId;
+      if (input.ip) alloc.ip = input.ip;
+      if (
+        alloc.stage === "creating" &&
+        (input.status === "RUNNING" || input.status === "STARTED") &&
+        input.ip
+      ) {
+        alloc.stage = "bootstrapping";
+      }
+      alloc.updatedAt = nowIso;
+      return sanitizeAllocationForPublic(alloc);
+    });
+  }
+
+  /** Controlled TOFU host-key pinning: first observed key pins, any later mismatch fails closed. */
+  async pinOrVerifySshHostKey(
+    allocationId: string,
+    fingerprint: string,
+  ): Promise<void> {
+    await this.store.transaction((state) => {
+      const alloc = state.dedicatedV1Allocations.get(allocationId);
+      if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
+      const nowIso = this.now().toISOString();
+      if (!alloc.sshHostFingerprint) {
+        alloc.sshHostFingerprint = fingerprint;
+        alloc.sshPinnedAt = nowIso;
+        alloc.updatedAt = nowIso;
+      } else if (alloc.sshHostFingerprint !== fingerprint) {
+        throw new AccountError(
+          409,
+          "tofu_host_key_mismatch",
+          `TOFU_HOST_KEY_MISMATCH: pinned=${alloc.sshHostFingerprint} observed=${fingerprint}`,
+        );
+      }
+    });
+  }
+
+  /** Marks an allocation as releasing (refuses before saved unless forceEmergency=true). */
+  async beginRelease(input: {
+    allocationId: string;
+    deleteTaskUUID?: string;
+    forceEmergency?: boolean;
+  }): Promise<DedicatedV1AllocationRecord> {
+    return await this.store.transaction((state) => {
+      const alloc = state.dedicatedV1Allocations.get(input.allocationId);
+      if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
+      if (alloc.stage !== "saved" && !input.forceEmergency) {
+        throw new AccountError(409, "refuse_release_before_save");
+      }
+      alloc.stage = "releasing";
+      if (input.deleteTaskUUID) alloc.deleteTaskUUID = input.deleteTaskUUID;
+      alloc.updatedAt = this.now().toISOString();
+      return sanitizeAllocationForPublic(alloc);
+    });
+  }
+
+  /** Agent outbound one-time enrollment -> exchanges enrollmentToken for scoped agentToken. */
+  async enrollAgent(input: {
+    allocationId: string;
+    instanceId: string;
+    enrollmentToken: string;
+  }): Promise<{
+    agentToken: string;
+    leaseExpiresAtMs: number;
+    canonical?: DedicatedV1CanonicalSnapshot;
+  }> {
+    return await this.store.transaction((state) => {
+      const alloc = state.dedicatedV1Allocations.get(input.allocationId);
+      if (
+        !alloc ||
+        !alloc.instanceId ||
+        alloc.instanceId !== input.instanceId ||
+        !alloc.enrollmentToken ||
+        !safeTokenEqual(alloc.enrollmentToken, input.enrollmentToken)
+      ) {
+        throw new AccountError(401, "invalid_enrollment");
+      }
+      if (alloc.enrollmentConsumed) {
+        throw new AccountError(409, "enrollment_already_consumed");
+      }
+      const nowIso = this.now().toISOString();
+      alloc.enrollmentConsumed = true;
+      alloc.agentToken = this.createId("agtok");
+      alloc.stage = "enrolled";
+      alloc.updatedAt = nowIso;
+
+      const service = state.dedicatedV1Services.get(alloc.serviceId);
+      return {
+        agentToken: alloc.agentToken,
+        leaseExpiresAtMs: Date.parse(alloc.leaseExpiresAt),
+        ...(service?.canonical
+          ? { canonical: structuredClone(service.canonical) }
+          : {}),
+      };
+    });
+  }
+
+  private findAllocationByAgentToken(
+    state: BillingState,
+    token: string,
+  ): DedicatedV1AllocationRecord {
+    const alloc = [...state.dedicatedV1Allocations.values()].find(
+      (a) => a.agentToken && safeTokenEqual(a.agentToken, token),
+    );
+    if (!alloc) throw new AccountError(401, "unauthorized");
+    return alloc;
+  }
+
+  async markAgentReady(agentToken: string): Promise<{ allocationId: string }> {
+    return await this.store.transaction((state) => {
+      const alloc = this.findAllocationByAgentToken(state, agentToken);
+      const nowIso = this.now().toISOString();
+      alloc.stage = "ready";
+      alloc.readyAt ??= nowIso;
+      alloc.usage.reachedReadiness = true;
+      alloc.lastHeartbeatAt = nowIso;
+      alloc.updatedAt = nowIso;
+      return { allocationId: alloc.allocationId };
+    });
+  }
+
+  async agentHeartbeat(agentToken: string): Promise<{
+    desiredState: "running" | "stop";
+    leaseExpiresAt: number;
+  }> {
+    return await this.store.transaction((state) => {
+      const alloc = this.findAllocationByAgentToken(state, agentToken);
+      const nowIso = this.now().toISOString();
+      alloc.lastHeartbeatAt = nowIso;
+      alloc.updatedAt = nowIso;
+      return {
+        desiredState: alloc.desiredState,
+        leaseExpiresAt: Date.parse(alloc.leaseExpiresAt),
+      };
+    });
+  }
+
+  async prepareAgentSnapshot(input: {
+    agentToken: string;
+    sha256: string;
+    sizeBytes: number;
+    blobPrefix: string;
+  }): Promise<{
+    revisionId: string;
+    blobKey: string;
+    allocationId: string;
+    serviceId: string;
+  }> {
+    if (
+      !/^[a-f0-9]{64}$/.test(input.sha256) ||
+      !Number.isSafeInteger(input.sizeBytes) ||
+      input.sizeBytes < 1
+    ) {
+      throw new AccountError(400, "invalid_snapshot_metadata");
+    }
+    return await this.store.transaction((state) => {
+      const alloc = this.findAllocationByAgentToken(state, input.agentToken);
+      const nowIso = this.now().toISOString();
+      const revisionId = this.createId(`rev_g${alloc.generation}`);
+      const blobKey =
+        `${input.blobPrefix}/worlds/${alloc.serviceId}/${revisionId}.tar.gz`;
+      alloc.pendingUpload = {
+        revisionId,
+        blobKey,
+        sha256: input.sha256,
+        sizeBytes: input.sizeBytes,
+        createdAt: nowIso,
+      };
+      alloc.updatedAt = nowIso;
+      return {
+        revisionId,
+        blobKey,
+        allocationId: alloc.allocationId,
+        serviceId: alloc.serviceId,
+      };
+    });
+  }
+
+  /**
+   * Manifest-last snapshot commit: verifies metadata against pendingUpload,
+   * delegates exact Azure Blob byte/SHA-256 verification outside the transaction,
+   * then atomically promotes `service.canonical` and transitions stage -> "saved".
+   */
+  async commitAgentSnapshot(input: {
+    agentToken: string;
+    revisionId: string;
+    sha256: string;
+    sizeBytes: number;
+    verifyBlobExact: (target: {
+      key: string;
+      sha256: string;
+      sizeBytes: number;
+    }) => Promise<boolean>;
+  }): Promise<{
+    canonicalRevisionId: string;
+    allocationId: string;
+    serviceId: string;
+  }> {
+    // 1. Read pending upload outside lock before network I/O
+    const preflight = await this.store.read((state) => {
+      const alloc = this.findAllocationByAgentToken(state, input.agentToken);
+      const pending = alloc.pendingUpload;
+      if (!pending || pending.revisionId !== input.revisionId) {
+        throw new AccountError(409, "snapshot_pending_not_found");
+      }
+      if (
+        pending.sha256 !== input.sha256 ||
+        pending.sizeBytes !== input.sizeBytes
+      ) {
+        throw new AccountError(409, "snapshot_metadata_mismatch");
+      }
+      return {
+        allocationId: alloc.allocationId,
+        serviceId: alloc.serviceId,
+        pending: structuredClone(pending),
+      };
+    });
+
+    // 2. Streaming SHA-256 verification of Azure Blob bytes BEFORE committing canonical pointer
+    const verified = await input.verifyBlobExact({
+      key: preflight.pending.blobKey,
+      sha256: preflight.pending.sha256,
+      sizeBytes: preflight.pending.sizeBytes,
+    });
+    if (!verified) {
+      throw new AccountError(409, "snapshot_blob_verification_failed");
+    }
+
+    // 3. Atomic commit in MongoBillingStore
+    return await this.store.transaction((state) => {
+      const alloc = this.findAllocationByAgentToken(state, input.agentToken);
+      const pending = alloc.pendingUpload;
+      if (
+        !pending ||
+        pending.revisionId !== preflight.pending.revisionId ||
+        pending.sha256 !== preflight.pending.sha256 ||
+        pending.sizeBytes !== preflight.pending.sizeBytes
+      ) {
+        throw new AccountError(409, "snapshot_pending_not_found");
+      }
+      const service = state.dedicatedV1Services.get(alloc.serviceId);
+      if (!service) throw new AccountError(404, "dedicated_service_not_found");
+
+      const nowIso = this.now().toISOString();
+      service.canonical = {
+        revisionId: pending.revisionId,
+        allocationId: alloc.allocationId,
+        generation: alloc.generation,
+        blobKey: pending.blobKey,
+        sha256: pending.sha256,
+        sizeBytes: pending.sizeBytes,
+        committedAt: nowIso,
+      };
+      service.updatedAt = nowIso;
+
+      alloc.pendingUpload = undefined;
+      alloc.savedRevisionId = pending.revisionId;
+      alloc.stage = "saved";
+      alloc.stoppedAt ??= nowIso;
+      alloc.updatedAt = nowIso;
+
+      return {
+        canonicalRevisionId: pending.revisionId,
+        allocationId: alloc.allocationId,
+        serviceId: alloc.serviceId,
+      };
     });
   }
 

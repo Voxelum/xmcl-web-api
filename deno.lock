@@ -783,6 +783,7 @@
       "npm:mongodb@6.15.0",
       "npm:node-html-parser@^6.1.13",
       "npm:semver@7",
+      "npm:ssh2@1.17.0",
       "npm:xxhash-wasm@^1.1.0"
     ],
     "packageJson": {
@@ -795,6 +796,7 @@
         "npm:mongodb@6.15.0",
         "npm:node-html-parser@^6.1.13",
         "npm:semver@7",
+        "npm:ssh2@^1.17.0",
         "npm:typescript@^5.5.0",
         "npm:wrangler@^4.115.0",
         "npm:xxhash-wasm@^1.1.0"
