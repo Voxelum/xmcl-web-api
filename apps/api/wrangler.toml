@@ -99,7 +99,7 @@ store_id = "0cad074810f64be3b6ebe45c0189f558"
 secret_name = "STAGING_MOT_SSH_PRIVATE_KEY_B64"
 
 [env.staging.triggers]
-crons = []
+crons = ["*/5 * * * *"]
 
 [env.staging.queues]
 consumers = []

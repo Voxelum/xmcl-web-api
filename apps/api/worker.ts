@@ -26,6 +26,9 @@ import {
 import { isRetiredServicePath } from "../../src/realtime.ts";
 import { MongoBillingStore } from "../../src/ledger.ts";
 import { XmclPlusService } from "../../src/xmclPlus.ts";
+import { DedicatedRentalV1Service } from "../../src/dedicatedRentalV1.ts";
+import { DedicatedV1Orchestrator } from "../../src/dedicatedV1Orchestrator.ts";
+import { runDedicatedV1ScheduledSweep } from "../../src/dedicatedV1Sweeper.ts";
 
 export { AlertCooldownObject } from "../../src/cloudflare/alertCooldown.ts";
 export { DpopReplayObject } from "../../src/cloudflare/dpopReplay.ts";
@@ -128,14 +131,42 @@ export default {
           }
           const scheduledAt = new Date(controller.scheduledTime).toISOString();
           if (env.MONGO_CONNECION_STRING) {
+            const db = await getCloudflareDb(env);
+            const billingStore = new MongoBillingStore(db);
             const plusResult = await new XmclPlusService(
-              new MongoBillingStore(await getCloudflareDb(env)),
+              billingStore,
               { currency: env.BILLING_CURRENCY ?? "USD" },
             ).renewDue(new Date(controller.scheduledTime));
             console.log({
               event: "xmcl_plus.renewal.completed",
               ...plusResult,
             });
+            if (env.MOT_V1_ENABLED === "true") {
+              try {
+                const dedicatedService = new DedicatedRentalV1Service(
+                  billingStore,
+                  { currency: env.BILLING_CURRENCY ?? "USD" },
+                );
+                const dedicatedOrch = new DedicatedV1Orchestrator(
+                  dedicatedService,
+                  env,
+                );
+                const sweepResult = await runDedicatedV1ScheduledSweep(
+                  dedicatedService,
+                  dedicatedOrch,
+                  env,
+                );
+                console.log({
+                  event: "dedicated_v1.scheduled_sweep.completed",
+                  ...sweepResult,
+                });
+              } catch (error) {
+                console.error({
+                  event: "dedicated_v1.scheduled_sweep.failed",
+                  ...workerErrorFields(error),
+                });
+              }
+            }
           }
           const signer = createS3SigV4Presigner({
             endpoint: env.XMCL_VULTR_OBJECT_STORAGE_ENDPOINT,
