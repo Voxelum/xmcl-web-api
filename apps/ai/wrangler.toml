@@ -4,6 +4,14 @@ main = "worker.ts"
 compatibility_date = "2025-03-20"
 compatibility_flags = ["nodejs_compat_v2"]
 
+[alias]
+"cpu-features" = "../api/no-cpu-features.cjs"
+"./crypto/build/Release/sshcrypto.node" = "../api/no-sshcrypto.cjs"
+"./crypto/poly1305.js" = "../api/no-poly1305.cjs"
+
+[define]
+__dirname = "\"/bundle\""
+
 [vars]
 XMCL_DEPLOYMENT_ENVIRONMENT = "production"
 
@@ -35,6 +43,9 @@ binding = "AI"
 # ---------------------------------------------------------------------------
 [env.staging]
 name = "xmcl-web-ai-staging"
+
+[env.staging.define]
+__dirname = "\"/bundle\""
 
 [env.staging.vars]
 XMCL_DEPLOYMENT_ENVIRONMENT = "staging"

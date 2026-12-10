@@ -146,6 +146,22 @@ export interface AppConfig {
   XMCL_SHARED_RUNTIME_TERMS_VERSION?: string;
   /** Feature flag gating Dedicated Rental v1 routes (enabled on staging, off in production). */
   MOT_V1_ENABLED?: string;
+  LIGHTNODE_API_TOKEN?: string;
+  XMCL_AZURE_BLOB_ENDPOINT?: string;
+  XMCL_AZURE_BLOB_CONTAINER?: string;
+  XMCL_AZURE_STORAGE_ACCOUNT_NAME?: string;
+  XMCL_AZURE_STORAGE_ACCOUNT_KEY?: string;
+  MOT_V1_BLOB_PREFIX?: string;
+  MOT_V1_SSH_PRIVATE_KEY?: string;
+  MOT_V1_SSH_PRIVATE_KEY_B64?: string;
+  MOT_V1_LIGHTNODE_IMAGE_UUID?: string;
+  MOT_V1_LIGHTNODE_FIREWALL_UUID?: string;
+  MOT_V1_LIGHTNODE_SSH_KEY_UUID?: string;
+  MOT_V1_AGENT_BLOB_KEY?: string;
+  MOT_V1_AGENT_SHA256?: string;
+  MOT_V1_SERVER_JAR_URL?: string;
+  MOT_V1_SERVER_JAR_SHA256?: string;
+  MOT_V1_CONTROL_PLANE_URL?: string;
 }
 
 export function getConfig(c: Context): AppConfig {
