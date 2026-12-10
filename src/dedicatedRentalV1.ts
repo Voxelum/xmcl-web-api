@@ -570,6 +570,40 @@ export class DedicatedRentalV1Service {
     });
   }
 
+  /** Internal list of all non-terminal allocations (for scheduled orphan & lease sweeper). */
+  async listNonTerminalAllocations(): Promise<DedicatedV1AllocationRecord[]> {
+    return await this.store.read((state) =>
+      [...state.dedicatedV1Allocations.values()]
+        .filter((a) => a.stage !== "released" && a.stage !== "failed")
+        .map((a) => structuredClone(a))
+    );
+  }
+
+  /** Marks an active allocation as desiredState="stop" from scheduled lease expiry. */
+  async requestStopBySystem(
+    allocationId: string,
+    reason: string,
+  ): Promise<DedicatedV1AllocationRecord> {
+    return await this.store.transaction((state) => {
+      const alloc = state.dedicatedV1Allocations.get(allocationId);
+      if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
+      const nowIso = this.now().toISOString();
+      alloc.desiredState = "stop";
+      if (
+        alloc.stage === "ready" ||
+        alloc.stage === "enrolled" ||
+        alloc.stage === "bootstrapping"
+      ) {
+        alloc.stage = "stopping";
+      }
+      alloc.lastError = reason;
+      alloc.updatedAt = nowIso;
+      const service = state.dedicatedV1Services.get(alloc.serviceId);
+      if (service) service.updatedAt = nowIso;
+      return sanitizeAllocationForPublic(alloc);
+    });
+  }
+
   /** Internal read of raw allocation (includes tokens for SSH bootstrap & provider reconciliation). */
   async getAllocationInternal(
     allocationId: string,

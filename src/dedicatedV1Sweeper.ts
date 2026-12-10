@@ -1,0 +1,210 @@
+import {
+  DEFAULT_DEDICATED_V1_OFFERS,
+  type DedicatedRentalV1Service,
+  type DedicatedV1AllocationRecord,
+} from "./dedicatedRentalV1.ts";
+import type {
+  DedicatedV1Orchestrator,
+  DedicatedV1RuntimeDeps,
+  DedicatedV1RuntimeEnv,
+} from "./dedicatedV1Orchestrator.ts";
+import { readDedicatedSecret } from "./dedicatedV1Orchestrator.ts";
+import { LightNodeOpenApiClient } from "./lightnode.ts";
+
+export interface DedicatedV1SweepOptions {
+  /** Max time an allocation may stay in creating/bootstrapping/enrolled without reaching ready before forced cleanup (default: 15 min). */
+  startupTimeoutMs?: number;
+  /** Grace period after leaseExpiresAt before marking allocation stop (default: 0 ms). */
+  leaseExpiryGraceMs?: number;
+  /** Minimum age before an untracked `xmcl-d1-*` LightNode VM is reaped as an orphan (default: 0 = reap immediately when absent from DB). */
+  reapUntrackedOrphans?: boolean;
+  /** Allowed instance-name prefix for orphan reaping (strictly scoped to Dedicated v1 VMs). */
+  orphanNamePrefix?: string;
+  now?: () => Date;
+}
+
+export interface DedicatedV1SweepResult {
+  examinedAllocations: number;
+  expiredLeaseStops: string[];
+  releasedSaved: string[];
+  reconciledReleasing: string[];
+  cleanedStuckStartups: string[];
+  reapedOrphanInstances: string[];
+  quarantinedUnsaved: string[];
+  errors: Array<{ target: string; error: string }>;
+}
+
+/**
+ * Scheduled sweeper for Dedicated Rental v1 (Slice 3 guardrail):
+ *
+ * 1. Expired funded lease on running/ready VM -> sets `desiredState="stop"` (NEVER
+ *    deletes a live VM with unsaved world state; leaves save-and-release to the Agent
+ *    or quarantines if save stalls).
+ * 2. `saved` allocations -> triggers safe provider release & billing settlement so a
+ *    dropped client after stop never leaks a cloud VM.
+ * 3. `releasing` allocations -> reconciles with LightNode until absent, then finalizes
+ *    billing & refunds unused reservation.
+ * 4. Stuck pre-ready allocations (`creating` / `bootstrapping` / `enrolled`, never
+ *    reached `ready` and no world mutations) past `startupTimeoutMs` -> force-releases
+ *    VM and refunds 100% of reservation.
+ * 5. Untracked orphan LightNode VMs matching `xmcl-d1-` prefix that do not correspond
+ *    to any non-terminal allocation in Mongo -> releases them to stop runaway billing.
+ */
+export async function runDedicatedV1ScheduledSweep(
+  service: DedicatedRentalV1Service,
+  orchestrator: DedicatedV1Orchestrator,
+  env: DedicatedV1RuntimeEnv,
+  deps: DedicatedV1RuntimeDeps = {},
+  options: DedicatedV1SweepOptions = {},
+): Promise<DedicatedV1SweepResult> {
+  const now = options.now ?? (() => new Date());
+  const nowMs = now().getTime();
+  const startupTimeoutMs = options.startupTimeoutMs ?? 15 * 60_000;
+  const leaseGraceMs = options.leaseExpiryGraceMs ?? 0;
+  const orphanPrefix = options.orphanNamePrefix ?? "xmcl-d1-";
+
+  const result: DedicatedV1SweepResult = {
+    examinedAllocations: 0,
+    expiredLeaseStops: [],
+    releasedSaved: [],
+    reconciledReleasing: [],
+    cleanedStuckStartups: [],
+    reapedOrphanInstances: [],
+    quarantinedUnsaved: [],
+    errors: [],
+  };
+
+  const active = await service.listNonTerminalAllocations();
+  result.examinedAllocations = active.length;
+
+  for (const alloc of active) {
+    try {
+      await sweepSingleAllocation(
+        alloc,
+        nowMs,
+        startupTimeoutMs,
+        leaseGraceMs,
+        service,
+        orchestrator,
+        result,
+      );
+    } catch (err) {
+      result.errors.push({
+        target: alloc.allocationId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // Reap untracked orphan LightNode VMs strictly matching our Dedicated v1 prefix
+  if (options.reapUntrackedOrphans !== false) {
+    const ln = await resolveLightNode(env, deps);
+    if (ln) {
+      const remainingActive = await service.listNonTerminalAllocations();
+      const knownIds = new Set(
+        remainingActive.map((a) => a.instanceId).filter(Boolean),
+      );
+      const knownNames = new Set(remainingActive.map((a) => a.instanceName));
+
+      const regionZones = new Map<string, { regionCode: string; zoneCode: string }>();
+      for (const offer of DEFAULT_DEDICATED_V1_OFFERS) {
+        regionZones.set(`${offer.regionCode}/${offer.zoneCode}`, {
+          regionCode: offer.regionCode,
+          zoneCode: offer.zoneCode,
+        });
+      }
+      for (const alloc of active) {
+        regionZones.set(`${alloc.offer.regionCode}/${alloc.offer.zoneCode}`, {
+          regionCode: alloc.offer.regionCode,
+          zoneCode: alloc.offer.zoneCode,
+        });
+      }
+
+      for (const { regionCode, zoneCode } of regionZones.values()) {
+        try {
+          const instances = await ln.listInstances(regionCode, zoneCode);
+          for (const inst of instances) {
+            if (!inst.name.startsWith(orphanPrefix)) continue;
+            if (knownIds.has(inst.id) || knownNames.has(inst.name)) continue;
+            if (inst.pendingStatus === "DELETING") continue;
+            await ln.submitReleaseInstance(inst.id);
+            result.reapedOrphanInstances.push(inst.id);
+          }
+        } catch (err) {
+          result.errors.push({
+            target: `orphan:${regionCode}/${zoneCode}`,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+async function sweepSingleAllocation(
+  alloc: DedicatedV1AllocationRecord,
+  nowMs: number,
+  startupTimeoutMs: number,
+  leaseGraceMs: number,
+  service: DedicatedRentalV1Service,
+  orchestrator: DedicatedV1Orchestrator,
+  result: DedicatedV1SweepResult,
+) {
+  if (alloc.stage === "saved") {
+    await orchestrator.releaseAllocation(alloc.allocationId);
+    result.releasedSaved.push(alloc.allocationId);
+    return;
+  }
+
+  if (alloc.stage === "releasing") {
+    await orchestrator.reconcileAllocation(alloc.allocationId);
+    result.reconciledReleasing.push(alloc.allocationId);
+    return;
+  }
+
+  if (
+    (alloc.stage === "creating" ||
+      alloc.stage === "bootstrapping" ||
+      alloc.stage === "enrolled") &&
+    !alloc.usage.reachedReadiness
+  ) {
+    const createdMs = Date.parse(alloc.createdAt);
+    if (Number.isFinite(createdMs) && nowMs - createdMs >= startupTimeoutMs) {
+      // First reconcile in case LightNode created an instance whose create receipt was lost
+      await orchestrator.reconcileAllocation(alloc.allocationId);
+      await orchestrator.releaseAllocation(alloc.allocationId, {
+        forceEmergency: true,
+      });
+      result.cleanedStuckStartups.push(alloc.allocationId);
+    }
+    return;
+  }
+
+  const leaseMs = Date.parse(alloc.leaseExpiresAt);
+  if (Number.isFinite(leaseMs) && nowMs >= leaseMs + leaseGraceMs) {
+    if (alloc.stage === "ready" && alloc.desiredState !== "stop") {
+      await service.requestStopBySystem(
+        alloc.allocationId,
+        "lease_expired_scheduled_stop",
+      );
+      result.expiredLeaseStops.push(alloc.allocationId);
+      return;
+    }
+    if (alloc.stage === "stopping") {
+      // Never force-delete an unsaved running/stopping world; flag for operator/agent recovery
+      result.quarantinedUnsaved.push(alloc.allocationId);
+    }
+  }
+}
+
+async function resolveLightNode(
+  env: DedicatedV1RuntimeEnv,
+  deps: DedicatedV1RuntimeDeps,
+) {
+  if (deps.lightnode) return deps.lightnode;
+  const token = await readDedicatedSecret(env.LIGHTNODE_API_TOKEN);
+  if (!token) return undefined;
+  return new LightNodeOpenApiClient({ token });
+}

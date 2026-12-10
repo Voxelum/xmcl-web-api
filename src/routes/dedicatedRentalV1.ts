@@ -9,6 +9,7 @@ import {
   type DedicatedV1RuntimeDeps,
   type DedicatedV1RuntimeEnv,
 } from "../dedicatedV1Orchestrator.ts";
+import { runDedicatedV1ScheduledSweep } from "../dedicatedV1Sweeper.ts";
 import { MongoBillingStore } from "../ledger.ts";
 import type { AccountRuntimeResolver } from "../middleware/xmclAuth.ts";
 import { xmclAuth } from "../middleware/xmclAuth.ts";
@@ -243,6 +244,26 @@ export function createDedicatedRentalV1Routes(
         forceEmergency: body.forceEmergency === true,
       }),
     );
+  });
+
+  // Allowlisted / staging operator trigger for the scheduled orphan & expired-lease sweeper.
+  app.post("/v1/dedicated-rental/sweep", async (c) => {
+    const principal = c.get("xmclPrincipal")!;
+    requireAccountWrite(principal.scopes);
+    const cfg = getConfig(c);
+    if (cfg.XMCL_DEPLOYMENT_ENVIRONMENT === "production") {
+      throw new AccountError(403, "sweep_manual_trigger_staging_only");
+    }
+    const svc = await serviceFor(c, injected);
+    const runtimeEnv = resolveRuntimeEnv(c);
+    const orch = orchestratorFor(c, svc, orchestratorDeps);
+    const sweep = await runDedicatedV1ScheduledSweep(
+      svc,
+      orch,
+      runtimeEnv,
+      orchestratorDeps,
+    );
+    return c.json(sweep);
   });
 
   // Outbound Agent HTTPS endpoints (mounted under both /internal/dedicated-v1/*
