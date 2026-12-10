@@ -7,11 +7,30 @@ export interface DedicatedV1BootstrapScriptOptions {
   agentDownloadUrl: string;
   agentSha256: string;
   agentConfigJson: string;
+  /**
+   * Optional pre-mirrored JRE 21 `.tar.gz` URL (e.g., Azure Blob SAS or
+   * Adoptium Temurin direct archive). Downloaded & extracted in parallel with
+   * the Go agent when `java` >= 21 is not already present on the VM, avoiding
+   * the 60-100s `apt-get install openjdk-21-jre-headless` bottleneck.
+   */
+  jreDownloadUrl?: string;
+  /** Optional expected SHA-256 (hex) for `jreDownloadUrl`. */
+  jreSha256?: string;
 }
+
+const DEFAULT_ADOPTIUM_JRE21_LINUX_X64_URL =
+  "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jre/hotspot/normal/eclipse";
 
 /**
  * Generates the idempotent one-shot bootstrap shell script executed over
  * controlled TOFU SSH on a fresh LightNode Ubuntu VM.
+ *
+ * Boot-time optimizations:
+ * - Fast path: if `java` >= 21 is already installed (e.g. pre-baked custom
+ *   image), JRE installation is skipped completely (~3-5s total bootstrap).
+ * - Bare-VM path: downloads the Go agent and a Temurin/mirrored JRE 21
+ *   `.tar.gz` **in parallel** (~10-20s), falling back to `apt-get` only if the
+ *   direct archive download fails.
  *
  * Security & operational properties:
  * - Runs the Go agent as unprivileged system user `xmcl-mc` (never root).
@@ -50,16 +69,42 @@ export function buildDedicatedV1BootstrapScript(
     "",
   ].join("\n");
   const serviceUnitB64 = Buffer.from(serviceUnit, "utf8").toString("base64");
+  const jreUrl = opts.jreDownloadUrl || DEFAULT_ADOPTIUM_JRE21_LINUX_X64_URL;
+  const jreShaCheck = opts.jreSha256
+    ? `echo '${opts.jreSha256}  /tmp/xmcl-jre21.tar.gz' | sha256sum -c - && `
+    : "";
 
   return [
     "set -euo pipefail",
     "export DEBIAN_FRONTEND=noninteractive",
     "if ! id -u xmcl-mc >/dev/null 2>&1; then useradd --system --no-create-home --shell /usr/sbin/nologin xmcl-mc; fi",
-    "if ! command -v java >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq --no-install-recommends openjdk-21-jre-headless curl ca-certificates tar gzip; fi",
     "mkdir -p /opt/xmcl-dedicated /var/lib/xmcl-dedicated /etc/xmcl-dedicated /var/log/xmcl-dedicated",
-    `curl -fsSL -o /opt/xmcl-dedicated/xmcl-dedicated-agent '${opts.agentDownloadUrl}'`,
-    `echo '${opts.agentSha256}  /opt/xmcl-dedicated/xmcl-dedicated-agent' | sha256sum -c -`,
-    "chmod 755 /opt/xmcl-dedicated/xmcl-dedicated-agent",
+    "has_java21() {",
+    "  if [ -x /opt/xmcl-dedicated/jre/bin/java ]; then ln -sf /opt/xmcl-dedicated/jre/bin/java /usr/local/bin/java; fi",
+    "  if ! command -v java >/dev/null 2>&1; then return 1; fi",
+    "  local ver",
+    "  ver=$(java -version 2>&1 | awk -F '\"' '/version/ {print $2}' | awk -F '[._]' '{print $1}')",
+    "  [ -n \"$ver\" ] && [ \"$ver\" -ge 21 ] 2>/dev/null",
+    "}",
+    "install_jre21() {",
+    "  if has_java21; then return 0; fi",
+    `  if curl -fsSL --retry 2 --connect-timeout 10 -o /tmp/xmcl-jre21.tar.gz '${jreUrl}' && ${jreShaCheck}mkdir -p /opt/xmcl-dedicated/jre && tar -xzf /tmp/xmcl-jre21.tar.gz --strip-components=1 -C /opt/xmcl-dedicated/jre && rm -f /tmp/xmcl-jre21.tar.gz && ln -sf /opt/xmcl-dedicated/jre/bin/java /usr/local/bin/java && has_java21; then`,
+    "    return 0",
+    "  fi",
+    "  rm -rf /tmp/xmcl-jre21.tar.gz /opt/xmcl-dedicated/jre",
+    "  apt-get update -qq && apt-get install -y -qq --no-install-recommends openjdk-21-jre-headless curl ca-certificates tar gzip",
+    "}",
+    "install_agent() {",
+    `  curl -fsSL --retry 2 --connect-timeout 10 -o /opt/xmcl-dedicated/xmcl-dedicated-agent '${opts.agentDownloadUrl}'`,
+    `  echo '${opts.agentSha256}  /opt/xmcl-dedicated/xmcl-dedicated-agent' | sha256sum -c -`,
+    "  chmod 755 /opt/xmcl-dedicated/xmcl-dedicated-agent",
+    "}",
+    "install_jre21 &",
+    "PID_JRE=$!",
+    "install_agent &",
+    "PID_AGENT=$!",
+    "wait $PID_JRE",
+    "wait $PID_AGENT",
     `echo '${configB64}' | base64 -d > /etc/xmcl-dedicated/agent.json`,
     "chown -R xmcl-mc:xmcl-mc /var/lib/xmcl-dedicated /var/log/xmcl-dedicated",
     "chown xmcl-mc:xmcl-mc /etc/xmcl-dedicated/agent.json",
@@ -85,6 +130,8 @@ export interface DedicatedV1SshBootstrapOptions {
   agentDownloadUrl: string;
   agentSha256: string;
   agentConfigJson: string;
+  jreDownloadUrl?: string;
+  jreSha256?: string;
   timeoutMs?: number;
 }
 
@@ -100,6 +147,8 @@ export async function runDedicatedV1TofuSshBootstrap(
     agentDownloadUrl: opts.agentDownloadUrl,
     agentSha256: opts.agentSha256,
     agentConfigJson: opts.agentConfigJson,
+    jreDownloadUrl: opts.jreDownloadUrl,
+    jreSha256: opts.jreSha256,
   });
 
   return await new Promise((resolve, reject) => {

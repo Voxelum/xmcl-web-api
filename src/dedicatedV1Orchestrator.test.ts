@@ -17,6 +17,11 @@ Deno.test("buildDedicatedV1BootstrapScript hardens systemd with unprivileged xmc
     agentConfigJson: JSON.stringify({ allocationId: "dalloc_1" }),
   });
   assert.match(script, /useradd --system --no-create-home --shell \/usr\/sbin\/nologin xmcl-mc/);
+  assert.match(script, /has_java21\(\)/);
+  assert.match(script, /install_jre21 &/);
+  assert.match(script, /install_agent &/);
+  assert.match(script, /wait \$PID_JRE/);
+  assert.match(script, /wait \$PID_AGENT/);
   assert.match(script, /chown xmcl-mc:xmcl-mc \/etc\/xmcl-dedicated\/agent\.json/);
   assert.match(script, /chmod 600 \/etc\/xmcl-dedicated\/agent\.json/);
   assert.match(script, /xmcl-dedicated-agent\.service/);
@@ -414,4 +419,201 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
   const g2Enrolled = await g2Enroll.json();
   assert.equal(g2Enrolled.restoreSha256, worldSha);
   assert.ok(g2Enrolled.restoreUrl.includes(encodeURIComponent(blobKey)));
+});
+
+Deno.test("DedicatedV1Orchestrator syncs Cloudflare DNS on IP discovery, subdomain update, stop, and release", async () => {
+  let clock = Date.parse("2026-12-12T10:00:00.000Z");
+  let seq = 0;
+  const store = new MemoryBillingStore();
+  const billing = new BillingService(store, {
+    currency: "USD",
+    rates: [],
+    now: () => new Date(clock),
+    createId: (p) => `${p}_${++seq}`,
+  });
+  const dedicated = new DedicatedRentalV1Service(store, {
+    currency: "USD",
+    dnsBaseDomain: "play-staging.xmcl.app",
+    now: () => new Date(clock),
+    createId: (p) => `${p}_${++seq}`,
+  });
+  await billing.applyAdminOperation({
+    operationId: "fund-dns-test",
+    action: "balance_adjust",
+    accountId: "acc-dns",
+    amountMinor: 2000,
+    reason: "test",
+  });
+
+  const dnsOps: Array<{ op: "upsert" | "delete"; fqdn: string; ip?: string }> = [];
+  const fakeDns = {
+    async upsertARecord(fqdn: string, ip: string) {
+      dnsOps.push({ op: "upsert", fqdn, ip });
+    },
+    async deleteARecord(fqdn: string) {
+      dnsOps.push({ op: "delete", fqdn });
+    },
+  };
+
+  let instanceAlive = false;
+  const fakeLightNode = {
+    async submitCreateInstance() {
+      instanceAlive = true;
+      return { instanceId: "ecs-dns-1", asyncTaskUUID: "task-create-1" };
+    },
+    async getInstance(id: string) {
+      if (!instanceAlive || id !== "ecs-dns-1") return undefined;
+      return {
+        id: "ecs-dns-1",
+        name: "xmcl-d1-g1-test",
+        status: "STARTED",
+        pendingStatus: "NONE",
+        address: "198.51.100.42",
+      };
+    },
+    async listInstances() {
+      if (!instanceAlive) return [];
+      return [
+        {
+          id: "ecs-dns-1",
+          name: "xmcl-d1-g1-test",
+          status: "STARTED",
+          pendingStatus: "NONE",
+          address: "198.51.100.42",
+        },
+      ];
+    },
+    async submitReleaseInstance() {
+      instanceAlive = false;
+      return { asyncTaskUUID: "task-del-1" };
+    },
+  };
+
+  const app = new Hono<AppEnv>();
+  const fakeResolve = () =>
+    Promise.resolve({
+      sessions: {
+        verify: () =>
+          Promise.resolve({
+            accountId: "acc-dns",
+            sessionId: "sess-dns",
+            scopes: ["account:read", "account:write"],
+          }),
+      },
+    }) as any;
+
+  const runtimeEnv = {
+    MOT_V1_ENABLED: "true",
+    MOT_V1_LIGHTNODE_IMAGE_UUID: "img-test",
+    MOT_V1_LIGHTNODE_FIREWALL_UUID: "fw-test",
+    MOT_V1_LIGHTNODE_SSH_KEY_UUID: "key-test",
+    MOT_V1_DNS_BASE_DOMAIN: "play-staging.xmcl.app",
+  } as any;
+
+  app.route(
+    "/",
+    createDedicatedRentalV1Routes(dedicated, fakeResolve, {
+      lightnode: fakeLightNode as any,
+      dns: fakeDns,
+      now: () => new Date(clock),
+    }),
+  );
+
+  const authHeaders = (idemp?: string): Record<string, string> => ({
+    authorization: "Bearer test-token",
+    "content-type": "application/json",
+    ...(idemp ? { "idempotency-key": idemp } : {}),
+  });
+
+  // 1. Offers endpoint includes dnsBaseDomain
+  const offersRes = await app.request("/v1/dedicated-rental/offers", {
+    headers: authHeaders(),
+  });
+  assert.equal(offersRes.status, 200);
+  const offersBody = await offersRes.json();
+  assert.equal(offersBody.dnsBaseDomain, "play-staging.xmcl.app");
+
+  // 2. Create service with subdomain
+  const createRes = await app.request(
+    "/v1/dedicated-rental/services",
+    {
+      method: "POST",
+      headers: authHeaders("dns-sub-1"),
+      body: JSON.stringify({
+        offerId: "together-camp-tpe",
+        offerVersion: 1,
+        name: "DNS Test",
+        subdomain: "alpha-smp",
+      }),
+    },
+    runtimeEnv,
+  );
+  assert.equal(createRes.status, 201);
+  const svc = await createRes.json();
+  assert.equal(svc.subdomain, "alpha-smp");
+  assert.equal(svc.hostname, "alpha-smp.play-staging.xmcl.app");
+
+  // 3. Start + reconcile -> upserts A record for alpha-smp.play-staging.xmcl.app
+  const startRes = await app.request(
+    `/v1/dedicated-rental/services/${svc.serviceId}/start`,
+    { method: "POST", headers: authHeaders("dns-start-1") },
+    runtimeEnv,
+  );
+  assert.equal(startRes.status, 202);
+
+  const recRes = await app.request(
+    `/v1/dedicated-rental/services/${svc.serviceId}/reconcile`,
+    { method: "POST", headers: authHeaders() },
+    runtimeEnv,
+  );
+  assert.equal(recRes.status, 200);
+  assert.deepEqual(dnsOps, [
+    { op: "upsert", fqdn: "alpha-smp.play-staging.xmcl.app", ip: "198.51.100.42" },
+  ]);
+
+  // 4. PUT /subdomain while active VM has IP -> upserts new hostname & deletes old hostname
+  const renameRes = await app.request(
+    `/v1/dedicated-rental/services/${svc.serviceId}/subdomain`,
+    {
+      method: "PUT",
+      headers: authHeaders(),
+      body: JSON.stringify({ subdomain: "beta-smp" }),
+    },
+    runtimeEnv,
+  );
+  assert.equal(renameRes.status, 200);
+  const renamed = await renameRes.json();
+  assert.equal(renamed.hostname, "beta-smp.play-staging.xmcl.app");
+  assert.deepEqual(dnsOps.slice(1), [
+    { op: "upsert", fqdn: "beta-smp.play-staging.xmcl.app", ip: "198.51.100.42" },
+    { op: "delete", fqdn: "alpha-smp.play-staging.xmcl.app" },
+  ]);
+
+  // 5. Stop -> deletes A record for beta-smp.play-staging.xmcl.app
+  const stopRes = await app.request(
+    `/v1/dedicated-rental/services/${svc.serviceId}/stop`,
+    { method: "POST", headers: authHeaders("dns-stop-1") },
+    runtimeEnv,
+  );
+  assert.equal(stopRes.status, 202);
+  assert.deepEqual(dnsOps[dnsOps.length - 1], {
+    op: "delete",
+    fqdn: "beta-smp.play-staging.xmcl.app",
+  });
+
+  // 6. Release -> also deletes A record (idempotent) before releasing VM
+  const relRes = await app.request(
+    `/v1/dedicated-rental/services/${svc.serviceId}/release`,
+    {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ forceEmergency: true }),
+    },
+    runtimeEnv,
+  );
+  assert.equal(relRes.status, 200);
+  assert.deepEqual(dnsOps[dnsOps.length - 1], {
+    op: "delete",
+    fqdn: "beta-smp.play-staging.xmcl.app",
+  });
 });

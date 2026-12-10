@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { Hono } from "hono";
+import { AccountError } from "./account.ts";
 import { BillingService } from "./billing.ts";
 import { MemoryBillingStore } from "./ledger.ts";
-import { DedicatedRentalV1Service } from "./dedicatedRentalV1.ts";
+import {
+  DedicatedRentalV1Service,
+  sanitizeSubdomainCandidate,
+  validateSubdomainLabel,
+} from "./dedicatedRentalV1.ts";
 import { createDedicatedRentalV1Routes } from "./routes/dedicatedRentalV1.ts";
 import { createProductionApp } from "./productionComposition.ts";
 import type { AppEnv } from "./types.ts";
@@ -259,9 +264,13 @@ Deno.test("DedicatedRentalV1 routes are gated off by default in production and a
   });
   assert.equal(offersRes.status, 200);
   const offersBody = await offersRes.json();
-  assert.equal(offersBody.offers.length, 1);
-  assert.equal(offersBody.offers[0].offerId, "dedicated-tpe-4g");
+  assert.equal(offersBody.offers.length, 3);
+  assert.deepEqual(
+    offersBody.offers.map((o: { offerId: string }) => o.offerId),
+    ["together-camp-tpe", "together-lodge-tpe", "together-village-tpe"],
+  );
 
+  // Legacy offerId alias ("dedicated-tpe-4g") still resolves cleanly to Camp
   const createRes = await app.request("/v1/dedicated-rental/services", {
     method: "POST",
     headers: {
@@ -273,6 +282,7 @@ Deno.test("DedicatedRentalV1 routes are gated off by default in production and a
   });
   assert.equal(createRes.status, 201);
   const created = await createRes.json();
+  assert.equal(created.offer.offerId, "together-camp-tpe");
 
   const startRes = await app.request(
     `/v1/dedicated-rental/services/${created.serviceId}/start`,
@@ -298,3 +308,128 @@ Deno.test("DedicatedRentalV1 routes are gated off by default in production and a
   );
   assert.equal(stopRes.status, 202);
 });
+
+Deno.test("DedicatedRentalV1 subdomain sanitization, validation, and first-come-first-served uniqueness", async () => {
+  // Sanitization edge cases
+  assert.equal(sanitizeSubdomainCandidate("My_Cool SMP 2026!"), "my-cool-smp-2026");
+  assert.equal(sanitizeSubdomainCandidate("  ---Alpha__Beta---  "), "alpha-beta");
+  assert.equal(sanitizeSubdomainCandidate("我的服务器 survival"), "survival");
+  assert.equal(sanitizeSubdomainCandidate("我的服务器"), undefined);
+  assert.equal(sanitizeSubdomainCandidate("ab"), undefined); // too short (<3)
+  assert.equal(sanitizeSubdomainCandidate("api-staging"), undefined); // reserved
+  assert.equal(sanitizeSubdomainCandidate("WWW"), undefined); // reserved
+  assert.equal(
+    sanitizeSubdomainCandidate("a".repeat(40)),
+    "a".repeat(32),
+  );
+
+  // Validation errors
+  assert.equal(validateSubdomainLabel("  My-SMP-1  "), "my-smp-1");
+  await assert.rejects(
+    async () => validateSubdomainLabel("ab"),
+    (err: unknown) => err instanceof AccountError && err.status === 422 && err.code === "invalid_subdomain",
+  );
+  await assert.rejects(
+    async () => validateSubdomainLabel("-bad-label"),
+    (err: unknown) => err instanceof AccountError && err.status === 422 && err.code === "invalid_subdomain",
+  );
+  await assert.rejects(
+    async () => validateSubdomainLabel("play-staging"),
+    (err: unknown) => err instanceof AccountError && err.status === 422 && err.code === "subdomain_reserved",
+  );
+
+  // First-come-first-served uniqueness across two accounts
+  const store = new MemoryBillingStore();
+  const billing = new BillingService(store, { currency: "USD", rates: [] });
+  const dedicated = new DedicatedRentalV1Service(store, {
+    currency: "USD",
+    dnsBaseDomain: "play-staging.xmcl.app",
+  });
+  assert.equal(dedicated.listOffers().dnsBaseDomain, "play-staging.xmcl.app");
+
+  for (const acc of ["acc-a", "acc-b"]) {
+    await billing.applyAdminOperation({
+      operationId: `fund-${acc}`,
+      action: "balance_adjust",
+      accountId: acc,
+      amountMinor: 2000,
+      reason: "test",
+    });
+  }
+
+  const svcA = await dedicated.createService({
+    accountId: "acc-a",
+    offerId: "together-camp-tpe",
+    offerVersion: 1,
+    name: "A's SMP",
+    subdomain: "My-SMP",
+    idempotencyKey: "create-a",
+  });
+  assert.equal(svcA.subdomain, "my-smp");
+  assert.equal(svcA.hostname, "my-smp.play-staging.xmcl.app");
+
+  // Second account trying to claim the same subdomain fails with 409 subdomain_taken
+  await assert.rejects(
+    () =>
+      dedicated.createService({
+        accountId: "acc-b",
+        offerId: "together-camp-tpe",
+        offerVersion: 1,
+        name: "B's SMP",
+        subdomain: "my-smp",
+        idempotencyKey: "create-b-dup",
+      }),
+    (err: unknown) => err instanceof AccountError && err.status === 409 && err.code === "subdomain_taken",
+  );
+
+  // Second account creates with a different subdomain, then tries to rename to acc-a's subdomain -> 409
+  const svcB = await dedicated.createService({
+    accountId: "acc-b",
+    offerId: "together-camp-tpe",
+    offerVersion: 1,
+    name: "B's SMP",
+    subdomain: "other-smp",
+    idempotencyKey: "create-b-ok",
+  });
+  await assert.rejects(
+    () =>
+      dedicated.updateServiceSubdomain({
+        accountId: "acc-b",
+        serviceId: svcB.serviceId,
+        subdomain: "my-smp",
+      }),
+    (err: unknown) => err instanceof AccountError && err.status === 409 && err.code === "subdomain_taken",
+  );
+
+  // Same service updating to its own subdomain is an idempotent no-op
+  const noop = await dedicated.updateServiceSubdomain({
+    accountId: "acc-a",
+    serviceId: svcA.serviceId,
+    subdomain: "MY-SMP",
+  });
+  assert.equal(noop.service.subdomain, "my-smp");
+  assert.equal(noop.previousHostname, "my-smp.play-staging.xmcl.app");
+  assert.equal(noop.nextHostname, "my-smp.play-staging.xmcl.app");
+
+  // Account A renames to a new subdomain, freeing "my-smp" for Account B
+  const renamedA = await dedicated.updateServiceSubdomain({
+    accountId: "acc-a",
+    serviceId: svcA.serviceId,
+    subdomain: "alpha-smp",
+  });
+  assert.equal(renamedA.previousHostname, "my-smp.play-staging.xmcl.app");
+  assert.equal(renamedA.nextHostname, "alpha-smp.play-staging.xmcl.app");
+  assert.equal(renamedA.service.hostname, "alpha-smp.play-staging.xmcl.app");
+
+  const claimedB = await dedicated.updateServiceSubdomain({
+    accountId: "acc-b",
+    serviceId: svcB.serviceId,
+    subdomain: "my-smp",
+  });
+  assert.equal(claimedB.service.hostname, "my-smp.play-staging.xmcl.app");
+
+  // getService / listServices hydrate hostname even if saved without dnsBaseDomain initially
+  const listed = await dedicated.listServices("acc-b");
+  assert.equal(listed.services[0].hostname, "my-smp.play-staging.xmcl.app");
+});
+

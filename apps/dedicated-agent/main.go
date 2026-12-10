@@ -168,29 +168,69 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.leaseExpiresAt = enrollResp.LeaseExpiresAt
 	log.Printf("[agent] enrolled successfully, leaseExpiresAt=%d", a.leaseExpiresAt)
 
-	// 2. Setup runtime (Vanilla / Fabric / Forge / NeoForge)
-	launchCmd, err := a.setupRuntime(ctx, enrollResp)
-	if err != nil {
-		return fmt.Errorf("setup runtime: %w", err)
-	}
+	// 2-4. Download runtime + lean modpack bundle/remote mods + canonical world snapshot concurrently
+	// (extraction happens in deterministic order after downloads complete: runtime -> bundle -> restore).
+	var (
+		launchCmd    LaunchSpec
+		runtimeErr   error
+		modpackErr   error
+		restoreErr   error
+		restorePath  string
+		prepWG       sync.WaitGroup
+		prepCtx, cancelPrep = context.WithCancel(ctx)
+	)
+	defer cancelPrep()
 
-	// 3. Apply lean modpack bundle (overrides/configs/local fallback mods) + concurrent remote mod downloads
+	prepWG.Add(1)
+	go func() {
+		defer prepWG.Done()
+		launchCmd, runtimeErr = a.setupRuntime(prepCtx, enrollResp)
+		if runtimeErr != nil {
+			cancelPrep()
+		}
+	}()
+
 	if enrollResp.Modpack != nil {
-		if err := a.applyModpack(ctx, enrollResp.Modpack); err != nil {
-			return fmt.Errorf("apply modpack: %w", err)
-		}
+		prepWG.Add(1)
+		go func() {
+			defer prepWG.Done()
+			modpackErr = a.applyModpack(prepCtx, enrollResp.Modpack)
+			if modpackErr != nil {
+				cancelPrep()
+			}
+		}()
 	}
 
-	// 4. Restore canonical world snapshot if present (world/ + server state overlays safely)
 	if enrollResp.RestoreURL != "" {
-		archivePath := filepath.Join(a.cfg.WorkDir, "restore.tar.gz")
-		if err := a.downloadVerified(ctx, enrollResp.RestoreURL, archivePath, HashExpect{SHA256: enrollResp.RestoreSHA256}); err != nil {
-			return fmt.Errorf("download restore archive: %w", err)
-		}
-		if err := extractTarGz(archivePath, a.worldDir); err != nil {
+		restorePath = filepath.Join(a.cfg.WorkDir, "restore.tar.gz")
+		prepWG.Add(1)
+		go func() {
+			defer prepWG.Done()
+			restoreErr = a.downloadVerified(prepCtx, enrollResp.RestoreURL, restorePath, HashExpect{SHA256: enrollResp.RestoreSHA256})
+			if restoreErr != nil {
+				cancelPrep()
+			}
+		}()
+	}
+
+	prepWG.Wait()
+	if runtimeErr != nil {
+		return fmt.Errorf("setup runtime: %w", runtimeErr)
+	}
+	if modpackErr != nil {
+		return fmt.Errorf("apply modpack: %w", modpackErr)
+	}
+	if restoreErr != nil {
+		return fmt.Errorf("download restore archive: %w", restoreErr)
+	}
+
+	// Extract canonical world snapshot after runtime & modpack files are in place
+	// so persisted world/ and server state overlay cleanly.
+	if restorePath != "" {
+		if err := extractTarGz(restorePath, a.worldDir); err != nil {
 			return fmt.Errorf("extract restore archive: %w", err)
 		}
-		_ = os.Remove(archivePath)
+		_ = os.Remove(restorePath)
 		log.Printf("[agent] restored canonical world snapshot into %s", a.worldDir)
 	}
 

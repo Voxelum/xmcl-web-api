@@ -189,6 +189,7 @@ async function sweepSingleAllocation(
         alloc.allocationId,
         "lease_expired_scheduled_stop",
       );
+      await orchestrator.syncDnsDeleteForService(alloc.serviceId);
       result.expiredLeaseStops.push(alloc.allocationId);
       return;
     }

@@ -1,5 +1,9 @@
 import { Buffer } from "node:buffer";
 import { createAzureBlobSasSigner } from "./azureBlobSas.ts";
+import {
+  CloudflareDnsClient,
+  type DedicatedV1DnsProvider,
+} from "./cloudflareDns.ts";
 import { LightNodeOpenApiClient } from "./lightnode.ts";
 import {
   type DedicatedV1SshBootstrapOptions,
@@ -45,9 +49,15 @@ export interface DedicatedV1RuntimeEnv {
   MOT_V1_LIGHTNODE_SSH_KEY_UUID?: string;
   MOT_V1_AGENT_BLOB_KEY?: string;
   MOT_V1_AGENT_SHA256?: string;
+  MOT_V1_JRE_BLOB_KEY?: string;
+  MOT_V1_JRE_DOWNLOAD_URL?: string;
+  MOT_V1_JRE_SHA256?: string;
   MOT_V1_SERVER_JAR_URL?: string;
   MOT_V1_SERVER_JAR_SHA256?: string;
   MOT_V1_CONTROL_PLANE_URL?: string;
+  MOT_V1_DNS_BASE_DOMAIN?: string;
+  CLOUDFLARE_DNS_API_TOKEN?: SecretValue;
+  CLOUDFLARE_DNS_ZONE_ID?: string;
   CURSEFORGE_API_KEY?: SecretValue;
 }
 
@@ -71,6 +81,7 @@ export interface DedicatedV1RuntimeDeps {
   sshBootstrap?: (
     opts: DedicatedV1SshBootstrapOptions,
   ) => Promise<{ fingerprint: string; stdout: string }>;
+  dns?: DedicatedV1DnsProvider;
   fetchImpl?: typeof fetch;
   now?: () => Date;
 }
@@ -134,6 +145,83 @@ export class DedicatedV1Orchestrator {
     const b64 = await readDedicatedSecret(this.env.MOT_V1_SSH_PRIVATE_KEY_B64);
     if (!b64) throw new AccountError(503, "ssh_private_key_not_configured");
     return Buffer.from(b64.trim(), "base64").toString("utf8");
+  }
+
+  private async getDnsProvider(): Promise<DedicatedV1DnsProvider | undefined> {
+    if (this.deps.dns) return this.deps.dns;
+    const apiToken = await readDedicatedSecret(
+      this.env.CLOUDFLARE_DNS_API_TOKEN,
+    );
+    const zoneId = this.env.CLOUDFLARE_DNS_ZONE_ID?.trim();
+    if (!apiToken || !zoneId) return undefined;
+    return new CloudflareDnsClient({
+      apiToken,
+      zoneId,
+      fetchImpl: this.deps.fetchImpl,
+    });
+  }
+
+  async syncDnsUpsertForService(serviceId: string, ip: string): Promise<void> {
+    if (!ip) return;
+    const dns = await this.getDnsProvider();
+    if (!dns) return;
+    const service = await this.service.getServiceInternal(serviceId);
+    if (!service?.hostname) return;
+    try {
+      await dns.upsertARecord(service.hostname, ip);
+    } catch (err) {
+      console.warn(
+        `[dedicated-v1] best-effort DNS upsert failed for ${service.hostname} -> ${ip}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  async syncDnsDeleteForService(serviceId: string): Promise<void> {
+    const dns = await this.getDnsProvider();
+    if (!dns) return;
+    const service = await this.service.getServiceInternal(serviceId);
+    if (!service?.hostname) return;
+    try {
+      await dns.deleteARecord(service.hostname);
+    } catch (err) {
+      console.warn(
+        `[dedicated-v1] best-effort DNS delete failed for ${service.hostname}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  async syncDnsSubdomainChange(input: {
+    previousHostname?: string;
+    nextHostname?: string;
+    ip?: string;
+  }): Promise<void> {
+    const dns = await this.getDnsProvider();
+    if (!dns) return;
+    if (input.nextHostname && input.ip) {
+      try {
+        await dns.upsertARecord(input.nextHostname, input.ip);
+      } catch (err) {
+        console.warn(
+          `[dedicated-v1] best-effort DNS upsert failed for ${input.nextHostname} -> ${input.ip}:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+    if (
+      input.previousHostname &&
+      input.previousHostname !== input.nextHostname
+    ) {
+      try {
+        await dns.deleteARecord(input.previousHostname);
+      } catch (err) {
+        console.warn(
+          `[dedicated-v1] best-effort DNS delete failed for ${input.previousHostname}:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
   }
 
   /**
@@ -219,6 +307,7 @@ export class DedicatedV1Orchestrator {
 
     if (!found) {
       if (alloc.stage === "releasing") {
+        await this.syncDnsDeleteForService(alloc.serviceId);
         const actualSeconds = computeActualRuntimeSeconds(
           alloc.readyAt,
           alloc.stoppedAt ?? this.now().toISOString(),
@@ -255,6 +344,9 @@ export class DedicatedV1Orchestrator {
       status: found.status,
       ip: found.address,
     });
+    if (found.address) {
+      await this.syncDnsUpsertForService(alloc.serviceId, found.address);
+    }
     return {
       allocationId: alloc.allocationId,
       providerFound: true,
@@ -288,9 +380,21 @@ export class DedicatedV1Orchestrator {
     const sshPrivateKey = await this.getSshPrivateKey();
     const signer = await this.getBlobSigner();
     const agentDownload = await signer.presign(agentBlobKey, "GET", 900);
+    let jreDownloadUrl = this.env.MOT_V1_JRE_DOWNLOAD_URL;
+    if (!jreDownloadUrl && this.env.MOT_V1_JRE_BLOB_KEY) {
+      const jreSigned = await signer.presign(
+        this.env.MOT_V1_JRE_BLOB_KEY,
+        "GET",
+        900,
+      );
+      jreDownloadUrl = jreSigned.url;
+    }
     const controlPlaneUrl = (
       this.env.MOT_V1_CONTROL_PLANE_URL || requestOrigin
     ).replace(/\/$/, "");
+
+    // Scale JVM heap to the offer's memory footprint (leave headroom for OS + native memory)
+    const xmx = alloc.offer.memoryGiB >= 8 ? "6G" : "2560M";
 
     const agentConfigJson = JSON.stringify({
       controlPlaneUrl,
@@ -299,7 +403,7 @@ export class DedicatedV1Orchestrator {
       enrollmentToken: alloc.enrollmentToken,
       workDir: "/var/lib/xmcl-dedicated",
       javaPath: "java",
-      xmx: "2G",
+      xmx,
       serverPort: alloc.mcPort,
     });
 
@@ -315,6 +419,8 @@ export class DedicatedV1Orchestrator {
       agentDownloadUrl: agentDownload.url,
       agentSha256,
       agentConfigJson,
+      jreDownloadUrl,
+      jreSha256: this.env.MOT_V1_JRE_SHA256,
     });
 
     return {
@@ -340,6 +446,9 @@ export class DedicatedV1Orchestrator {
     if (alloc.stage !== "saved" && !options.forceEmergency) {
       throw new AccountError(409, "refuse_release_before_save");
     }
+
+    // Best-effort DNS cleanup before VM release so LightNode IP recycling cannot hijack the hostname.
+    await this.syncDnsDeleteForService(alloc.serviceId);
 
     if (!alloc.instanceId) {
       const fin = await this.service.finalizeAllocation({
