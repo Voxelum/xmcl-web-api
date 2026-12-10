@@ -38,6 +38,9 @@ export function productionAppOptions(
     commercialRoutes: false,
     billingRoutes: true,
     xmclPlusRoutes: true,
+    ...(config?.MOT_V1_ENABLED === "true"
+      ? { dedicatedRentalV1Routes: true }
+      : {}),
     paymentRoutes: hasWaffoSettings(config),
     sharedNodeTransportRoutes: config
       ? hasSharedNodeRuntimeSettings(config, bindings)

@@ -37,6 +37,7 @@ import sharedProfiles from "./routes/sharedProfiles.ts";
 import sharedWorldSeeds from "./routes/sharedWorldSeeds.ts";
 import chatCompletions from "./routes/chatCompletions.ts";
 import xmclPlus from "./routes/xmclPlus.ts";
+import dedicatedRentalV1 from "./routes/dedicatedRentalV1.ts";
 import type { AppEnv } from "./types.ts";
 import { AccountError } from "./account.ts";
 import { handleAccountError, requestId } from "./accountHttp.ts";
@@ -64,6 +65,8 @@ export interface CreateAppOptions {
   billingRoutes?: boolean;
   /** Mounts XMCL Together Home subscription and allowance routes. */
   xmclPlusRoutes?: boolean;
+  /** Mounts Dedicated Rental v1 routes (feature-flagged per environment). */
+  dedicatedRentalV1Routes?: boolean;
   /** Mounts authenticated internal node transport after complete composition. */
   sharedNodeTransportRoutes?: boolean;
   /** Mounts the configured Waffo checkout and signed webhook routes. */
@@ -133,6 +136,9 @@ export function createApp(
     }
     if (enableCommercialRoutes || options.xmclPlusRoutes === true) {
       app.route("/", xmclPlus);
+    }
+    if (enableCommercialRoutes || options.dedicatedRentalV1Routes === true) {
+      app.route("/", dedicatedRentalV1);
     }
     if (enableCommercialRoutes || options.paymentRoutes === true) {
       app.route("/", waffo);

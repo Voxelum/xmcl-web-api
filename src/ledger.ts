@@ -1,5 +1,10 @@
 import { randomId } from "./account.ts";
 import type { Db, MongoCollection } from "./db.ts";
+import type {
+  DedicatedV1Accrual,
+  DedicatedV1AllocationRecord,
+  DedicatedV1ServiceRecord,
+} from "./dedicatedRentalV1.ts";
 
 export type BillingResource =
   | "server_time"
@@ -31,6 +36,8 @@ export type LedgerKind =
   | "usage_charge"
   | "shared_base_fee"
   | "shared_runtime_fee"
+  | "dedicated_base_fee"
+  | "dedicated_runtime_fee"
   | "plus_base_fee"
   | "refund"
   | "balance_adjust";
@@ -42,6 +49,13 @@ export interface LedgerEntry {
   amount: Money;
   occurredAt: string;
   referenceId: string;
+  dedicatedUsage?: {
+    allocationId: string;
+    actualSeconds: number;
+    minimumAdjustmentSeconds: number;
+    exactNumerator: string;
+    denominator: 3600;
+  };
 }
 
 export interface CashRate {
@@ -99,6 +113,7 @@ export interface StoredAuthorization {
   status: "authorized" | "rejected" | "expired" | "released";
   expiresAt: string;
   settledAt?: string;
+  settlementMode?: "dedicated_cumulative_v1";
 }
 
 export interface UsageStreamCursor {
@@ -131,6 +146,9 @@ export interface TurnCredentialIssuance {
 }
 
 export interface BillingState {
+  dedicatedV1Services: Map<string, DedicatedV1ServiceRecord>;
+  dedicatedV1Allocations: Map<string, DedicatedV1AllocationRecord>;
+  dedicatedV1Accruals: Map<string, DedicatedV1Accrual>;
   balances: Map<string, { availableMinor: number; reservedMinor: number }>;
   ledger: LedgerEntry[];
   idempotencies: Map<string, StoredIdempotency>;
@@ -159,6 +177,9 @@ export interface BillingState {
 
 function emptyState(): BillingState {
   return {
+    dedicatedV1Services: new Map(),
+    dedicatedV1Allocations: new Map(),
+    dedicatedV1Accruals: new Map(),
     balances: new Map(),
     ledger: [],
     idempotencies: new Map(),
@@ -229,6 +250,9 @@ export class MemoryBillingStore implements BillingStore {
 export const BILLING_STATE_COLLECTION = "xmcl_billing_state";
 
 interface SerializedBillingState {
+  dedicatedV1Services?: [string, DedicatedV1ServiceRecord][];
+  dedicatedV1Allocations?: [string, DedicatedV1AllocationRecord][];
+  dedicatedV1Accruals?: [string, DedicatedV1Accrual][];
   balances: [string, { availableMinor: number; reservedMinor: number }][];
   ledger: LedgerEntry[];
   idempotencies: [string, StoredIdempotency][];
@@ -272,6 +296,9 @@ export interface MongoBillingStoreOptions {
 
 function serializeState(state: BillingState): SerializedBillingState {
   return {
+    dedicatedV1Services: [...state.dedicatedV1Services.entries()],
+    dedicatedV1Allocations: [...state.dedicatedV1Allocations.entries()],
+    dedicatedV1Accruals: [...state.dedicatedV1Accruals.entries()],
     balances: [...state.balances.entries()],
     ledger: structuredClone(state.ledger),
     idempotencies: [...state.idempotencies.entries()],
@@ -311,6 +338,18 @@ function deserializeState(value: unknown): BillingState {
   }
   const state = value as Partial<SerializedBillingState>;
   return {
+    dedicatedV1Services: new Map(
+      requireArray(state.dedicatedV1Services ?? [], "dedicatedV1Services"),
+    ),
+    dedicatedV1Allocations: new Map(
+      requireArray(
+        state.dedicatedV1Allocations ?? [],
+        "dedicatedV1Allocations",
+      ),
+    ),
+    dedicatedV1Accruals: new Map(
+      requireArray(state.dedicatedV1Accruals ?? [], "dedicatedV1Accruals"),
+    ),
     balances: new Map(requireArray(state.balances, "balances")),
     ledger: structuredClone(requireArray<LedgerEntry>(state.ledger, "ledger")),
     idempotencies: new Map(requireArray(state.idempotencies, "idempotencies")),

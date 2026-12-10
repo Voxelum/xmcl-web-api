@@ -57,6 +57,7 @@ name = "xmcl-web-api-staging"
 
 [env.staging.vars]
 XMCL_DEPLOYMENT_ENVIRONMENT = "staging"
+MOT_V1_ENABLED = "true"
 XMCL_OAUTH_REDIRECT_URIS = "https://staging.xmcl.app/oauth/callback,https://xmcl-page-staging.pages.dev/oauth/callback,https://staging.xmcl-page.pages.dev/oauth/callback"
 
 [env.staging.triggers]

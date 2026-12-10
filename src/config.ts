@@ -144,6 +144,8 @@ export interface AppConfig {
   XMCL_SHARED_COMPILER_REVIEWED_IMAGE?: string;
   /** Version of the server-side Minecraft/EULA terms acceptance policy. */
   XMCL_SHARED_RUNTIME_TERMS_VERSION?: string;
+  /** Feature flag gating Dedicated Rental v1 routes (enabled on staging, off in production). */
+  MOT_V1_ENABLED?: string;
 }
 
 export function getConfig(c: Context): AppConfig {
