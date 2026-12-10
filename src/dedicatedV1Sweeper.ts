@@ -206,5 +206,5 @@ async function resolveLightNode(
   if (deps.lightnode) return deps.lightnode;
   const token = await readDedicatedSecret(env.LIGHTNODE_API_TOKEN);
   if (!token) return undefined;
-  return new LightNodeOpenApiClient({ token });
+  return new LightNodeOpenApiClient({ token, timeoutMs: 25_000 });
 }

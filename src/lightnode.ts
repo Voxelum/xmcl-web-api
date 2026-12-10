@@ -220,7 +220,7 @@ export class LightNodeOpenApiClient {
     if (!options.token.trim()) {
       throw new Error("LIGHTNODE_API_TOKEN is not set");
     }
-    this.fetcher = options.fetch ?? fetch;
+    this.fetcher = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
     this.baseUrl = (options.baseUrl ?? "https://openapi.lightnode.com")
       .replace(/\/$/, "");
     if (!/^https:\/\//.test(this.baseUrl)) {

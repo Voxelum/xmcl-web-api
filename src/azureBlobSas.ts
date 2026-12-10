@@ -33,7 +33,8 @@ export class AzureBlobSasSigner {
 
   constructor(
     private readonly config: AzureBlobSasConfig,
-    private readonly fetchImpl: typeof fetch = globalThis.fetch,
+    private readonly fetchImpl: typeof fetch = (input, init) =>
+      globalThis.fetch(input, init),
     private readonly requestTimeoutMs = 30_000,
   ) {
     this.endpoint = validateConfig(config);

@@ -90,7 +90,10 @@ export class DedicatedV1Orchestrator {
     if (this.deps.lightnode) return this.deps.lightnode;
     const token = await readDedicatedSecret(this.env.LIGHTNODE_API_TOKEN);
     if (!token) throw new AccountError(503, "lightnode_not_configured");
-    return new LightNodeOpenApiClient({ token });
+    return new LightNodeOpenApiClient({
+      token,
+      timeoutMs: 25_000,
+    });
   }
 
   private async getBlobSigner() {
