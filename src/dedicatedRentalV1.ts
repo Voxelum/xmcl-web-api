@@ -1,0 +1,696 @@
+/**
+ * Dedicated Rental v1: streamlined, Mongo-backed service & cumulative billing
+ * domain for Slice 1+.
+ *
+ * Keeps the approved commercial invariants (monthly base fee + hourly rate with
+ * 1-hour cold-start minimum + integer/rational minor-unit cumulative settlement
+ * + single-document MongoBillingStore CAS transactions) without pulling in the
+ * deprecated v0 SSH/SFTP/tree-storage protocol layers.
+ */
+import { AccountError, randomId } from "./account.ts";
+import {
+  BillingService,
+  requireNonNegativeSafeInteger,
+  requirePositiveSafeInteger,
+  stableFingerprint,
+} from "./billing.ts";
+import type { BillingState, BillingStore, LedgerEntry, Money } from "./ledger.ts";
+
+function addCalendarMonth(value: Date): Date {
+  const next = new Date(value);
+  const day = next.getUTCDate();
+  next.setUTCDate(1);
+  next.setUTCMonth(next.getUTCMonth() + 1);
+  const lastDay = new Date(
+    Date.UTC(next.getUTCFullYear(), next.getUTCMonth() + 1, 0),
+  ).getUTCDate();
+  next.setUTCDate(Math.min(day, lastDay));
+  return next;
+}
+
+export interface DedicatedV1Offer {
+  offerId: string;
+  version: number;
+  displayName: string;
+  provider: "lightnode";
+  regionCode: string;
+  zoneCode: string;
+  packageCode: string;
+  vcpu: number;
+  memoryGiB: number;
+  maxStorageGiB: number;
+  currency: string;
+  monthlyBaseMinor: number;
+  hourlyMinor: number;
+  minimumSeconds: number;
+}
+
+export type DedicatedV1ServiceStatus = "active" | "cancelled";
+
+export interface DedicatedV1CanonicalSnapshot {
+  revisionId: string;
+  allocationId: string;
+  generation: number;
+  blobKey: string;
+  sha256: string;
+  sizeBytes: number;
+  committedAt: string;
+}
+
+export interface DedicatedV1ServiceRecord {
+  serviceId: string;
+  accountId: string;
+  name: string;
+  offer: DedicatedV1Offer;
+  status: DedicatedV1ServiceStatus;
+  generation: number;
+  activeAllocationId?: string;
+  canonical?: DedicatedV1CanonicalSnapshot;
+  currentPeriodStartedAt: string;
+  currentPeriodEndsAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type DedicatedV1AllocationStage =
+  | "creating"
+  | "bootstrapping"
+  | "enrolled"
+  | "ready"
+  | "stopping"
+  | "saved"
+  | "releasing"
+  | "released"
+  | "failed";
+
+export interface DedicatedV1Usage {
+  reachedReadiness: boolean;
+  actualSeconds: number;
+  minimumAdjustmentSeconds: number;
+  exactNumerator: string;
+  denominator: 3600;
+  chargedMinor: number;
+  finalized: boolean;
+}
+
+export interface DedicatedV1AllocationRecord {
+  allocationId: string;
+  serviceId: string;
+  accountId: string;
+  generation: number;
+  offer: DedicatedV1Offer;
+  stage: DedicatedV1AllocationStage;
+  desiredState: "running" | "stop";
+  authorizationId: string;
+  reservedMinor: number;
+  instanceName: string;
+  instanceId?: string;
+  ip?: string;
+  mcPort: number;
+  sshPort: number;
+  sshHostFingerprint?: string;
+  savedRevisionId?: string;
+  leaseExpiresAt: string;
+  usage: DedicatedV1Usage;
+  createdAt: string;
+  readyAt?: string;
+  stoppedAt?: string;
+  releasedAt?: string;
+  updatedAt: string;
+}
+
+export interface DedicatedV1Accrual {
+  numerator: string;
+  settledMinor: number;
+}
+
+export const DEFAULT_DEDICATED_V1_OFFERS: readonly DedicatedV1Offer[] = [
+  {
+    offerId: "dedicated-tpe-4g",
+    version: 1,
+    displayName: "Dedicated 2 vCPU / 4 GiB (Taipei II)",
+    provider: "lightnode",
+    regionCode: "cn-taiwan-2",
+    zoneCode: "cn-taiwan-2-a",
+    packageCode: "intel-c2m4-bgp-t2000-s50-d100",
+    vcpu: 2,
+    memoryGiB: 4,
+    maxStorageGiB: 10,
+    currency: "USD",
+    monthlyBaseMinor: 499,
+    hourlyMinor: 25,
+    minimumSeconds: 3600,
+  },
+];
+
+export interface DedicatedV1ServiceOptions {
+  currency?: string;
+  offers?: readonly DedicatedV1Offer[];
+  now?: () => Date;
+  createId?: (prefix: string) => string;
+  /** Initial reservation window per cold start (defaults to 2 hours = 1h min + headroom). */
+  initialReservationSeconds?: number;
+}
+
+function checkedMoneyInteger(value: bigint): number {
+  if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new AccountError(422, "unsafe_amount");
+  }
+  return Number(value);
+}
+
+function exactNumerator(hourlyMinor: number, seconds: number): bigint {
+  requirePositiveSafeInteger(hourlyMinor, "invalid_rate");
+  requireNonNegativeSafeInteger(seconds, "invalid_duration");
+  return BigInt(hourlyMinor) * BigInt(seconds);
+}
+
+function scopeKey(accountId: string, operation: string, key: string) {
+  return `${accountId}:dedicated_v1:${operation}:${key}`;
+}
+
+function appendLedger(state: BillingState, entry: LedgerEntry) {
+  state.ledger.push(entry);
+}
+
+function balanceOf(state: BillingState, accountId: string) {
+  let entry = state.balances.get(accountId);
+  if (!entry) {
+    entry = { availableMinor: 0, reservedMinor: 0 };
+    state.balances.set(accountId, entry);
+  }
+  return entry;
+}
+
+export class DedicatedRentalV1Service {
+  private readonly currency: string;
+  private readonly offers: readonly DedicatedV1Offer[];
+  private readonly now: () => Date;
+  private readonly createId: (prefix: string) => string;
+  private readonly initialReservationSeconds: number;
+
+  constructor(
+    private readonly store: BillingStore,
+    options: DedicatedV1ServiceOptions = {},
+  ) {
+    this.currency = options.currency ?? "USD";
+    this.offers = options.offers ?? DEFAULT_DEDICATED_V1_OFFERS;
+    this.now = options.now ?? (() => new Date());
+    this.createId = options.createId ?? randomId;
+    this.initialReservationSeconds = options.initialReservationSeconds ?? 7200;
+  }
+
+  listOffers(): { offers: DedicatedV1Offer[] } {
+    return {
+      offers: structuredClone(
+        this.offers.filter((o) => o.currency === this.currency),
+      ),
+    };
+  }
+
+  async listServices(accountId: string): Promise<{
+    services: Array<
+      DedicatedV1ServiceRecord & { activeAllocation?: DedicatedV1AllocationRecord }
+    >;
+  }> {
+    return await this.store.read((state) => {
+      const services = [...state.dedicatedV1Services.values()]
+        .filter((s) => s.accountId === accountId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .map((service) => ({
+          ...structuredClone(service),
+          ...(service.activeAllocationId
+            ? {
+              activeAllocation: structuredClone(
+                state.dedicatedV1Allocations.get(service.activeAllocationId),
+              ),
+            }
+            : {}),
+        }));
+      return { services };
+    });
+  }
+
+  async getService(accountId: string, serviceId: string): Promise<{
+    service: DedicatedV1ServiceRecord;
+    activeAllocation?: DedicatedV1AllocationRecord;
+  }> {
+    return await this.store.read((state) => {
+      const service = state.dedicatedV1Services.get(serviceId);
+      if (!service || service.accountId !== accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      const activeAllocation = service.activeAllocationId
+        ? state.dedicatedV1Allocations.get(service.activeAllocationId)
+        : undefined;
+      return {
+        service: structuredClone(service),
+        ...(activeAllocation
+          ? { activeAllocation: structuredClone(activeAllocation) }
+          : {}),
+      };
+    });
+  }
+
+  async createService(input: {
+    accountId: string;
+    offerId: string;
+    offerVersion: number;
+    name?: string;
+    idempotencyKey: string;
+  }): Promise<DedicatedV1ServiceRecord> {
+    const offer = this.offers.find(
+      (candidate) =>
+        candidate.offerId === input.offerId &&
+        candidate.version === input.offerVersion &&
+        candidate.currency === this.currency,
+    );
+    if (!offer) {
+      throw new AccountError(422, "dedicated_offer_not_found");
+    }
+    const name = (input.name ?? offer.displayName).trim();
+    if (name.length < 1 || name.length > 64) {
+      throw new AccountError(422, "dedicated_invalid_service_name");
+    }
+
+    const idempKey = scopeKey(input.accountId, "create_service", input.idempotencyKey);
+    const fingerprint = stableFingerprint({
+      offerId: offer.offerId,
+      offerVersion: offer.version,
+      name,
+    });
+
+    return await this.store.transaction((state) => {
+      const existingIdemp = state.idempotencies.get(idempKey);
+      if (existingIdemp) {
+        if (existingIdemp.fingerprint !== fingerprint) {
+          throw new AccountError(409, "idempotency_conflict");
+        }
+        return structuredClone(existingIdemp.response as DedicatedV1ServiceRecord);
+      }
+
+      const balance = balanceOf(state, input.accountId);
+      if (balance.availableMinor < offer.monthlyBaseMinor) {
+        throw new AccountError(422, "insufficient_balance");
+      }
+      balance.availableMinor -= offer.monthlyBaseMinor;
+
+      const started = this.now();
+      const startedIso = started.toISOString();
+      const endsIso = addCalendarMonth(started).toISOString();
+      const serviceId = this.createId("dsvc");
+
+      appendLedger(state, {
+        ledgerEntryId: this.createId("ledger"),
+        accountId: input.accountId,
+        kind: "dedicated_base_fee",
+        amount: { currency: this.currency, amountMinor: offer.monthlyBaseMinor },
+        occurredAt: startedIso,
+        referenceId: serviceId,
+      });
+
+      const record: DedicatedV1ServiceRecord = {
+        serviceId,
+        accountId: input.accountId,
+        name,
+        offer: structuredClone(offer),
+        status: "active",
+        generation: 0,
+        currentPeriodStartedAt: startedIso,
+        currentPeriodEndsAt: endsIso,
+        createdAt: startedIso,
+        updatedAt: startedIso,
+      };
+      state.dedicatedV1Services.set(serviceId, record);
+      state.idempotencies.set(idempKey, {
+        fingerprint,
+        response: structuredClone(record),
+      });
+      return structuredClone(record);
+    });
+  }
+
+  /**
+   * Reserves initial runtime funds and durably creates a new generation
+   * allocation BEFORE any cloud VM create call is dispatched.
+   */
+  async startService(input: {
+    accountId: string;
+    serviceId: string;
+    idempotencyKey: string;
+  }): Promise<DedicatedV1AllocationRecord> {
+    const idempKey = scopeKey(
+      input.accountId,
+      `start:${input.serviceId}`,
+      input.idempotencyKey,
+    );
+    const fingerprint = stableFingerprint({ serviceId: input.serviceId });
+
+    return await this.store.transaction((state) => {
+      const existingIdemp = state.idempotencies.get(idempKey);
+      if (existingIdemp) {
+        if (existingIdemp.fingerprint !== fingerprint) {
+          throw new AccountError(409, "idempotency_conflict");
+        }
+        return structuredClone(
+          existingIdemp.response as DedicatedV1AllocationRecord,
+        );
+      }
+
+      const service = state.dedicatedV1Services.get(input.serviceId);
+      if (!service || service.accountId !== input.accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      if (service.status !== "active") {
+        throw new AccountError(409, "dedicated_service_not_active");
+      }
+      if (service.activeAllocationId) {
+        const current = state.dedicatedV1Allocations.get(service.activeAllocationId);
+        if (current && current.stage !== "released" && current.stage !== "failed") {
+          throw new AccountError(409, "dedicated_allocation_already_active");
+        }
+      }
+
+      const reserveSeconds = Math.max(
+        service.offer.minimumSeconds,
+        this.initialReservationSeconds,
+      );
+      const reserveMinor = checkedMoneyInteger(
+        (exactNumerator(service.offer.hourlyMinor, reserveSeconds) + 3599n) / 3600n,
+      );
+      const balance = balanceOf(state, input.accountId);
+      if (balance.availableMinor < reserveMinor) {
+        throw new AccountError(422, "insufficient_balance");
+      }
+
+      const nowDate = this.now();
+      const nowIso = nowDate.toISOString();
+      const leaseExpiresAt = new Date(
+        nowDate.getTime() + reserveSeconds * 1000,
+      ).toISOString();
+
+      balance.availableMinor -= reserveMinor;
+      balance.reservedMinor = checkedMoneyInteger(
+        BigInt(balance.reservedMinor) + BigInt(reserveMinor),
+      );
+
+      const generation = service.generation + 1;
+      const allocationId = this.createId("dalloc");
+      const authorizationId = this.createId("auth");
+      const shortSuffix = allocationId.replace(/[^a-zA-Z0-9]/g, "").slice(-8);
+      const instanceName = `xmcl-d1-g${generation}-${shortSuffix}`.toLowerCase();
+
+      state.authorizations.set(authorizationId, {
+        authorizationId,
+        accountId: input.accountId,
+        producerId: "dedicated_v1",
+        sourceId: allocationId,
+        resource: "server_time",
+        unit: "hour",
+        expectedQuantity: reserveSeconds,
+        settlementIntervalSeconds: reserveSeconds,
+        rate: {
+          resource: "server_time",
+          unit: "hour",
+          rateVersion: service.offer.version,
+          amountMinorPerUnit: service.offer.hourlyMinor,
+          effectiveAt: nowIso,
+        },
+        reservedMinor: reserveMinor,
+        status: "authorized",
+        expiresAt: leaseExpiresAt,
+        settlementMode: "dedicated_cumulative_v1",
+      });
+
+      appendLedger(state, {
+        ledgerEntryId: this.createId("ledger"),
+        accountId: input.accountId,
+        kind: "reservation",
+        amount: { currency: this.currency, amountMinor: reserveMinor },
+        occurredAt: nowIso,
+        referenceId: authorizationId,
+      });
+
+      const allocation: DedicatedV1AllocationRecord = {
+        allocationId,
+        serviceId: service.serviceId,
+        accountId: input.accountId,
+        generation,
+        offer: structuredClone(service.offer),
+        stage: "creating",
+        desiredState: "running",
+        authorizationId,
+        reservedMinor: reserveMinor,
+        instanceName,
+        mcPort: 25565,
+        sshPort: 22,
+        leaseExpiresAt,
+        usage: {
+          reachedReadiness: false,
+          actualSeconds: 0,
+          minimumAdjustmentSeconds: 0,
+          exactNumerator: "0",
+          denominator: 3600,
+          chargedMinor: 0,
+          finalized: false,
+        },
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      service.generation = generation;
+      service.activeAllocationId = allocationId;
+      service.updatedAt = nowIso;
+      state.dedicatedV1Allocations.set(allocationId, allocation);
+      state.idempotencies.set(idempKey, {
+        fingerprint,
+        response: structuredClone(allocation),
+      });
+      return structuredClone(allocation);
+    });
+  }
+
+  /**
+   * Marks the active allocation desiredState="stop". Safe even when the
+   * customer's available balance is 0 or negative.
+   */
+  async stopService(input: {
+    accountId: string;
+    serviceId: string;
+    idempotencyKey: string;
+  }): Promise<DedicatedV1AllocationRecord> {
+    const idempKey = scopeKey(
+      input.accountId,
+      `stop:${input.serviceId}`,
+      input.idempotencyKey,
+    );
+    const fingerprint = stableFingerprint({ serviceId: input.serviceId });
+
+    return await this.store.transaction((state) => {
+      const existingIdemp = state.idempotencies.get(idempKey);
+      if (existingIdemp) {
+        if (existingIdemp.fingerprint !== fingerprint) {
+          throw new AccountError(409, "idempotency_conflict");
+        }
+        return structuredClone(
+          existingIdemp.response as DedicatedV1AllocationRecord,
+        );
+      }
+
+      const service = state.dedicatedV1Services.get(input.serviceId);
+      if (!service || service.accountId !== input.accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      const allocation = service.activeAllocationId
+        ? state.dedicatedV1Allocations.get(service.activeAllocationId)
+        : undefined;
+      if (!allocation || allocation.stage === "released" || allocation.stage === "failed") {
+        throw new AccountError(409, "dedicated_no_active_allocation");
+      }
+
+      const nowIso = this.now().toISOString();
+      allocation.desiredState = "stop";
+      if (
+        allocation.stage === "ready" ||
+        allocation.stage === "enrolled" ||
+        allocation.stage === "bootstrapping"
+      ) {
+        allocation.stage = "stopping";
+      }
+      allocation.updatedAt = nowIso;
+      service.updatedAt = nowIso;
+
+      state.idempotencies.set(idempKey, {
+        fingerprint,
+        response: structuredClone(allocation),
+      });
+      return structuredClone(allocation);
+    });
+  }
+
+  /**
+   * Finalizes cumulative integer/rational minor-unit runtime settlement and
+   * releases any unused reservation back to available balance.
+   *
+   * - If `reachedReadiness === false` (failed/cancelled start): charges 0 and
+   *   refunds 100% of reserved funds.
+   * - If `reachedReadiness === true`: applies the 1-hour cold-start minimum,
+   *   then exact seconds thereafter, using cumulative half-up rounding across
+   *   the account's dedicated accrual scope.
+   */
+  async finalizeAllocation(input: {
+    allocationId: string;
+    reachedReadiness: boolean;
+    actualSeconds: number;
+    terminalStage: "released" | "failed";
+  }): Promise<{
+    allocation: DedicatedV1AllocationRecord;
+    charged: Money;
+    releasedReservation: Money;
+  }> {
+    requireNonNegativeSafeInteger(input.actualSeconds, "invalid_duration");
+
+    return await this.store.transaction((state) => {
+      const allocation = state.dedicatedV1Allocations.get(input.allocationId);
+      if (!allocation) {
+        throw new AccountError(404, "dedicated_allocation_not_found");
+      }
+      const nowIso = this.now().toISOString();
+      if (allocation.usage.finalized) {
+        return {
+          allocation: structuredClone(allocation),
+          charged: {
+            currency: allocation.offer.currency,
+            amountMinor: allocation.usage.chargedMinor,
+          },
+          releasedReservation: {
+            currency: allocation.offer.currency,
+            amountMinor: 0,
+          },
+        };
+      }
+
+      const auth = state.authorizations.get(allocation.authorizationId);
+      if (!auth || auth.settlementMode !== "dedicated_cumulative_v1") {
+        throw new AccountError(409, "reservation_state_conflict");
+      }
+      const balance = balanceOf(state, allocation.accountId);
+
+      const reached = input.reachedReadiness;
+      const actualSeconds = reached ? input.actualSeconds : 0;
+      const minAdj = reached
+        ? Math.max(0, allocation.offer.minimumSeconds - actualSeconds)
+        : 0;
+      const billableSeconds = actualSeconds + minAdj;
+      const targetNum = exactNumerator(allocation.offer.hourlyMinor, billableSeconds);
+
+      const accrualKey = stableFingerprint([
+        allocation.accountId,
+        allocation.offer.currency,
+      ]);
+      const accrual = state.dedicatedV1Accruals.get(accrualKey) ?? {
+        numerator: "0",
+        settledMinor: 0,
+      };
+      const cumulativeNum = BigInt(accrual.numerator) + targetNum;
+      const cumulativeRounded = checkedMoneyInteger((cumulativeNum + 1800n) / 3600n);
+      const chargeMinor = checkedMoneyInteger(
+        BigInt(cumulativeRounded) - BigInt(accrual.settledMinor) -
+          BigInt(allocation.usage.chargedMinor),
+      );
+
+      if (chargeMinor > auth.reservedMinor) {
+        throw new AccountError(409, "reservation_exhausted");
+      }
+
+      const unusedMinor = auth.reservedMinor - chargeMinor;
+      balance.reservedMinor = checkedMoneyInteger(
+        BigInt(balance.reservedMinor) - BigInt(auth.reservedMinor),
+      );
+      balance.availableMinor += unusedMinor;
+
+      if (chargeMinor > 0) {
+        appendLedger(state, {
+          ledgerEntryId: this.createId("ledger"),
+          accountId: allocation.accountId,
+          kind: "dedicated_runtime_fee",
+          amount: {
+            currency: allocation.offer.currency,
+            amountMinor: chargeMinor,
+          },
+          occurredAt: nowIso,
+          referenceId: allocation.allocationId,
+          dedicatedUsage: {
+            allocationId: allocation.allocationId,
+            actualSeconds,
+            minimumAdjustmentSeconds: minAdj,
+            exactNumerator: targetNum.toString(),
+            denominator: 3600,
+          },
+        });
+      }
+
+      if (unusedMinor > 0) {
+        appendLedger(state, {
+          ledgerEntryId: this.createId("ledger"),
+          accountId: allocation.accountId,
+          kind: "reservation_release",
+          amount: {
+            currency: allocation.offer.currency,
+            amountMinor: unusedMinor,
+          },
+          occurredAt: nowIso,
+          referenceId: auth.authorizationId,
+        });
+      }
+
+      auth.reservedMinor = 0;
+      auth.status = "released";
+      auth.settledAt = nowIso;
+
+      state.dedicatedV1Accruals.set(accrualKey, {
+        numerator: cumulativeNum.toString(),
+        settledMinor: cumulativeRounded,
+      });
+
+      allocation.usage = {
+        reachedReadiness: reached,
+        actualSeconds,
+        minimumAdjustmentSeconds: minAdj,
+        exactNumerator: targetNum.toString(),
+        denominator: 3600,
+        chargedMinor: allocation.usage.chargedMinor + chargeMinor,
+        finalized: true,
+      };
+      allocation.reservedMinor = 0;
+      allocation.stage = input.terminalStage;
+      allocation.releasedAt = nowIso;
+      allocation.updatedAt = nowIso;
+
+      const service = state.dedicatedV1Services.get(allocation.serviceId);
+      if (service && service.activeAllocationId === allocation.allocationId) {
+        service.activeAllocationId = undefined;
+        service.updatedAt = nowIso;
+      }
+
+      return {
+        allocation: structuredClone(allocation),
+        charged: {
+          currency: allocation.offer.currency,
+          amountMinor: chargeMinor,
+        },
+        releasedReservation: {
+          currency: allocation.offer.currency,
+          amountMinor: unusedMinor,
+        },
+      };
+    });
+  }
+}
+
+export function createDedicatedRentalV1BillingHelpers(
+  store: BillingStore,
+  billing: BillingService,
+) {
+  return { store, billing };
+}

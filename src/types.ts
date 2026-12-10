@@ -23,6 +23,7 @@ import type { WaffoService } from "./waffo.ts";
 import type { UsageSettlementService } from "./usageSettlement.ts";
 import type { SharedHostingService } from "./sharedHosting.ts";
 import type { XmclPlusService } from "./xmclPlus.ts";
+import type { DedicatedRentalV1Service } from "./dedicatedRentalV1.ts";
 import type { SharedHostingScheduler } from "./sharedHostingScheduler.ts";
 import type { SharedHostingBillingScheduledWork } from "./sharedHostingScheduling.ts";
 import type { SharedNodeTransportService } from "./sharedNodeTransport.ts";
@@ -109,6 +110,8 @@ export interface AppVariables {
   sharedHostingService?: SharedHostingService;
   /** XMCL Plus subscription and allowance projection. */
   xmclPlusService?: XmclPlusService;
+  /** Dedicated Rental v1 service (gated by MOT_V1_ENABLED). */
+  dedicatedRentalV1?: DedicatedRentalV1Service;
   /** Global shared-node scheduler; Docker and direct grant transfers remain node-agent owned. */
   sharedHostingScheduler?: SharedHostingScheduler;
   /** Trusted UTC renewal sweep; never supplied by a browser request. */
