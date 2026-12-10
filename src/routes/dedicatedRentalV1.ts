@@ -73,6 +73,9 @@ function resolveRuntimeEnv(c: Context<AppEnv>): DedicatedV1RuntimeEnv {
     MOT_V1_SERVER_JAR_URL: pick("MOT_V1_SERVER_JAR_URL"),
     MOT_V1_SERVER_JAR_SHA256: pick("MOT_V1_SERVER_JAR_SHA256"),
     MOT_V1_CONTROL_PLANE_URL: pick("MOT_V1_CONTROL_PLANE_URL"),
+    CURSEFORGE_API_KEY: (rawEnv.CURSEFORGE_API_KEY ??
+      rawEnv.CURSEFORGE_KEY ??
+      cfg.CURSEFORGE_KEY) as DedicatedV1RuntimeEnv["CURSEFORGE_API_KEY"],
   };
 }
 
@@ -144,6 +147,97 @@ export function createDedicatedRentalV1Routes(
         c.req.param("serviceId"),
       ),
     );
+  });
+
+  // Prepare an Azure Blob PUT SAS URL for uploading a lean `.xmcl-server-bundle` ZIP
+  // (configs + non-distributable fallback mods; official Modrinth/CurseForge mods are
+  // downloaded directly by the VM Agent at boot).
+  app.post("/v1/dedicated-rental/services/:serviceId/bundle/prepare", async (c) => {
+    const principal = c.get("xmclPrincipal")!;
+    requireAccountWrite(principal.scopes);
+    const body = await jsonBody(c);
+    if (
+      typeof body.sha256 !== "string" ||
+      typeof body.sizeBytes !== "number"
+    ) {
+      throw new AccountError(422, "invalid_bundle_metadata");
+    }
+    const svc = await serviceFor(c, injected);
+    const orch = orchestratorFor(c, svc, orchestratorDeps);
+    return c.json(
+      await orch.prepareLeanBundleUpload({
+        accountId: principal.accountId,
+        serviceId: c.req.param("serviceId"),
+        sha256: body.sha256,
+        sizeBytes: body.sizeBytes,
+      }),
+    );
+  });
+
+  // Configure Minecraft version, loader (vanilla/fabric/forge/neoforge), official
+  // remote mods (Modrinth/CurseForge IDs resolved server-side), and optional lean bundle.
+  app.put("/v1/dedicated-rental/services/:serviceId/modpack", async (c) => {
+    const principal = c.get("xmclPrincipal")!;
+    requireAccountWrite(principal.scopes);
+    const body = await jsonBody(c);
+    const loaderKind = body.loaderKind;
+    if (
+      typeof body.minecraftVersion !== "string" ||
+      (loaderKind !== "vanilla" &&
+        loaderKind !== "fabric" &&
+        loaderKind !== "forge" &&
+        loaderKind !== "neoforge")
+    ) {
+      throw new AccountError(422, "invalid_modpack_config");
+    }
+    const rawMods = Array.isArray(body.remoteMods) ? body.remoteMods : [];
+    const remoteMods = rawMods.map((m: unknown) => {
+      if (!m || typeof m !== "object") {
+        throw new AccountError(422, "invalid_remote_mod");
+      }
+      const rec = m as Record<string, unknown>;
+      if (
+        (rec.provider !== "modrinth" && rec.provider !== "curseforge") ||
+        typeof rec.projectId !== "string" ||
+        typeof rec.fileId !== "string" ||
+        typeof rec.path !== "string"
+      ) {
+        throw new AccountError(422, "invalid_remote_mod");
+      }
+      return {
+        provider: rec.provider as "modrinth" | "curseforge",
+        projectId: rec.projectId,
+        fileId: rec.fileId,
+        path: rec.path,
+        ...(typeof rec.filename === "string" ? { filename: rec.filename } : {}),
+        ...(typeof rec.sha256 === "string" ? { sha256: rec.sha256 } : {}),
+      };
+    });
+
+    const svc = await serviceFor(c, injected);
+    const orch = orchestratorFor(c, svc, orchestratorDeps);
+    const updated = await orch.configureServiceModpack({
+      accountId: principal.accountId,
+      serviceId: c.req.param("serviceId"),
+      minecraftVersion: body.minecraftVersion,
+      loaderKind,
+      loaderVersion: typeof body.loaderVersion === "string"
+        ? body.loaderVersion
+        : undefined,
+      remoteMods,
+      bundleId: typeof body.bundleId === "string" ? body.bundleId : undefined,
+      onlineMode: typeof body.onlineMode === "boolean"
+        ? body.onlineMode
+        : undefined,
+      motd: typeof body.motd === "string" ? body.motd : undefined,
+      maxPlayers: typeof body.maxPlayers === "number"
+        ? body.maxPlayers
+        : undefined,
+      viewDistance: typeof body.viewDistance === "number"
+        ? body.viewDistance
+        : undefined,
+    });
+    return c.json(updated);
   });
 
   app.post("/v1/dedicated-rental/services/:serviceId/start", async (c) => {

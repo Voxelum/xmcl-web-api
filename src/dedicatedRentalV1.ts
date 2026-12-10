@@ -16,6 +16,7 @@ import {
   requirePositiveSafeInteger,
   stableFingerprint,
 } from "./billing.ts";
+import type { DedicatedV1ModpackConfig } from "./dedicatedV1Modpack.ts";
 import type { BillingState, BillingStore, LedgerEntry, Money } from "./ledger.ts";
 
 function addCalendarMonth(value: Date): Date {
@@ -59,6 +60,14 @@ export interface DedicatedV1CanonicalSnapshot {
   committedAt: string;
 }
 
+export interface DedicatedV1PendingBundleUpload {
+  bundleId: string;
+  blobKey: string;
+  sha256: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
 export interface DedicatedV1ServiceRecord {
   serviceId: string;
   accountId: string;
@@ -68,6 +77,8 @@ export interface DedicatedV1ServiceRecord {
   generation: number;
   activeAllocationId?: string;
   canonical?: DedicatedV1CanonicalSnapshot;
+  modpack?: DedicatedV1ModpackConfig;
+  pendingBundleUpload?: DedicatedV1PendingBundleUpload;
   currentPeriodStartedAt: string;
   currentPeriodEndsAt: string;
   createdAt: string;
@@ -717,6 +728,7 @@ export class DedicatedRentalV1Service {
     agentToken: string;
     leaseExpiresAtMs: number;
     canonical?: DedicatedV1CanonicalSnapshot;
+    modpack?: DedicatedV1ModpackConfig;
   }> {
     return await this.store.transaction((state) => {
       const alloc = state.dedicatedV1Allocations.get(input.allocationId);
@@ -745,7 +757,90 @@ export class DedicatedRentalV1Service {
         ...(service?.canonical
           ? { canonical: structuredClone(service.canonical) }
           : {}),
+        ...(service?.modpack
+          ? { modpack: structuredClone(service.modpack) }
+          : {}),
       };
+    });
+  }
+
+  async prepareServiceBundleUpload(input: {
+    accountId: string;
+    serviceId: string;
+    sha256: string;
+    sizeBytes: number;
+    blobPrefix: string;
+  }): Promise<{ bundleId: string; blobKey: string }> {
+    if (
+      !/^[a-f0-9]{64}$/i.test(input.sha256) ||
+      !Number.isSafeInteger(input.sizeBytes) ||
+      input.sizeBytes < 1 ||
+      input.sizeBytes > 512 * 1024 * 1024
+    ) {
+      throw new AccountError(422, "invalid_bundle_metadata");
+    }
+    return await this.store.transaction((state) => {
+      const service = state.dedicatedV1Services.get(input.serviceId);
+      if (!service || service.accountId !== input.accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      if (service.status !== "active") {
+        throw new AccountError(409, "dedicated_service_not_active");
+      }
+      const nowIso = this.now().toISOString();
+      const bundleId = this.createId("dbnd");
+      const blobKey =
+        `${input.blobPrefix}/bundles/${service.serviceId}/${bundleId}.zip`;
+      service.pendingBundleUpload = {
+        bundleId,
+        blobKey,
+        sha256: input.sha256.toLowerCase(),
+        sizeBytes: input.sizeBytes,
+        createdAt: nowIso,
+      };
+      service.updatedAt = nowIso;
+      return { bundleId, blobKey };
+    });
+  }
+
+  async getPendingBundleUpload(accountId: string, serviceId: string) {
+    return await this.store.read((state) => {
+      const service = state.dedicatedV1Services.get(serviceId);
+      if (!service || service.accountId !== accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      return service.pendingBundleUpload
+        ? structuredClone(service.pendingBundleUpload)
+        : undefined;
+    });
+  }
+
+  async setServiceModpack(input: {
+    accountId: string;
+    serviceId: string;
+    modpack: DedicatedV1ModpackConfig;
+    consumeBundleId?: string;
+  }): Promise<DedicatedV1ServiceRecord> {
+    return await this.store.transaction((state) => {
+      const service = state.dedicatedV1Services.get(input.serviceId);
+      if (!service || service.accountId !== input.accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      if (service.status !== "active") {
+        throw new AccountError(409, "dedicated_service_not_active");
+      }
+      if (service.activeAllocationId) {
+        throw new AccountError(409, "dedicated_service_running");
+      }
+      service.modpack = structuredClone(input.modpack);
+      if (
+        input.consumeBundleId &&
+        service.pendingBundleUpload?.bundleId === input.consumeBundleId
+      ) {
+        delete service.pendingBundleUpload;
+      }
+      service.updatedAt = this.now().toISOString();
+      return structuredClone(service);
     });
   }
 

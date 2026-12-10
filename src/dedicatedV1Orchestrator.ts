@@ -5,6 +5,13 @@ import {
   type DedicatedV1SshBootstrapOptions,
   runDedicatedV1TofuSshBootstrap,
 } from "./dedicatedV1Bootstrap.ts";
+import {
+  type DedicatedV1LoaderKind,
+  type DedicatedV1ModpackConfig,
+  type DedicatedV1RemoteModInput,
+  resolveDedicatedLoader,
+  resolveRemoteModList,
+} from "./dedicatedV1Modpack.ts";
 import type { DedicatedRentalV1Service } from "./dedicatedRentalV1.ts";
 import { AccountError } from "./account.ts";
 
@@ -41,6 +48,7 @@ export interface DedicatedV1RuntimeEnv {
   MOT_V1_SERVER_JAR_URL?: string;
   MOT_V1_SERVER_JAR_SHA256?: string;
   MOT_V1_CONTROL_PLANE_URL?: string;
+  CURSEFORGE_API_KEY?: SecretValue;
 }
 
 export interface DedicatedV1RuntimeDeps {
@@ -63,6 +71,7 @@ export interface DedicatedV1RuntimeDeps {
   sshBootstrap?: (
     opts: DedicatedV1SshBootstrapOptions,
   ) => Promise<{ fingerprint: string; stdout: string }>;
+  fetchImpl?: typeof fetch;
   now?: () => Date;
 }
 
@@ -402,7 +411,7 @@ export class DedicatedV1Orchestrator {
     };
   }
 
-  /** Outbound Agent enroll: returns agentToken, server.jar info, and optional restore SAS URL. */
+  /** Outbound Agent enroll: returns agentToken, server.jar info, optional modpack spec, and optional restore SAS URL. */
   async enrollAgent(input: {
     allocationId: string;
     instanceId: string;
@@ -411,12 +420,75 @@ export class DedicatedV1Orchestrator {
     const enrolled = await this.service.enrollAgent(input);
     let restoreUrl = "";
     let restoreSha256 = "";
+    let signer:
+      | Awaited<ReturnType<DedicatedV1Orchestrator["getBlobSigner"]>>
+      | undefined;
     if (enrolled.canonical) {
-      const signer = await this.getBlobSigner();
+      signer = await this.getBlobSigner();
       const signed = await signer.presign(enrolled.canonical.blobKey, "GET", 900);
       restoreUrl = signed.url;
       restoreSha256 = enrolled.canonical.sha256;
     }
+
+    let modpackPayload:
+      | {
+        minecraftVersion: string;
+        loader: DedicatedV1ModpackConfig["loader"];
+        bundleUrl?: string;
+        bundleSha256?: string;
+        remoteMods: Array<{
+          path: string;
+          url: string;
+          sha256?: string;
+          sha512?: string;
+          sha1?: string;
+          sizeBytes?: number;
+        }>;
+        onlineMode?: boolean;
+        motd?: string;
+        maxPlayers?: number;
+        viewDistance?: number;
+      }
+      | undefined;
+    if (enrolled.modpack) {
+      let bundleUrl: string | undefined;
+      if (enrolled.modpack.bundleBlobKey) {
+        signer ??= await this.getBlobSigner();
+        const signed = await signer.presign(
+          enrolled.modpack.bundleBlobKey,
+          "GET",
+          900,
+        );
+        bundleUrl = signed.url;
+      }
+      modpackPayload = {
+        minecraftVersion: enrolled.modpack.minecraftVersion,
+        loader: enrolled.modpack.loader,
+        ...(bundleUrl ? { bundleUrl } : {}),
+        ...(enrolled.modpack.bundleSha256
+          ? { bundleSha256: enrolled.modpack.bundleSha256 }
+          : {}),
+        remoteMods: enrolled.modpack.remoteMods.map((m) => ({
+          path: m.path,
+          url: m.url,
+          ...(m.sha256 ? { sha256: m.sha256 } : {}),
+          ...(m.sha512 ? { sha512: m.sha512 } : {}),
+          ...(m.sha1 ? { sha1: m.sha1 } : {}),
+          ...(m.sizeBytes ? { sizeBytes: m.sizeBytes } : {}),
+        })),
+        ...(enrolled.modpack.onlineMode !== undefined
+          ? { onlineMode: enrolled.modpack.onlineMode }
+          : {}),
+        ...(enrolled.modpack.motd ? { motd: enrolled.modpack.motd } : {}),
+        ...(enrolled.modpack.maxPlayers
+          ? { maxPlayers: enrolled.modpack.maxPlayers }
+          : {}),
+        ...(enrolled.modpack.viewDistance
+          ? { viewDistance: enrolled.modpack.viewDistance }
+          : {}),
+      };
+    }
+
     return {
       agentToken: enrolled.agentToken,
       serverJarUrl: this.env.MOT_V1_SERVER_JAR_URL || DEFAULT_MC_1201_JAR_URL,
@@ -424,8 +496,126 @@ export class DedicatedV1Orchestrator {
         DEFAULT_MC_1201_JAR_SHA256,
       restoreUrl,
       restoreSha256,
+      ...(modpackPayload ? { modpack: modpackPayload } : {}),
       leaseExpiresAt: enrolled.leaseExpiresAtMs,
     };
+  }
+
+  /** Issues a scoped Azure Blob PUT SAS URL for uploading a lean `.xmcl-server-bundle` ZIP. */
+  async prepareLeanBundleUpload(input: {
+    accountId: string;
+    serviceId: string;
+    sha256: string;
+    sizeBytes: number;
+  }) {
+    const prepared = await this.service.prepareServiceBundleUpload({
+      ...input,
+      blobPrefix: this.blobPrefix(),
+    });
+    const signer = await this.getBlobSigner();
+    const signed = await signer.presign(prepared.blobKey, "PUT", 900);
+    return {
+      bundleId: prepared.bundleId,
+      uploadUrl: signed.url,
+      headers: signed.headers ?? {},
+    };
+  }
+
+  /**
+   * Configures a Dedicated Rental v1 service's Minecraft runtime (Vanilla/Fabric/Forge/NeoForge),
+   * resolves official remote mod IDs server-side (Modrinth/CurseForge), and optionally binds a
+   * SHA-256 verified lean bundle uploaded via `prepareLeanBundleUpload`.
+   */
+  async configureServiceModpack(input: {
+    accountId: string;
+    serviceId: string;
+    minecraftVersion: string;
+    loaderKind: DedicatedV1LoaderKind;
+    loaderVersion?: string;
+    remoteMods?: readonly DedicatedV1RemoteModInput[];
+    bundleId?: string;
+    onlineMode?: boolean;
+    motd?: string;
+    maxPlayers?: number;
+    viewDistance?: number;
+  }) {
+    const curseforgeApiKey = await readDedicatedSecret(
+      this.env.CURSEFORGE_API_KEY,
+    );
+    const resolveDeps = {
+      fetchImpl: this.deps.fetchImpl,
+      curseforgeApiKey,
+    };
+    const loader = await resolveDedicatedLoader(
+      {
+        minecraftVersion: input.minecraftVersion,
+        loaderKind: input.loaderKind,
+        loaderVersion: input.loaderVersion,
+      },
+      resolveDeps,
+    );
+    const remoteMods = await resolveRemoteModList(
+      input.remoteMods ?? [],
+      resolveDeps,
+    );
+
+    let bundleBlobKey: string | undefined;
+    let bundleSha256: string | undefined;
+    let bundleSizeBytes: number | undefined;
+    if (input.bundleId) {
+      const pending = await this.service.getPendingBundleUpload(
+        input.accountId,
+        input.serviceId,
+      );
+      if (!pending || pending.bundleId !== input.bundleId) {
+        throw new AccountError(409, "bundle_upload_not_found");
+      }
+      const signer = await this.getBlobSigner();
+      const verified = await signer.verifyExact({
+        key: pending.blobKey,
+        sha256: pending.sha256,
+        sizeBytes: pending.sizeBytes,
+      });
+      if (!verified) {
+        throw new AccountError(409, "bundle_blob_verification_failed");
+      }
+      bundleBlobKey = pending.blobKey;
+      bundleSha256 = pending.sha256;
+      bundleSizeBytes = pending.sizeBytes;
+    }
+
+    const modpack: DedicatedV1ModpackConfig = {
+      minecraftVersion: input.minecraftVersion.trim(),
+      loader,
+      ...(bundleBlobKey
+        ? { bundleBlobKey, bundleSha256, bundleSizeBytes }
+        : {}),
+      remoteMods,
+      ...(typeof input.onlineMode === "boolean"
+        ? { onlineMode: input.onlineMode }
+        : {}),
+      ...(typeof input.motd === "string" && input.motd.trim()
+        ? { motd: input.motd.trim().slice(0, 120) }
+        : {}),
+      ...(typeof input.maxPlayers === "number" &&
+          Number.isSafeInteger(input.maxPlayers) &&
+          input.maxPlayers >= 1 && input.maxPlayers <= 100
+        ? { maxPlayers: input.maxPlayers }
+        : {}),
+      ...(typeof input.viewDistance === "number" &&
+          Number.isSafeInteger(input.viewDistance) &&
+          input.viewDistance >= 2 && input.viewDistance <= 32
+        ? { viewDistance: input.viewDistance }
+        : {}),
+      updatedAt: this.now().toISOString(),
+    };
+
+    return await this.service.setServiceModpack({
+      accountId: input.accountId,
+      serviceId: input.serviceId,
+      modpack,
+      consumeBundleId: input.bundleId,
+    });
   }
 
   async prepareAgentSnapshot(input: {
