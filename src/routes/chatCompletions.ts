@@ -489,7 +489,7 @@ export function createChatCompletionsRoutes(
       const upstream = dispatched.response;
       if (!upstream.ok) {
         if (reserved && meter) await meter.releaseAi(authorizationId);
-        await recordAudit({
+        await recordSettledAudit({
           provider: dispatched.provider,
           model: dispatched.model,
           outcome: "failed",
@@ -575,7 +575,7 @@ export function createChatCompletionsRoutes(
     } catch (error) {
       if (error instanceof AgnesConfigurationError) {
         if (reserved && meter) await meter.releaseAi(authorizationId);
-        await recordAudit({
+        await recordSettledAudit({
           outcome: "failed",
           statusClass: "5xx",
           failureCode: "provider_unavailable",
@@ -589,7 +589,7 @@ export function createChatCompletionsRoutes(
       }
       if (error instanceof AgnesUpstreamError) {
         if (reserved && meter) await meter.releaseAi(authorizationId);
-        await recordAudit({
+        await recordSettledAudit({
           provider: error.provider,
           outcome: "failed",
           statusClass: "5xx",
@@ -607,7 +607,7 @@ export function createChatCompletionsRoutes(
           "ai_provider_unavailable",
         );
       }
-      await recordAudit({
+      await recordSettledAudit({
         outcome: "failed",
         statusClass: "5xx",
         failureCode: "accounting_failed",

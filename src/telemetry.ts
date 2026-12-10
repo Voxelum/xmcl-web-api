@@ -168,6 +168,33 @@ let attemptIndexesReady = false;
 let admissionIndexesReady = false;
 let aiIndexesReady = false;
 
+function isUnsupportedTtlIndexError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  const codeName = (error as { codeName?: unknown }).codeName;
+  const message = (error as { message?: unknown }).message;
+  return code === 2 ||
+    codeName === "BadValue" ||
+    (typeof message === "string" && /ttl|_ts|expireAfterSeconds/i.test(message));
+}
+
+async function createRetentionIndex(
+  writable: Required<Pick<MongoCollection, "createIndex">>,
+  name: string,
+  expireAfterSeconds: number,
+) {
+  try {
+    await writable.createIndex(
+      { receivedAt: 1 },
+      { name, expireAfterSeconds },
+    );
+  } catch (error) {
+    if (!isUnsupportedTtlIndexError(error)) throw error;
+    // Azure Cosmos DB for MongoDB only supports TTL indexes on `_ts`.
+    await writable.createIndex({ receivedAt: 1 }, { name });
+  }
+}
+
 export async function ensureLauncherP2pAttemptIndexes(
   collection: MongoCollection,
 ) {
@@ -195,12 +222,10 @@ export async function ensureLauncherP2pAttemptIndexes(
         { roomSessionId: 1 },
         { name: "p2p_attempt_room_session", sparse: true },
       ),
-      writable.createIndex(
-        { receivedAt: 1 },
-        {
-          name: "p2p_attempt_received_expiry",
-          expireAfterSeconds: TELEMETRY_RETENTION_SECONDS,
-        },
+      createRetentionIndex(
+        writable,
+        "p2p_attempt_received_expiry",
+        TELEMETRY_RETENTION_SECONDS,
       ),
     ]).then(() => {
       attemptIndexesReady = true;
@@ -232,12 +257,10 @@ export async function ensureRoomAdmissionTelemetryIndexes(
         { roomSessionId: 1 },
         { name: "room_admission_room_session", sparse: true },
       ),
-      writable.createIndex(
-        { receivedAt: 1 },
-        {
-          name: "room_admission_received_expiry",
-          expireAfterSeconds: TELEMETRY_RETENTION_SECONDS,
-        },
+      createRetentionIndex(
+        writable,
+        "room_admission_received_expiry",
+        TELEMETRY_RETENTION_SECONDS,
       ),
     ]).then(() => {
       admissionIndexesReady = true;
@@ -264,12 +287,10 @@ export async function ensureAiAuditIndexes(collection: MongoCollection) {
         { requestId: 1, receivedAt: -1 },
         { name: "ai_audit_request_received" },
       ),
-      writable.createIndex(
-        { receivedAt: 1 },
-        {
-          name: "ai_audit_received_expiry",
-          expireAfterSeconds: AI_AUDIT_RETENTION_SECONDS,
-        },
+      createRetentionIndex(
+        writable,
+        "ai_audit_received_expiry",
+        AI_AUDIT_RETENTION_SECONDS,
       ),
     ]).then(() => {
       aiIndexesReady = true;
