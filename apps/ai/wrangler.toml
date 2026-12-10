@@ -27,6 +27,9 @@ name = "DPOP_REPLAY"
 class_name = "DpopReplayObject"
 script_name = "xmcl-web-api"
 
+[ai]
+binding = "AI"
+
 # ---------------------------------------------------------------------------
 # Staging environment (`xmcl-web-ai-staging` -> https://ai-staging.xmcl.app)
 # ---------------------------------------------------------------------------
@@ -44,3 +47,6 @@ custom_domain = true
 name = "DPOP_REPLAY"
 class_name = "DpopReplayObject"
 script_name = "xmcl-web-api-staging"
+
+[env.staging.ai]
+binding = "AI"

@@ -1,9 +1,20 @@
+import type { CloudflareAiBinding } from "./types.ts";
+
 export const AGNES_CHAT_COMPLETIONS_URL =
   "https://apihub.agnes-ai.com/v1/chat/completions";
 export const DEFAULT_AGNES_MODEL = "agnes-3.5-flash";
 export const DEEPSEEK_CHAT_COMPLETIONS_URL =
   "https://api.deepseek.com/v1/chat/completions";
 export const DEFAULT_DEEPSEEK_MODEL = "deepseek-v4-flash";
+export const DEFAULT_CLOUDFLARE_AI_MODEL = "minimax/m4";
+
+export type AiProviderName = "agnes" | "deepseek" | "cloudflare";
+
+export interface AiDispatchResult {
+  provider: AiProviderName;
+  model: string;
+  response: Response;
+}
 
 const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 60_000;
 const MAX_RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
@@ -31,11 +42,11 @@ export class AgnesConfigurationError extends Error {
 
 export class AgnesUpstreamError extends Error {
   constructor(
-    readonly provider: "agnes" | "deepseek",
+    readonly provider: AiProviderName,
     readonly causeName: string,
     readonly causeMessage: string,
   ) {
-    super("Agnes upstream request failed");
+    super("AI upstream request failed");
     this.name = "AgnesUpstreamError";
   }
 }
@@ -47,7 +58,7 @@ function parseApiKeys(
 ): string[] {
   if (!value) {
     if (!required) return [];
-    throw new AgnesConfigurationError("AGNES_API_KEYS is not configured");
+    throw new AgnesConfigurationError(`${variableName} is not configured`);
   }
 
   let parsed: unknown;
@@ -83,6 +94,10 @@ export function parseAgnesApiKeys(value: string | undefined): string[] {
   return parseApiKeys(value, "AGNES_API_KEYS", true);
 }
 
+export function parseOptionalAgnesApiKeys(value: string | undefined): string[] {
+  return parseApiKeys(value, "AGNES_API_KEYS", false);
+}
+
 export function parseDeepSeekApiKeys(value: string | undefined): string[] {
   return parseApiKeys(value, "DEEPSEEK_API_KEYS", false);
 }
@@ -112,7 +127,7 @@ export class AgnesClient {
     let latestRateLimited: Response | undefined;
     let latestNetworkError:
       | {
-        provider: "agnes" | "deepseek";
+        provider: AiProviderName;
         causeName: string;
         causeMessage: string;
       }
@@ -208,50 +223,280 @@ export class AgnesClient {
   }
 }
 
-function replaceRequestModel(body: string, model: string): string {
-  const parsed = JSON.parse(body) as Record<string, unknown>;
-  return JSON.stringify({ ...parsed, model });
+export interface CloudflareAiClientOptions {
+  binding?: CloudflareAiBinding;
+  accountId?: string;
+  apiToken?: string;
+  model?: string;
+  fetcher?: AgnesFetch;
 }
 
-export class AiProviderClient {
-  private readonly agnes: AgnesClient;
-  private readonly deepSeek?: AgnesClient;
+export class CloudflareAiClient {
+  readonly model: string;
+  private readonly binding?: CloudflareAiBinding;
+  private readonly accountId?: string;
+  private readonly apiToken?: string;
+  private readonly fetcher: AgnesFetch;
 
-  constructor(
-    agnesKeys: readonly string[],
-    deepSeekKeys: readonly string[],
-    deepSeekModel = DEFAULT_DEEPSEEK_MODEL,
-    fetcher: AgnesFetch = defaultAgnesFetch,
-    now: () => number = Date.now,
-  ) {
-    this.agnes = new AgnesClient(agnesKeys, fetcher, now);
-    this.deepSeek = deepSeekKeys.length > 0
-      ? new AgnesClient(
-        deepSeekKeys,
-        fetcher,
-        now,
-        DEEPSEEK_CHAT_COMPLETIONS_URL,
-        deepSeekModel,
-      )
-      : undefined;
+  constructor(options: CloudflareAiClientOptions) {
+    this.binding = options.binding;
+    this.accountId = options.accountId?.trim() || undefined;
+    this.apiToken = options.apiToken?.trim() || undefined;
+    this.model = options.model?.trim() || DEFAULT_CLOUDFLARE_AI_MODEL;
+    this.fetcher = options.fetcher ?? defaultAgnesFetch;
+    if (!this.binding && !(this.accountId && this.apiToken)) {
+      throw new AgnesConfigurationError(
+        "Cloudflare AI requires either the AI binding or CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_AI_API_TOKEN",
+      );
+    }
   }
 
   async chatCompletions(
     body: string,
     signal?: AbortSignal,
   ): Promise<Response> {
-    let agnesResponse: Response | undefined;
-    try {
-      agnesResponse = await this.agnes.chatCompletions(body, signal);
-      if (agnesResponse.status !== 429 && agnesResponse.status < 500) {
-        return agnesResponse;
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    if (this.binding) {
+      try {
+        const { model: _ignored, ...input } = parsed;
+        const result = await this.binding.run(this.model, input, {
+          returnRawResponse: true,
+        });
+        if (result instanceof Response) {
+          return result;
+        }
+        if (result instanceof ReadableStream) {
+          return new Response(result, {
+            status: 200,
+            headers: { "content-type": "text/event-stream; charset=utf-8" },
+          });
+        }
+        return new Response(JSON.stringify(result), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      } catch (error) {
+        throw new AgnesUpstreamError(
+          "cloudflare",
+          error instanceof Error ? error.name : "UnknownError",
+          error instanceof Error
+            ? error.message.slice(0, 200)
+            : String(error).slice(0, 200),
+        );
       }
-    } catch (error) {
-      if (!(error instanceof AgnesUpstreamError) || !this.deepSeek) throw error;
     }
-    if (!this.deepSeek) return agnesResponse!;
-    await agnesResponse?.body?.cancel().catch(() => {});
-    return await this.deepSeek.chatCompletions(body, signal);
+
+    const endpoint =
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(this.accountId!)}/ai/v1/chat/completions`;
+    try {
+      return await this.fetcher(endpoint, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${this.apiToken!}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ ...parsed, model: this.model }),
+        ...(signal ? { signal } : {}),
+      });
+    } catch (error) {
+      throw new AgnesUpstreamError(
+        "cloudflare",
+        error instanceof Error ? error.name : "UnknownError",
+        error instanceof Error
+          ? error.message.slice(0, 200)
+          : String(error).slice(0, 200),
+      );
+    }
+  }
+}
+
+function replaceRequestModel(body: string, model: string): string {
+  const parsed = JSON.parse(body) as Record<string, unknown>;
+  return JSON.stringify({ ...parsed, model });
+}
+
+interface ProviderEntry {
+  name: AiProviderName;
+  model: string;
+  call(body: string, signal?: AbortSignal): Promise<Response>;
+}
+
+export interface AiProviderClientOptions {
+  agnesKeys?: readonly string[];
+  agnesModel?: string;
+  deepSeekKeys?: readonly string[];
+  deepSeekModel?: string;
+  cloudflare?: CloudflareAiClientOptions;
+  fetcher?: AgnesFetch;
+  now?: () => number;
+  random?: () => number;
+}
+
+export class AiProviderClient {
+  private readonly providers: Map<AiProviderName, ProviderEntry> = new Map();
+  private readonly random: () => number;
+
+  constructor(
+    agnesKeysOrOptions: readonly string[] | AiProviderClientOptions,
+    deepSeekKeys: readonly string[] = [],
+    deepSeekModel = DEFAULT_DEEPSEEK_MODEL,
+    fetcher: AgnesFetch = defaultAgnesFetch,
+    now: () => number = Date.now,
+  ) {
+    let options: AiProviderClientOptions;
+    if (Array.isArray(agnesKeysOrOptions)) {
+      options = {
+        agnesKeys: agnesKeysOrOptions,
+        deepSeekKeys,
+        deepSeekModel,
+        fetcher,
+        now,
+      };
+    } else {
+      options = agnesKeysOrOptions as AiProviderClientOptions;
+    }
+
+    const activeFetcher = options.fetcher ?? defaultAgnesFetch;
+    const activeNow = options.now ?? Date.now;
+    this.random = options.random ?? Math.random;
+
+    if (options.agnesKeys && options.agnesKeys.length > 0) {
+      const agnesModel = options.agnesModel?.trim() || DEFAULT_AGNES_MODEL;
+      const client = new AgnesClient(
+        options.agnesKeys,
+        activeFetcher,
+        activeNow,
+        AGNES_CHAT_COMPLETIONS_URL,
+        agnesModel,
+      );
+      this.providers.set("agnes", {
+        name: "agnes",
+        model: agnesModel,
+        call: (body, signal) => client.chatCompletions(body, signal),
+      });
+    }
+
+    if (options.deepSeekKeys && options.deepSeekKeys.length > 0) {
+      const dsModel = options.deepSeekModel?.trim() || DEFAULT_DEEPSEEK_MODEL;
+      const client = new AgnesClient(
+        options.deepSeekKeys,
+        activeFetcher,
+        activeNow,
+        DEEPSEEK_CHAT_COMPLETIONS_URL,
+        dsModel,
+      );
+      this.providers.set("deepseek", {
+        name: "deepseek",
+        model: dsModel,
+        call: (body, signal) => client.chatCompletions(body, signal),
+      });
+    }
+
+    if (
+      options.cloudflare &&
+      (options.cloudflare.binding ||
+        (options.cloudflare.accountId?.trim() &&
+          options.cloudflare.apiToken?.trim()))
+    ) {
+      const cfClient = new CloudflareAiClient({
+        ...options.cloudflare,
+        fetcher: activeFetcher,
+      });
+      this.providers.set("cloudflare", {
+        name: "cloudflare",
+        model: cfClient.model,
+        call: (body, signal) => cfClient.chatCompletions(body, signal),
+      });
+    }
+
+    if (this.providers.size === 0) {
+      throw new AgnesConfigurationError(
+        "At least one AI provider (Agnes, DeepSeek, or Cloudflare) must be configured",
+      );
+    }
+  }
+
+  availableProviders(): AiProviderName[] {
+    return [...this.providers.keys()];
+  }
+
+  private buildOrder(override?: AiProviderName): ProviderEntry[] {
+    const all = [...this.providers.values()];
+    if (override) {
+      const preferred = this.providers.get(override);
+      const rest = this.shuffle(all.filter((p) => p.name !== override));
+      return preferred ? [preferred, ...rest] : rest;
+    }
+    return this.shuffle(all);
+  }
+
+  private shuffle<T>(items: T[]): T[] {
+    const copy = [...items];
+    for (let i = copy.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(this.random() * (i + 1));
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+  }
+
+  async chatCompletionsWithMeta(
+    body: string,
+    signal?: AbortSignal,
+    override?: AiProviderName,
+    allowedProviders?: readonly AiProviderName[],
+  ): Promise<AiDispatchResult> {
+    const allowedSet = allowedProviders ? new Set(allowedProviders) : undefined;
+    const order = this.buildOrder(override).filter((entry) =>
+      !allowedSet || allowedSet.has(entry.name)
+    );
+    if (order.length === 0) {
+      throw new AgnesConfigurationError("No AI provider available for dispatch");
+    }
+    let lastResponse: AiDispatchResult | undefined;
+    let lastError: AgnesUpstreamError | undefined;
+
+    for (let i = 0; i < order.length; i += 1) {
+      const entry = order[i];
+      const hasMore = i < order.length - 1;
+      try {
+        const response = await entry.call(body, signal);
+        const shouldFallback = response.status === 401 ||
+          response.status === 402 ||
+          response.status === 403 ||
+          response.status === 429 ||
+          response.status >= 500;
+        if (!shouldFallback) {
+          await lastResponse?.response.body?.cancel().catch(() => {});
+          return { provider: entry.name, model: entry.model, response };
+        }
+        await lastResponse?.response.body?.cancel().catch(() => {});
+        lastResponse = { provider: entry.name, model: entry.model, response };
+        if (!hasMore) return lastResponse;
+      } catch (error) {
+        if (error instanceof AgnesUpstreamError) {
+          lastError = error;
+          if (!hasMore) {
+            if (lastResponse) return lastResponse;
+            throw lastError;
+          }
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    if (lastResponse) return lastResponse;
+    throw lastError ??
+      new AgnesConfigurationError("No AI provider available for dispatch");
+  }
+
+  async chatCompletions(
+    body: string,
+    signal?: AbortSignal,
+    override?: AiProviderName,
+  ): Promise<Response> {
+    const result = await this.chatCompletionsWithMeta(body, signal, override);
+    return result.response;
   }
 }
 

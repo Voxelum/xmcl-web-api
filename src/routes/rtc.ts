@@ -1,5 +1,6 @@
 import type { Context } from "hono";
 import { Hono } from "hono";
+import { isAccountInAllowlist, parseAccountAllowlist } from "../accountAllowlist.ts";
 import { handleAccountError } from "../accountHttp.ts";
 import { getAccountRuntime } from "../accountRuntime.ts";
 import { type AppConfig, getConfig } from "../config.ts";
@@ -55,6 +56,7 @@ interface RtcRouteOptions {
     | "CLOUDFLARE_APP_ID"
     | "CLOUDFLARE_ACCOUNT_ID"
     | "CLOUDFLARE_ANALYTICS_API_TOKEN"
+    | "XMCL_STAGING_ALLOWLIST_ACCOUNTS"
   >;
 }
 
@@ -200,6 +202,17 @@ export function createRtcRoutes(options: RtcRouteOptions = {}) {
       }
 
       const config = resolveConfig(c);
+      if (parseAccountAllowlist(config.XMCL_STAGING_ALLOWLIST_ACCOUNTS).size > 0) {
+        const allowed = await isAccountInAllowlist(
+          c,
+          accountId,
+          config.XMCL_STAGING_ALLOWLIST_ACCOUNTS,
+          resolveAccountRuntime,
+        );
+        if (!allowed) {
+          return c.json({ stuns: STUNS, uris: [], servers: [] });
+        }
+      }
       const meteredCloudflareTurn = !!(
         config.CLOUDFLARE_API_TOKEN && config.CLOUDFLARE_APP_ID &&
         config.CLOUDFLARE_ACCOUNT_ID &&

@@ -93,7 +93,28 @@ function reservedBySource(state: BillingState): Map<string, number> {
   return reserved;
 }
 
-export function weightedAiUnits(usage: OpenAiTokenUsage): number {
+/**
+ * Per-model cost multiplier relative to the baseline unit (DeepSeek V4 Flash ≈ $0.14/1M input).
+ * Keeps the 2,000,000-unit Together allowance bounded under ~$0.30 provider cost even on flagship models.
+ */
+export function aiModelUnitMultiplier(
+  provider?: string,
+  model?: string,
+): number {
+  const normalizedProvider = provider?.trim().toLowerCase();
+  const normalizedModel = model?.trim().toLowerCase();
+  if (normalizedProvider === "agnes") return 1;
+  if (normalizedModel?.includes("m4")) return 6;
+  if (normalizedModel?.includes("m3.1-flash")) return 1;
+  if (normalizedModel?.includes("m3")) return 2;
+  if (normalizedProvider === "cloudflare") return 6;
+  return 1;
+}
+
+export function weightedAiUnits(
+  usage: OpenAiTokenUsage,
+  multiplier = 1,
+): number {
   for (const value of Object.values(usage)) {
     if (!Number.isSafeInteger(value) || value < 0) {
       throw new Error("Invalid AI token usage");
@@ -102,9 +123,13 @@ export function weightedAiUnits(usage: OpenAiTokenUsage): number {
   if (usage.cachedPromptTokens > usage.promptTokens) {
     throw new Error("Cached prompt tokens exceed total prompt tokens");
   }
-  const units = usage.promptTokens - usage.cachedPromptTokens +
+  if (!Number.isFinite(multiplier) || multiplier <= 0) {
+    throw new Error("Invalid AI model multiplier");
+  }
+  const baseUnits = usage.promptTokens - usage.cachedPromptTokens +
     Math.ceil(usage.cachedPromptTokens * 0.1) +
     usage.completionTokens * 4;
+  const units = Math.ceil(baseUnits * multiplier);
   if (!Number.isSafeInteger(units)) {
     throw new Error("AI token usage exceeds the supported range");
   }
@@ -176,11 +201,13 @@ export class AllowanceMeter {
     authorizationId: string,
     usageId: string,
     usage: OpenAiTokenUsage,
+    multiplier = 1,
   ): Promise<AiAllowanceSettlement> {
-    const weightedUnits = weightedAiUnits(usage);
+    const weightedUnits = weightedAiUnits(usage, multiplier);
     const fingerprint = stableFingerprint({
       authorizationId,
       usage,
+      multiplier,
       formulaVersion: AI_USAGE_FORMULA_VERSION,
     });
     return await this.store.transaction((state) => {
@@ -194,10 +221,8 @@ export class AllowanceMeter {
       }
       const reservation = state.aiAllowanceReservations.get(authorizationId);
       if (!reservation) throw new Error("AI allowance reservation is missing");
-      if (weightedUnits > reservation.maximumUnits) {
-        throw new Error("AI usage exceeded its allowance reservation");
-      }
-      let remaining = weightedUnits;
+      const billedUnits = Math.min(weightedUnits, reservation.maximumUnits);
+      let remaining = billedUnits;
       for (const allocation of reservation.allocations) {
         const units = Math.min(allocation.units, remaining);
         if (units === 0) continue;
@@ -211,7 +236,7 @@ export class AllowanceMeter {
       }
       if (remaining !== 0) throw new Error("AI reservation is incomplete");
       state.aiAllowanceReservations.delete(authorizationId);
-      const result = { authorizationId, usageId, weightedUnits };
+      const result = { authorizationId, usageId, weightedUnits: billedUnits };
       state.idempotencies.set(idempotencyKey, {
         fingerprint,
         response: result,

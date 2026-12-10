@@ -7,16 +7,23 @@ import {
   type AgnesFetch,
   AgnesUpstreamError,
   AiProviderClient,
+  type AiProviderName,
   DEFAULT_AGNES_MODEL,
+  DEFAULT_CLOUDFLARE_AI_MODEL,
   DEFAULT_DEEPSEEK_MODEL,
   defaultAgnesFetch,
-  parseAgnesApiKeys,
   parseDeepSeekApiKeys,
+  parseOptionalAgnesApiKeys,
 } from "../agnes.ts";
 import { handleAccountError, requestId } from "../accountHttp.ts";
 import { getAccountRuntime } from "../accountRuntime.ts";
 import { BillingEntitlementReader } from "../entitlements.ts";
-import { AllowanceMeter, type OpenAiTokenUsage } from "../allowanceMetering.ts";
+import {
+  aiModelUnitMultiplier,
+  AllowanceMeter,
+  type OpenAiTokenUsage,
+} from "../allowanceMetering.ts";
+import { isAccountInAllowlist } from "../accountAllowlist.ts";
 import {
   buildLauncherAgentSystemPrompt,
   parseLauncherAgentRequestContext,
@@ -165,6 +172,7 @@ function parseChatRequest(bytes: Uint8Array, defaultModel: string) {
   return {
     body: serialized,
     stream: body.stream === true,
+    providerOverride: launcherContext.provider,
     maximumUnits: new TextEncoder().encode(serialized).byteLength +
       maxTokens * 4,
   };
@@ -258,6 +266,21 @@ function configuredModel(config: AppConfig): string | undefined {
   return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(model) ? model : undefined;
 }
 
+function parseProviderHeader(
+  value: string | undefined,
+): { valid: true; provider?: AiProviderName } | { valid: false } {
+  if (!value) return { valid: true };
+  const normalized = value.trim().toLowerCase();
+  if (
+    normalized === "agnes" ||
+    normalized === "deepseek" ||
+    normalized === "cloudflare"
+  ) {
+    return { valid: true, provider: normalized };
+  }
+  return { valid: false };
+}
+
 export function createChatCompletionsRoutes(
   resolveAccount: AccountRuntimeResolver = getAccountRuntime,
   fetcher: AgnesFetch = defaultAgnesFetch,
@@ -282,7 +305,14 @@ export function createChatCompletionsRoutes(
   );
   app.use("/v1/chat/completions", async (c, next) => {
     const accountId = c.get("xmclPrincipal")!.accountId;
-    if (!(await resolveEntitlement(c, accountId))) {
+    const config = resolveConfig(c);
+    const unlimited = await isAccountInAllowlist(
+      c,
+      accountId,
+      config.XMCL_STAGING_ALLOWLIST_ACCOUNTS,
+      resolveAccount,
+    );
+    if (!unlimited && !(await resolveEntitlement(c, accountId))) {
       return openAiError(
         c,
         402,
@@ -333,7 +363,10 @@ export function createChatCompletionsRoutes(
       );
     }
     const parsed = parseChatRequest(bytes, model);
-    if (!parsed) {
+    const headerOverride = parseProviderHeader(
+      c.req.header("x-xmcl-ai-provider"),
+    );
+    if (!parsed || !headerOverride.valid) {
       return openAiError(
         c,
         400,
@@ -341,8 +374,15 @@ export function createChatCompletionsRoutes(
         "invalid_chat_request",
       );
     }
+    const providerOverride = parsed.providerOverride ?? headerOverride.provider;
 
     const accountId = c.get("xmclPrincipal")!.accountId;
+    const unlimited = await isAccountInAllowlist(
+      c,
+      accountId,
+      config.XMCL_STAGING_ALLOWLIST_ACCOUNTS,
+      resolveAccount,
+    );
     const authorizationId = `ai_${crypto.randomUUID().replaceAll("-", "")}`;
     const startedAt = Date.now();
     const audit = await resolveAudit(c);
@@ -355,14 +395,14 @@ export function createChatCompletionsRoutes(
         | "model"
         | "durationMs"
         | "receivedAt"
-      >,
+      > & { provider?: string; model?: string },
     ) => {
       await audit.record({
         ...event,
         requestId: authorizationId,
         accountId,
-        provider: "agnes_or_deepseek",
-        model,
+        provider: event.provider ?? "agnes_or_deepseek",
+        model: event.model ?? model,
         durationMs: Math.max(0, Date.now() - startedAt),
         receivedAt: new Date(),
       });
@@ -379,49 +419,88 @@ export function createChatCompletionsRoutes(
         });
       }
     };
-    const meter = await resolveMeter(c);
-    if (
-      !(await meter.reserveAi(
+    const meter = unlimited ? undefined : await resolveMeter(c);
+    let reserved = false;
+    let allowedProviders: readonly AiProviderName[] | undefined;
+
+    if (!unlimited && meter) {
+      reserved = await meter.reserveAi(
         accountId,
         authorizationId,
         parsed.maximumUnits,
-      ))
-    ) {
-      return openAiError(
-        c,
-        402,
-        "The AI allowance for this billing period is exhausted",
-        "ai_allowance_exhausted",
       );
+      if (!reserved) {
+        const hasAgnes = parseOptionalAgnesApiKeys(config.AGNES_API_KEYS)
+          .length > 0;
+        if (hasAgnes) {
+          allowedProviders = ["agnes"];
+        } else {
+          return openAiError(
+            c,
+            402,
+            "The AI allowance for this billing period is exhausted",
+            "ai_allowance_exhausted",
+          );
+        }
+      }
     }
 
     try {
+      const cfBinding = c.env?.AI;
+      const cfModel = config.CLOUDFLARE_AI_DEFAULT_MODEL?.trim() ||
+        DEFAULT_CLOUDFLARE_AI_MODEL;
+      const cfToken = config.CLOUDFLARE_AI_API_TOKEN?.trim() ||
+        config.CLOUDFLARE_API_TOKEN?.trim();
       const configuration = JSON.stringify([
         config.AGNES_API_KEYS,
+        config.AGNES_DEFAULT_MODEL,
         config.DEEPSEEK_API_KEYS,
         config.DEEPSEEK_DEFAULT_MODEL,
+        Boolean(cfBinding),
+        config.CLOUDFLARE_ACCOUNT_ID,
+        cfToken,
+        cfModel,
       ]);
       if (!client || clientConfiguration !== configuration) {
-        client = new AiProviderClient(
-          parseAgnesApiKeys(config.AGNES_API_KEYS),
-          parseDeepSeekApiKeys(config.DEEPSEEK_API_KEYS),
-          config.DEEPSEEK_DEFAULT_MODEL?.trim() || DEFAULT_DEEPSEEK_MODEL,
+        client = new AiProviderClient({
+          agnesKeys: parseOptionalAgnesApiKeys(config.AGNES_API_KEYS),
+          agnesModel: model,
+          deepSeekKeys: parseDeepSeekApiKeys(config.DEEPSEEK_API_KEYS),
+          deepSeekModel: config.DEEPSEEK_DEFAULT_MODEL?.trim() ||
+            DEFAULT_DEEPSEEK_MODEL,
+          cloudflare: cfBinding || (config.CLOUDFLARE_ACCOUNT_ID && cfToken)
+            ? {
+              binding: cfBinding,
+              accountId: config.CLOUDFLARE_ACCOUNT_ID,
+              apiToken: cfToken,
+              model: cfModel,
+            }
+            : undefined,
           fetcher,
-        );
+        });
         clientConfiguration = configuration;
       }
-      const upstream = await client.chatCompletions(
+      const dispatched = await client.chatCompletionsWithMeta(
         parsed.body,
         c.req.raw.signal,
+        allowedProviders ? undefined : providerOverride,
+        allowedProviders,
       );
+      const upstream = dispatched.response;
       if (!upstream.ok) {
-        await meter.releaseAi(authorizationId);
+        if (reserved && meter) await meter.releaseAi(authorizationId);
         await recordAudit({
+          provider: dispatched.provider,
+          model: dispatched.model,
           outcome: "failed",
           statusClass: upstream.status >= 500 ? "5xx" : "4xx",
           failureCode: "upstream_rejected",
         });
-      } else {
+      } else if (reserved && meter) {
+        const multiplier = aiModelUnitMultiplier(
+          dispatched.provider,
+          dispatched.model,
+        );
         const usageResponse = upstream.clone();
         const settle = async () => {
           const measured = parseAiUsage(
@@ -430,12 +509,15 @@ export function createChatCompletionsRoutes(
           );
           if (!measured) {
             await meter.releaseAi(authorizationId);
-            throw new Error("Agnes response did not include token usage");
+            throw new Error(
+              `AI provider (${dispatched.provider}) response did not include token usage`,
+            );
           }
           const settlement = await meter.settleAi(
             authorizationId,
             measured.usageId ?? authorizationId,
             measured.usage,
+            multiplier,
           );
           return {
             usage: measured.usage,
@@ -445,6 +527,8 @@ export function createChatCompletionsRoutes(
         if (parsed.stream) {
           const work = settle().then(({ usage, billedUnits }) =>
             recordSettledAudit({
+              provider: dispatched.provider,
+              model: dispatched.model,
               outcome: "succeeded",
               statusClass: "2xx",
               promptTokens: usage.promptTokens,
@@ -455,6 +539,7 @@ export function createChatCompletionsRoutes(
           ).catch((error) => {
             console.error("AI usage settlement or audit failed", {
               requestId: authorizationId,
+              provider: dispatched.provider,
               errorName: error instanceof Error ? error.name : "UnknownError",
             });
           });
@@ -464,6 +549,8 @@ export function createChatCompletionsRoutes(
         } else {
           const { usage, billedUnits } = await settle();
           await recordSettledAudit({
+            provider: dispatched.provider,
+            model: dispatched.model,
             outcome: "succeeded",
             statusClass: "2xx",
             promptTokens: usage.promptTokens,
@@ -472,13 +559,22 @@ export function createChatCompletionsRoutes(
             billedUnits,
           });
         }
+      } else {
+        await recordSettledAudit({
+          provider: dispatched.provider,
+          model: dispatched.model,
+          outcome: "succeeded",
+          statusClass: "2xx",
+        });
       }
       const response = proxyResponse(upstream);
       response.headers.set("cache-control", "no-store");
+      response.headers.set("x-xmcl-ai-provider", dispatched.provider);
+      response.headers.set("x-xmcl-ai-model", dispatched.model);
       return response;
     } catch (error) {
       if (error instanceof AgnesConfigurationError) {
-        await meter.releaseAi(authorizationId);
+        if (reserved && meter) await meter.releaseAi(authorizationId);
         await recordAudit({
           outcome: "failed",
           statusClass: "5xx",
@@ -492,8 +588,9 @@ export function createChatCompletionsRoutes(
         );
       }
       if (error instanceof AgnesUpstreamError) {
-        await meter.releaseAi(authorizationId);
+        if (reserved && meter) await meter.releaseAi(authorizationId);
         await recordAudit({
+          provider: error.provider,
           outcome: "failed",
           statusClass: "5xx",
           failureCode: "provider_unavailable",
