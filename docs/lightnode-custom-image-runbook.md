@@ -1,6 +1,6 @@
 # Bake a LightNode image in each rental zone
 
-No ISO, qcow2 or console file upload: LightNode creates a Custom Image directly from a **running** instance. Repeat steps 1–4 in Taipei II (`cn-taiwan-2`), Frankfurt (`ger-frankfurt-1`), Washington (`us-washington-1`), Singapore (`sgp-singapore-1`) and São Paulo (`br-saopaulo-1`). Do not reuse one zone's UUID in another.
+No ISO, qcow2 or console file upload: LightNode creates a Custom Image directly from a **running** instance. Repeat steps 1–4 in Taipei II (`cn-taiwan-2`), Frankfurt (`ger-frankfurt-1`), Silicon Valley II (`us-siliconvalley-2`), Singapore (`sgp-singapore-1`) and São Paulo (`br-saopaulo-1`). Do not reuse one zone's UUID in another.
 
 1. Create a small, temporary **Ubuntu 24.04 x86_64** VM in the rental zone. Use a disposable builder key and a restricted firewall. Never snapshot a tenant VM.
 2. From a trusted local checkout, stream the script over SSH. Set `BUILDER_IP`, `AGENT_DOWNLOAD_URL` (HTTPS Linux amd64 release binary) and `AGENT_SHA256` (trusted release digest) locally. This example passes the URL through stdin, not a remote login history. Allow roughly a minute, depending on download speed.

@@ -578,7 +578,7 @@ Deno.test("resolveDedicatedV1RegionAvailability defaults all 5 launch regions to
       "cn-taiwan-2",
       "ger-frankfurt-1",
       "sgp-singapore-1",
-      "us-washington-1",
+      "us-siliconvalley-2",
     ],
   );
   assert.equal(
@@ -650,9 +650,9 @@ Deno.test("recommendDedicatedV1Region maps XMCL hotspot countries to nearest v1 
     ["RU", "ger-frankfurt-1"],
     ["GB", "ger-frankfurt-1"],
     ["TR", "ger-frankfurt-1"],
-    ["US", "us-washington-1"],
-    ["CA", "us-washington-1"],
-    ["MX", "us-washington-1"],
+    ["US", "us-siliconvalley-2"],
+    ["CA", "us-siliconvalley-2"],
+    ["MX", "us-siliconvalley-2"],
     ["BR", "br-saopaulo-1"],
     ["AR", "br-saopaulo-1"],
     ["CL", "br-saopaulo-1"],
