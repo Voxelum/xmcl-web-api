@@ -8,7 +8,10 @@ unit=xmcl-dedicated-agent.service
 if [[ -n ${AGENT_DOWNLOAD_URL:-}${AGENT_SHA256:-} ]]; then
   [[ ${AGENT_DOWNLOAD_URL:-} == https://* && ${AGENT_SHA256:-} =~ ^[[:xdigit:]]{64}$ ]] || { echo 'Supply both HTTPS agent URL and SHA-256' >&2; exit 1; }
 fi
-cloud-init status --wait >/dev/null
+ci_rc=0
+cloud-init status --wait >/dev/null || ci_rc=$?
+# cloud-init exits 2 on recoverable warnings (seen on LightNode Ubuntu 24.04)
+[[ $ci_rc -eq 0 || $ci_rc -eq 2 ]] || { echo "cloud-init failed with exit $ci_rc" >&2; exit "$ci_rc"; }
 id -u xmcl-mc >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin xmcl-mc
 install -d "$base" /etc/xmcl-dedicated
 install -d -o xmcl-mc -g xmcl-mc /var/lib/xmcl-dedicated /var/log/xmcl-dedicated
