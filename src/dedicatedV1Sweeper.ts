@@ -21,6 +21,12 @@ export interface DedicatedV1SweepOptions {
   reapUntrackedOrphans?: boolean;
   /** Allowed instance-name prefix for orphan reaping (strictly scoped to Dedicated v1 VMs). */
   orphanNamePrefix?: string;
+  /** Max allocations advanced server-side (reconcile/bootstrap) per sweep tick (default: 4). */
+  maxStartupAdvancesPerTick?: number;
+  /** Threshold after VM reached STARTED before an unreachable SSH VM is replaced once (default: 3 min). */
+  sshUnreachableReplaceMs?: number;
+  /** Control plane origin used when bootstrapping server-side if MOT_V1_CONTROL_PLANE_URL is unset. */
+  controlPlaneOrigin?: string;
   now?: () => Date;
 }
 
@@ -29,6 +35,8 @@ export interface DedicatedV1SweepResult {
   expiredLeaseStops: string[];
   releasedSaved: string[];
   reconciledReleasing: string[];
+  advancedStartups: string[];
+  replacedBrokenVms: string[];
   cleanedStuckStartups: string[];
   reapedOrphanInstances: string[];
   quarantinedUnsaved: string[];
@@ -63,12 +71,18 @@ export async function runDedicatedV1ScheduledSweep(
   const startupTimeoutMs = options.startupTimeoutMs ?? 15 * 60_000;
   const leaseGraceMs = options.leaseExpiryGraceMs ?? 0;
   const orphanPrefix = options.orphanNamePrefix ?? "xmcl-d1-";
+  const maxStartupAdvances = options.maxStartupAdvancesPerTick ?? 4;
+  const sshUnreachableReplaceMs = options.sshUnreachableReplaceMs ?? 3 * 60_000;
+  const controlPlaneOrigin = options.controlPlaneOrigin ??
+    env.MOT_V1_CONTROL_PLANE_URL ?? "";
 
   const result: DedicatedV1SweepResult = {
     examinedAllocations: 0,
     expiredLeaseStops: [],
     releasedSaved: [],
     reconciledReleasing: [],
+    advancedStartups: [],
+    replacedBrokenVms: [],
     cleanedStuckStartups: [],
     reapedOrphanInstances: [],
     quarantinedUnsaved: [],
@@ -77,18 +91,23 @@ export async function runDedicatedV1ScheduledSweep(
 
   const active = await service.listNonTerminalAllocations();
   result.examinedAllocations = active.length;
+  let startupAdvances = 0;
 
   for (const alloc of active) {
     try {
-      await sweepSingleAllocation(
+      const advanced = await sweepSingleAllocation(
         alloc,
         nowMs,
         startupTimeoutMs,
         leaseGraceMs,
+        sshUnreachableReplaceMs,
+        controlPlaneOrigin,
+        startupAdvances < maxStartupAdvances,
         service,
         orchestrator,
         result,
       );
+      if (advanced) startupAdvances++;
     } catch (err) {
       result.errors.push({
         target: alloc.allocationId,
@@ -166,20 +185,23 @@ async function sweepSingleAllocation(
   nowMs: number,
   startupTimeoutMs: number,
   leaseGraceMs: number,
+  sshUnreachableReplaceMs: number,
+  controlPlaneOrigin: string,
+  canAdvanceStartup: boolean,
   service: DedicatedRentalV1Service,
   orchestrator: DedicatedV1Orchestrator,
   result: DedicatedV1SweepResult,
-) {
+): Promise<boolean> {
   if (alloc.stage === "saved") {
     await orchestrator.releaseAllocation(alloc.allocationId);
     result.releasedSaved.push(alloc.allocationId);
-    return;
+    return false;
   }
 
   if (alloc.stage === "releasing") {
     await orchestrator.reconcileAllocation(alloc.allocationId);
     result.reconciledReleasing.push(alloc.allocationId);
-    return;
+    return false;
   }
 
   if (
@@ -196,8 +218,66 @@ async function sweepSingleAllocation(
         forceEmergency: true,
       });
       result.cleanedStuckStartups.push(alloc.allocationId);
+      return false;
     }
-    return;
+
+    // Server-side startup progression: reconcile `creating` -> `bootstrapping` and run
+    // idempotent TOFU SSH bootstrap even if the user closed the launcher after Start.
+    if (canAdvanceStartup && (alloc.stage === "creating" || alloc.stage === "bootstrapping")) {
+      let currentStage: DedicatedV1AllocationRecord["stage"] = alloc.stage;
+      let currentIp = alloc.ip;
+      let providerStartedAt = alloc.providerStartedAt;
+      if (currentStage === "creating") {
+        const rec = await orchestrator.reconcileAllocation(alloc.allocationId);
+        currentStage = rec.stage;
+        if ("ip" in rec && typeof rec.ip === "string") {
+          currentIp = rec.ip;
+        }
+        const refreshed = await service.getAllocationInternal(alloc.allocationId);
+        providerStartedAt = refreshed?.providerStartedAt;
+      }
+
+      if (currentStage === "bootstrapping" && currentIp) {
+        try {
+          await orchestrator.bootstrapAllocation(
+            alloc.allocationId,
+            controlPlaneOrigin,
+          );
+          result.advancedStartups.push(alloc.allocationId);
+          return true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const startedMs = providerStartedAt
+            ? Date.parse(providerStartedAt)
+            : NaN;
+          if (
+            Number.isFinite(startedMs) &&
+            nowMs - startedMs >= sshUnreachableReplaceMs &&
+            (alloc.vmReplacementCount ?? 0) < 1
+          ) {
+            const rep = await orchestrator.replaceBrokenBootstrappingVm({
+              allocationId: alloc.allocationId,
+              reason: `ssh_unreachable_replaced: ${msg}`,
+            });
+            if (rep.replaced) {
+              result.replacedBrokenVms.push(alloc.allocationId);
+              return true;
+            }
+          }
+          result.errors.push({
+            target: alloc.allocationId,
+            error: msg,
+          });
+          return true;
+        }
+      }
+
+      if (currentStage !== alloc.stage) {
+        result.advancedStartups.push(alloc.allocationId);
+        return true;
+      }
+    }
+    return false;
   }
 
   const leaseMs = Date.parse(alloc.leaseExpiresAt);
@@ -209,13 +289,14 @@ async function sweepSingleAllocation(
       );
       await orchestrator.syncDnsDeleteForService(alloc.serviceId);
       result.expiredLeaseStops.push(alloc.allocationId);
-      return;
+      return false;
     }
     if (alloc.stage === "stopping") {
       // Never force-delete an unsaved running/stopping world; flag for operator/agent recovery
       result.quarantinedUnsaved.push(alloc.allocationId);
     }
   }
+  return false;
 }
 
 async function resolveLightNode(

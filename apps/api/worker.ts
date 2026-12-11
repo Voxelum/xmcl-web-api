@@ -147,6 +147,13 @@ export default {
                   billingStore,
                   { currency: env.BILLING_CURRENCY ?? "USD" },
                 );
+                const renewalResult = await dedicatedService.renewDueServices(
+                  new Date(controller.scheduledTime),
+                );
+                console.log({
+                  event: "dedicated_v1.monthly_renewal.completed",
+                  ...renewalResult,
+                });
                 const dedicatedOrch = new DedicatedV1Orchestrator(
                   dedicatedService,
                   env,

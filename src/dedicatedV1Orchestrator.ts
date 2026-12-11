@@ -440,7 +440,7 @@ export class DedicatedV1Orchestrator {
     ).replace(/\/$/, "");
 
     // Scale JVM heap to the offer's memory footprint (leave headroom for OS + native memory)
-    const xmx = alloc.offer.memoryGiB >= 8 ? "6G" : "2560M";
+    const xmx = computeDedicatedV1JvmXmx(alloc.offer.memoryGiB);
 
     const agentConfigJson = JSON.stringify({
       controlPlaneUrl,
@@ -648,15 +648,84 @@ export class DedicatedV1Orchestrator {
       };
     }
 
+      return {
+        agentToken: enrolled.agentToken,
+        serverJarUrl: this.env.MOT_V1_SERVER_JAR_URL || DEFAULT_MC_1201_JAR_URL,
+        serverJarSha256: this.env.MOT_V1_SERVER_JAR_SHA256 ||
+          DEFAULT_MC_1201_JAR_SHA256,
+        restoreUrl,
+        restoreSha256,
+        ...(modpackPayload ? { modpack: modpackPayload } : {}),
+        ...(enrolled.serverSettings
+          ? { serverSettings: enrolled.serverSettings }
+          : {}),
+        idleAutoStopMinutes: enrolled.idleAutoStopMinutes,
+        leaseExpiresAt: enrolled.leaseExpiresAtMs,
+      };
+    }
+
+  /** Issues a short-lived read-only Azure Blob SAS URL for downloading the service's canonical world snapshot. */
+  async getWorldDownloadUrl(input: {
+    accountId: string;
+    serviceId: string;
+    expiresInSeconds?: number;
+  }) {
+    const { service } = await this.service.getService(
+      input.accountId,
+      input.serviceId,
+    );
+    if (!service.canonical) {
+      throw new AccountError(404, "dedicated_world_snapshot_not_found");
+    }
+    const ttl = input.expiresInSeconds ?? 900;
+    const signer = await this.getBlobSigner();
+    const signed = await signer.presign(service.canonical.blobKey, "GET", ttl);
+    const expiresAt = new Date(this.now().getTime() + ttl * 1000).toISOString();
     return {
-      agentToken: enrolled.agentToken,
-      serverJarUrl: this.env.MOT_V1_SERVER_JAR_URL || DEFAULT_MC_1201_JAR_URL,
-      serverJarSha256: this.env.MOT_V1_SERVER_JAR_SHA256 ||
-        DEFAULT_MC_1201_JAR_SHA256,
-      restoreUrl,
-      restoreSha256,
-      ...(modpackPayload ? { modpack: modpackPayload } : {}),
-      leaseExpiresAt: enrolled.leaseExpiresAtMs,
+      url: signed.url,
+      revisionId: service.canonical.revisionId,
+      sizeBytes: service.canonical.sizeBytes,
+      sha256: service.canonical.sha256,
+      committedAt: service.canonical.committedAt,
+      expiresAt,
+    };
+  }
+
+  /**
+   * Releases a broken bootstrapping VM and provisions a replacement VM (max 1 retry per allocation).
+   */
+  async replaceBrokenBootstrappingVm(input: {
+    allocationId: string;
+    reason: string;
+  }) {
+    const alloc = await this.service.getAllocationInternal(input.allocationId);
+    if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
+    const oldInstanceId = alloc.instanceId;
+    const prepared = await this.service.prepareVmReplacement({
+      allocationId: input.allocationId,
+      reason: input.reason,
+    });
+    if (!prepared.replaced) {
+      return { replaced: false as const, allocation: prepared.allocation };
+    }
+    await this.syncDnsDeleteForService(alloc.serviceId);
+    if (oldInstanceId) {
+      try {
+        const ln = await this.getLightNode();
+        await ln.submitReleaseInstance(oldInstanceId);
+      } catch (err) {
+        console.warn(
+          `[dedicated-v1] best-effort release of broken VM ${oldInstanceId} failed:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+    const receipt = await this.provisionAllocation(input.allocationId);
+    return {
+      replaced: true as const,
+      oldInstanceId,
+      newInstanceId: receipt.instanceId,
+      allocation: prepared.allocation,
     };
   }
 
@@ -807,6 +876,12 @@ export class DedicatedV1Orchestrator {
       verifyBlobExact: (target) => signer.verifyExact(target),
     });
   }
+}
+
+export function computeDedicatedV1JvmXmx(memoryGiB: number): string {
+  if (memoryGiB >= 16) return "12G";
+  if (memoryGiB >= 8) return "6G";
+  return "2560M";
 }
 
 export function computeActualRuntimeSeconds(

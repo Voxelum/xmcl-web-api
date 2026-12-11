@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -137,5 +138,138 @@ func TestOfflineLeaseWatchdogStopsWithoutControlPlane(t *testing.T) {
 	reason := agent.runWatchdogLoop(context.Background(), 50*time.Millisecond)
 	if reason != "lease_expired" {
 		t.Fatalf("expected lease_expired, got %s", reason)
+	}
+}
+
+func TestPlayerTrackingIdleAutoStopAndCommandSanitization(t *testing.T) {
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	agent := &Agent{
+		onlinePlayers:       make(map[string]struct{}),
+		idleAutoStopMinutes: 20,
+		saveConfirmed:       make(chan struct{}, 2),
+	}
+
+	agent.processConsoleLine("[12:00:00] [Server thread/INFO]: Done (3.21s)! For help, type \"help\"", now)
+	if !agent.mcReady {
+		t.Fatalf("expected mcReady=true")
+	}
+	if agent.shouldIdleAutoStop(now) {
+		t.Fatalf("should not idle-stop immediately")
+	}
+	if !agent.shouldIdleAutoStop(now.Add(20 * time.Minute)) {
+		t.Fatalf("expected idle auto-stop after 20 minutes with 0 players")
+	}
+
+	// Player joins -> resets idle timer
+	agent.processConsoleLine("[12:05:00] [Server thread/INFO]: Steve joined the game", now.Add(5*time.Minute))
+	if len(agent.onlinePlayers) != 1 {
+		t.Fatalf("expected 1 player, got %d", len(agent.onlinePlayers))
+	}
+	if agent.shouldIdleAutoStop(now.Add(40 * time.Minute)) {
+		t.Fatalf("should not idle-stop while player is online")
+	}
+
+	// Player leaves -> idle timer restarts from leave time
+	leaveAt := now.Add(10 * time.Minute)
+	agent.processConsoleLine("[12:10:00] [Server thread/INFO]: Steve left the game", leaveAt)
+	if len(agent.onlinePlayers) != 0 {
+		t.Fatalf("expected 0 players, got %d", len(agent.onlinePlayers))
+	}
+	if agent.shouldIdleAutoStop(leaveAt.Add(19 * time.Minute)) {
+		t.Fatalf("should not idle-stop before 20m after last player left")
+	}
+	if !agent.shouldIdleAutoStop(leaveAt.Add(20 * time.Minute)) {
+		t.Fatalf("expected idle auto-stop 20m after last player left")
+	}
+
+	// Command sanitization strips CR/LF/control chars
+	got := sanitizeCommandForConsole("say hello\r\nstop\x07")
+	if got != "say hellostop" {
+		t.Fatalf("unexpected sanitized command: %q", got)
+	}
+}
+
+func TestPrepareMinecraftFilesMergesExistingServerProperties(t *testing.T) {
+	workDir := t.TempDir()
+	gameDir := filepath.Join(workDir, "game")
+	if err := os.MkdirAll(gameDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	existing := "# existing\nlevel-seed=12345\nmotd=Old MOTD\npvp=true\nwhite-list=false\n"
+	if err := os.WriteFile(filepath.Join(gameDir, "server.properties"), []byte(existing), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pvpFalse := false
+	wlTrue := true
+	agent := &Agent{
+		cfg:      Config{WorkDir: workDir, ServerPort: 25565},
+		worldDir: gameDir,
+	}
+	err := agent.prepareMinecraftFiles(nil, &ServerSettings{
+		Motd:             "Updated MOTD",
+		Difficulty:       "hard",
+		Gamemode:         "survival",
+		Pvp:              &pvpFalse,
+		WhitelistEnabled: &wlTrue,
+	})
+	if err != nil {
+		t.Fatalf("prepareMinecraftFiles failed: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(gameDir, "server.properties"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, want := range []string{
+		"level-seed=12345",
+		"motd=Updated MOTD",
+		"difficulty=hard",
+		"gamemode=survival",
+		"pvp=false",
+		"white-list=true",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("expected %q in merged server.properties:\n%s", want, text)
+		}
+	}
+}
+
+func TestSetupRuntimePaperAndQuilt(t *testing.T) {
+	jarBytes := []byte("mock-server-jar")
+	h := sha256.Sum256(jarBytes)
+	jarSHA := hex.EncodeToString(h[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(jarBytes)
+	}))
+	defer srv.Close()
+
+	workDir := t.TempDir()
+	agent := &Agent{
+		cfg:        Config{WorkDir: workDir, JavaPath: "java", Xmx: "12G"},
+		httpClient: srv.Client(),
+		worldDir:   filepath.Join(workDir, "game"),
+	}
+	_ = os.MkdirAll(agent.worldDir, 0o755)
+
+	paperSpec, err := agent.setupRuntime(context.Background(), &EnrollResponse{
+		Modpack: &ModpackSpec{
+			MinecraftVersion: "1.21.1",
+			Loader:           LoaderSpec{Kind: "paper", Version: "130", JarURL: srv.URL + "/paper.jar", JarSHA256: jarSHA},
+		},
+	})
+	if err != nil || !strings.Contains(strings.Join(paperSpec.Args, " "), "paper-server.jar") {
+		t.Fatalf("unexpected paper launch spec: %+v err=%v", paperSpec, err)
+	}
+
+	quiltSpec, err := agent.setupRuntime(context.Background(), &EnrollResponse{
+		Modpack: &ModpackSpec{
+			MinecraftVersion: "1.20.1",
+			Loader:           LoaderSpec{Kind: "quilt", Version: "0.26.4", JarURL: srv.URL + "/quilt.jar", JarSHA256: jarSHA},
+		},
+	})
+	if err != nil || !strings.Contains(strings.Join(quiltSpec.Args, " "), "quilt-server-launch.jar") {
+		t.Fatalf("unexpected quilt launch spec: %+v err=%v", quiltSpec, err)
 	}
 }

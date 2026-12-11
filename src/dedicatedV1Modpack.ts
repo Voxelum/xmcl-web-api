@@ -17,7 +17,13 @@
  */
 import { AccountError } from "./account.ts";
 
-export type DedicatedV1LoaderKind = "vanilla" | "fabric" | "forge" | "neoforge";
+export type DedicatedV1LoaderKind =
+  | "vanilla"
+  | "fabric"
+  | "forge"
+  | "neoforge"
+  | "paper"
+  | "quilt";
 
 export interface DedicatedV1RemoteModInput {
   provider: "modrinth" | "curseforge";
@@ -51,17 +57,31 @@ export interface DedicatedV1LoaderConfig {
   jarSha1?: string;
 }
 
-export interface DedicatedV1ModpackConfig {
+export type DedicatedV1Difficulty = "peaceful" | "easy" | "normal" | "hard";
+export type DedicatedV1Gamemode =
+  | "survival"
+  | "creative"
+  | "adventure"
+  | "spectator";
+
+export interface DedicatedV1ServerSettings {
+  onlineMode?: boolean;
+  motd?: string;
+  maxPlayers?: number;
+  viewDistance?: number;
+  difficulty?: DedicatedV1Difficulty;
+  gamemode?: DedicatedV1Gamemode;
+  pvp?: boolean;
+  whitelistEnabled?: boolean;
+}
+
+export interface DedicatedV1ModpackConfig extends DedicatedV1ServerSettings {
   minecraftVersion: string;
   loader: DedicatedV1LoaderConfig;
   bundleBlobKey?: string;
   bundleSha256?: string;
   bundleSizeBytes?: number;
   remoteMods: DedicatedV1ResolvedMod[];
-  onlineMode?: boolean;
-  motd?: string;
-  maxPlayers?: number;
-  viewDistance?: number;
   updatedAt: string;
 }
 
@@ -157,9 +177,66 @@ export async function resolveDedicatedLoader(
     };
   }
 
+  if (input.loaderKind === "paper") {
+    const buildsRes = await fetchFn(
+      `https://api.papermc.io/v2/projects/paper/versions/${encodeURIComponent(mc)}/builds`,
+      { headers: { accept: "application/json" } },
+    );
+    if (buildsRes.status === 404) {
+      throw new AccountError(422, "paper_version_not_found");
+    }
+    if (!buildsRes.ok) {
+      throw new AccountError(502, "papermc_api_unavailable");
+    }
+    const payload = await buildsRes.json() as {
+      builds?: Array<{
+        build?: number;
+        downloads?: {
+          application?: { name?: string; sha256?: string };
+        };
+      }>;
+    };
+    const builds = payload.builds ?? [];
+    if (builds.length === 0) {
+      throw new AccountError(422, "paper_version_not_found");
+    }
+    const requestedBuild = input.loaderVersion?.trim();
+    const chosen = requestedBuild
+      ? builds.find((b) => String(b.build) === requestedBuild)
+      : builds[builds.length - 1];
+    if (!chosen?.build || !chosen.downloads?.application?.name) {
+      throw new AccountError(422, "paper_build_not_found");
+    }
+    const fileName = chosen.downloads.application.name;
+    const jarUrl = assertAllowedHost(
+      `https://api.papermc.io/v2/projects/paper/versions/${encodeURIComponent(mc)}/builds/${chosen.build}/downloads/${encodeURIComponent(fileName)}`,
+      ["api.papermc.io"],
+    );
+    return {
+      kind: "paper",
+      version: String(chosen.build),
+      jarUrl,
+      ...(chosen.downloads.application.sha256
+        ? { jarSha256: chosen.downloads.application.sha256.toLowerCase() }
+        : {}),
+    };
+  }
+
   const ver = input.loaderVersion?.trim() ?? "";
   if (!LOADER_VERSION_RE.test(ver)) {
     throw new AccountError(422, "invalid_loader_version");
+  }
+
+  if (input.loaderKind === "quilt") {
+    const jarUrl = assertAllowedHost(
+      `https://meta.quiltmc.org/v3/versions/loader/${encodeURIComponent(mc)}/${encodeURIComponent(ver)}/server/jar`,
+      ["meta.quiltmc.org"],
+    );
+    return {
+      kind: "quilt",
+      version: ver,
+      jarUrl,
+    };
   }
 
   if (input.loaderKind === "fabric") {

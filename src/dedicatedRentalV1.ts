@@ -22,7 +22,10 @@ import {
   sanitizeSubdomainCandidate,
   validateSubdomainLabel,
 } from "./dedicatedV1Dns.ts";
-import type { DedicatedV1ModpackConfig } from "./dedicatedV1Modpack.ts";
+import type {
+  DedicatedV1ModpackConfig,
+  DedicatedV1ServerSettings,
+} from "./dedicatedV1Modpack.ts";
 export {
   DEDICATED_V1_RESERVED_SUBDOMAINS,
   DEDICATED_V1_SUBDOMAIN_RE,
@@ -109,7 +112,13 @@ export interface EstimateSessionGrossContributionMinorInput {
   variableFeeBps?: number;
 }
 
-export type DedicatedV1ServiceStatus = "active" | "cancelled";
+export type DedicatedV1ServiceStatus = "active" | "past_due" | "cancelled";
+
+export interface DedicatedV1PendingCommand {
+  commandId: string;
+  command: string;
+  createdAt: string;
+}
 
 export interface DedicatedV1CanonicalSnapshot {
   revisionId: string;
@@ -141,6 +150,9 @@ export interface DedicatedV1ServiceRecord {
   activeAllocationId?: string;
   canonical?: DedicatedV1CanonicalSnapshot;
   modpack?: DedicatedV1ModpackConfig;
+  serverSettings?: DedicatedV1ServerSettings;
+  /** Idle auto-stop timeout in minutes (default 20; 0 disables). */
+  idleAutoStopMinutes?: number;
   pendingBundleUpload?: DedicatedV1PendingBundleUpload;
   currentPeriodStartedAt: string;
   currentPeriodEndsAt: string;
@@ -206,6 +218,18 @@ export interface DedicatedV1AllocationRecord {
   lastError?: string;
   lastHeartbeatAt?: string;
   leaseExpiresAt: string;
+  /** Bounded rolling tail of recent Minecraft console lines (max 120). */
+  consoleTail?: string[];
+  /** Bounded queue of pending console commands to dispatch to Agent (max 20). */
+  pendingCommands?: DedicatedV1PendingCommand[];
+  onlinePlayers?: number;
+  onlinePlayerNames?: string[];
+  idleSince?: string;
+  stopReason?: string;
+  /** Timestamp when VM first reached STARTED status (used for SSH-unreachable replacement threshold). */
+  providerStartedAt?: string;
+  /** Number of automatic VM replacement retries performed for this allocation (max 1). */
+  vmReplacementCount?: number;
   usage: DedicatedV1Usage;
   createdAt: string;
   readyAt?: string;
@@ -852,6 +876,104 @@ export interface DedicatedV1ServiceOptions {
   dnsBaseDomain?: string;
 }
 
+const MAX_CONSOLE_TAIL_LINES = 120;
+const MAX_CONSOLE_LINE_LENGTH = 500;
+const MAX_PENDING_COMMANDS = 20;
+const MAX_COMMAND_LENGTH = 500;
+const MAX_LEAN_BUNDLE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+const DEFAULT_IDLE_AUTO_STOP_MINUTES = 20;
+const LEASE_RENEWAL_THRESHOLD_MS = 30 * 60 * 1000; // 30 minutes
+const LEASE_RENEWAL_INCREMENT_SECONDS = 3600; // +1 hour
+
+function sanitizeConsoleLine(raw: string): string {
+  // deno-lint-ignore no-control-regex
+  const cleaned = raw.replace(/[\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, " ").trimEnd();
+  return cleaned.length > MAX_CONSOLE_LINE_LENGTH
+    ? cleaned.slice(0, MAX_CONSOLE_LINE_LENGTH)
+    : cleaned;
+}
+
+function appendConsoleTail(
+  existing: string[] | undefined,
+  incoming: readonly string[],
+): string[] {
+  const next = existing ? [...existing] : [];
+  for (const line of incoming) {
+    if (typeof line !== "string") continue;
+    next.push(sanitizeConsoleLine(line));
+  }
+  if (next.length > MAX_CONSOLE_TAIL_LINES) {
+    return next.slice(next.length - MAX_CONSOLE_TAIL_LINES);
+  }
+  return next;
+}
+
+function sanitizeServerSettings(
+  input: Partial<DedicatedV1ServerSettings>,
+): DedicatedV1ServerSettings {
+  const out: DedicatedV1ServerSettings = {};
+  if (typeof input.onlineMode === "boolean") {
+    out.onlineMode = input.onlineMode;
+  }
+  if (typeof input.motd === "string") {
+    const trimmed = input.motd.replace(/[\r\n]/g, " ").trim();
+    if (trimmed.length > 0) {
+      out.motd = trimmed.slice(0, 120);
+    }
+  }
+  if (input.maxPlayers !== undefined) {
+    if (
+      typeof input.maxPlayers !== "number" ||
+      !Number.isSafeInteger(input.maxPlayers) ||
+      input.maxPlayers < 1 ||
+      input.maxPlayers > 100
+    ) {
+      throw new AccountError(422, "invalid_server_settings");
+    }
+    out.maxPlayers = input.maxPlayers;
+  }
+  if (input.viewDistance !== undefined) {
+    if (
+      typeof input.viewDistance !== "number" ||
+      !Number.isSafeInteger(input.viewDistance) ||
+      input.viewDistance < 2 ||
+      input.viewDistance > 32
+    ) {
+      throw new AccountError(422, "invalid_server_settings");
+    }
+    out.viewDistance = input.viewDistance;
+  }
+  if (input.difficulty !== undefined) {
+    if (
+      input.difficulty !== "peaceful" &&
+      input.difficulty !== "easy" &&
+      input.difficulty !== "normal" &&
+      input.difficulty !== "hard"
+    ) {
+      throw new AccountError(422, "invalid_server_settings");
+    }
+    out.difficulty = input.difficulty;
+  }
+  if (input.gamemode !== undefined) {
+    if (
+      input.gamemode !== "survival" &&
+      input.gamemode !== "creative" &&
+      input.gamemode !== "adventure" &&
+      input.gamemode !== "spectator"
+    ) {
+      throw new AccountError(422, "invalid_server_settings");
+    }
+    out.gamemode = input.gamemode;
+  }
+  if (typeof input.pvp === "boolean") {
+    out.pvp = input.pvp;
+  }
+  if (typeof input.whitelistEnabled === "boolean") {
+    out.whitelistEnabled = input.whitelistEnabled;
+  }
+  return out;
+}
+
 function checkedMoneyInteger(value: bigint): number {
   if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new AccountError(422, "unsafe_amount");
@@ -1479,9 +1601,46 @@ export class DedicatedRentalV1Service {
         input.ip
       ) {
         alloc.stage = "bootstrapping";
+        alloc.providerStartedAt ??= nowIso;
       }
       alloc.updatedAt = nowIso;
       return sanitizeAllocationForPublic(alloc);
+    });
+  }
+
+  /**
+   * Resets a `bootstrapping` allocation for a bounded one-time automatic VM replacement
+   * after the newly created VM stayed unreachable over SSH past threshold.
+   */
+  async prepareVmReplacement(input: {
+    allocationId: string;
+    reason: string;
+  }): Promise<{ replaced: boolean; allocation: DedicatedV1AllocationRecord }> {
+    return await this.store.transaction((state) => {
+      const alloc = state.dedicatedV1Allocations.get(input.allocationId);
+      if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
+      if (
+        alloc.stage !== "bootstrapping" ||
+        alloc.usage.reachedReadiness ||
+        (alloc.vmReplacementCount ?? 0) >= 1
+      ) {
+        return { replaced: false, allocation: sanitizeAllocationForPublic(alloc) };
+      }
+      const nowIso = this.now().toISOString();
+      const nextCount = (alloc.vmReplacementCount ?? 0) + 1;
+      alloc.vmReplacementCount = nextCount;
+      alloc.stage = "creating";
+      alloc.instanceId = undefined;
+      alloc.createTaskUUID = undefined;
+      alloc.ip = undefined;
+      alloc.sshHostFingerprint = undefined;
+      alloc.sshPinnedAt = undefined;
+      alloc.providerStartedAt = undefined;
+      const shortSuffix = this.createId("rep").replace(/[^a-zA-Z0-9]/g, "").slice(-8);
+      alloc.instanceName = `xmcl-d1-g${alloc.generation}-${shortSuffix}`.toLowerCase();
+      alloc.lastError = input.reason;
+      alloc.updatedAt = nowIso;
+      return { replaced: true, allocation: sanitizeAllocationForPublic(alloc) };
     });
   }
 
@@ -1527,7 +1686,7 @@ export class DedicatedRentalV1Service {
     });
   }
 
-  /** Agent outbound one-time enrollment -> exchanges enrollmentToken for scoped agentToken. */
+    /** Agent outbound one-time enrollment -> exchanges enrollmentToken for scoped agentToken. */
   async enrollAgent(input: {
     allocationId: string;
     instanceId: string;
@@ -1537,6 +1696,8 @@ export class DedicatedRentalV1Service {
     leaseExpiresAtMs: number;
     canonical?: DedicatedV1CanonicalSnapshot;
     modpack?: DedicatedV1ModpackConfig;
+    serverSettings?: DedicatedV1ServerSettings;
+    idleAutoStopMinutes: number;
   }> {
     return await this.store.transaction((state) => {
       const alloc = state.dedicatedV1Allocations.get(input.allocationId);
@@ -1559,6 +1720,36 @@ export class DedicatedRentalV1Service {
       alloc.updatedAt = nowIso;
 
       const service = state.dedicatedV1Services.get(alloc.serviceId);
+      const mergedSettings: DedicatedV1ServerSettings | undefined =
+        service?.serverSettings || service?.modpack
+          ? {
+            ...(service.modpack?.onlineMode !== undefined
+              ? { onlineMode: service.modpack.onlineMode }
+              : {}),
+            ...(service.modpack?.motd !== undefined
+              ? { motd: service.modpack.motd }
+              : {}),
+            ...(service.modpack?.maxPlayers !== undefined
+              ? { maxPlayers: service.modpack.maxPlayers }
+              : {}),
+            ...(service.modpack?.viewDistance !== undefined
+              ? { viewDistance: service.modpack.viewDistance }
+              : {}),
+            ...(service.modpack?.difficulty !== undefined
+              ? { difficulty: service.modpack.difficulty }
+              : {}),
+            ...(service.modpack?.gamemode !== undefined
+              ? { gamemode: service.modpack.gamemode }
+              : {}),
+            ...(service.modpack?.pvp !== undefined
+              ? { pvp: service.modpack.pvp }
+              : {}),
+            ...(service.modpack?.whitelistEnabled !== undefined
+              ? { whitelistEnabled: service.modpack.whitelistEnabled }
+              : {}),
+            ...(service.serverSettings ?? {}),
+          }
+          : undefined;
       return {
         agentToken: alloc.agentToken,
         leaseExpiresAtMs: Date.parse(alloc.leaseExpiresAt),
@@ -1568,6 +1759,11 @@ export class DedicatedRentalV1Service {
         ...(service?.modpack
           ? { modpack: structuredClone(service.modpack) }
           : {}),
+        ...(mergedSettings && Object.keys(mergedSettings).length > 0
+          ? { serverSettings: mergedSettings }
+          : {}),
+        idleAutoStopMinutes: service?.idleAutoStopMinutes ??
+          DEFAULT_IDLE_AUTO_STOP_MINUTES,
       };
     });
   }
@@ -1582,10 +1778,12 @@ export class DedicatedRentalV1Service {
     if (
       !/^[a-f0-9]{64}$/i.test(input.sha256) ||
       !Number.isSafeInteger(input.sizeBytes) ||
-      input.sizeBytes < 1 ||
-      input.sizeBytes > 512 * 1024 * 1024
+      input.sizeBytes < 1
     ) {
       throw new AccountError(422, "invalid_bundle_metadata");
+    }
+    if (input.sizeBytes > MAX_LEAN_BUNDLE_BYTES) {
+      throw new AccountError(422, "bundle_quota_exceeded");
     }
     return await this.store.transaction((state) => {
       const service = state.dedicatedV1Services.get(input.serviceId);
@@ -1594,6 +1792,10 @@ export class DedicatedRentalV1Service {
       }
       if (service.status !== "active") {
         throw new AccountError(409, "dedicated_service_not_active");
+      }
+      const maxStorageBytes = service.offer.maxStorageGiB * 1024 * 1024 * 1024;
+      if (input.sizeBytes > maxStorageBytes) {
+        throw new AccountError(422, "storage_quota_exceeded");
       }
       const nowIso = this.now().toISOString();
       const bundleId = this.createId("dbnd");
@@ -1676,19 +1878,428 @@ export class DedicatedRentalV1Service {
     });
   }
 
-  async agentHeartbeat(agentToken: string): Promise<{
+  async agentHeartbeat(
+    agentToken: string,
+    telemetry?: {
+      consoleLines?: readonly string[];
+      ackedCommandIds?: readonly string[];
+      onlinePlayers?: number;
+      onlinePlayerNames?: readonly string[];
+      stopReason?: string;
+    },
+  ): Promise<{
     desiredState: "running" | "stop";
     leaseExpiresAt: number;
+    pendingCommands: DedicatedV1PendingCommand[];
+    idleAutoStopMinutes: number;
   }> {
     return await this.store.transaction((state) => {
       const alloc = this.findAllocationByAgentToken(state, agentToken);
-      const nowIso = this.now().toISOString();
+      const service = state.dedicatedV1Services.get(alloc.serviceId);
+      const nowDate = this.now();
+      const nowMs = nowDate.getTime();
+      const nowIso = nowDate.toISOString();
       alloc.lastHeartbeatAt = nowIso;
+
+      // 1. Ingest bounded console lines
+      if (telemetry?.consoleLines && telemetry.consoleLines.length > 0) {
+        alloc.consoleTail = appendConsoleTail(
+          alloc.consoleTail,
+          telemetry.consoleLines,
+        );
+      }
+
+      // 2. Remove acknowledged commands
+      if (
+        telemetry?.ackedCommandIds &&
+        telemetry.ackedCommandIds.length > 0 &&
+        alloc.pendingCommands?.length
+      ) {
+        const acked = new Set(telemetry.ackedCommandIds);
+        alloc.pendingCommands = alloc.pendingCommands.filter(
+          (c) => !acked.has(c.commandId),
+        );
+      }
+
+      // 3. Track online players & idleSince
+      if (
+        typeof telemetry?.onlinePlayers === "number" &&
+        Number.isSafeInteger(telemetry.onlinePlayers) &&
+        telemetry.onlinePlayers >= 0
+      ) {
+        alloc.onlinePlayers = telemetry.onlinePlayers;
+        if (telemetry.onlinePlayers === 0) {
+          alloc.idleSince ??= nowIso;
+        } else {
+          alloc.idleSince = undefined;
+        }
+      }
+      if (Array.isArray(telemetry?.onlinePlayerNames)) {
+        alloc.onlinePlayerNames = telemetry.onlinePlayerNames
+          .filter((n): n is string => typeof n === "string" && n.length > 0)
+          .slice(0, 100)
+          .map((n) => n.slice(0, 64));
+      }
+      if (typeof telemetry?.stopReason === "string" && telemetry.stopReason.trim()) {
+        alloc.stopReason = telemetry.stopReason.trim().slice(0, 120);
+      }
+
+      // 4. Rolling lease renewal & reservation top-up (eliminates hard 2-hour cap)
+      const leaseMs = Date.parse(alloc.leaseExpiresAt);
+      if (
+        (alloc.stage === "ready" || alloc.stage === "enrolled") &&
+        alloc.desiredState === "running" &&
+        Number.isFinite(leaseMs) &&
+        leaseMs - nowMs <= LEASE_RENEWAL_THRESHOLD_MS
+      ) {
+        const topUpMinor = checkedMoneyInteger(
+          (exactNumerator(
+            alloc.offer.hourlyMinor,
+            LEASE_RENEWAL_INCREMENT_SECONDS,
+          ) + 3599n) / 3600n,
+        );
+        const balance = balanceOf(state, alloc.accountId);
+        const auth = state.authorizations.get(alloc.authorizationId);
+        if (auth && balance.availableMinor >= topUpMinor) {
+          balance.availableMinor -= topUpMinor;
+          balance.reservedMinor = checkedMoneyInteger(
+            BigInt(balance.reservedMinor) + BigInt(topUpMinor),
+          );
+          auth.reservedMinor = checkedMoneyInteger(
+            BigInt(auth.reservedMinor) + BigInt(topUpMinor),
+          );
+          alloc.reservedMinor = checkedMoneyInteger(
+            BigInt(alloc.reservedMinor) + BigInt(topUpMinor),
+          );
+          const nextLeaseIso = new Date(
+            Math.max(leaseMs, nowMs) + LEASE_RENEWAL_INCREMENT_SECONDS * 1000,
+          ).toISOString();
+          alloc.leaseExpiresAt = nextLeaseIso;
+          auth.expiresAt = nextLeaseIso;
+          appendLedger(state, {
+            ledgerEntryId: this.createId("ledger"),
+            accountId: alloc.accountId,
+            kind: "reservation",
+            amount: { currency: alloc.offer.currency, amountMinor: topUpMinor },
+            occurredAt: nowIso,
+            referenceId: auth.authorizationId,
+          });
+        } else {
+          // Graceful stop on insufficient balance: never throw 500 or corrupt billing
+          alloc.desiredState = "stop";
+          alloc.lastError = "insufficient_balance_lease_expired";
+          alloc.stopReason = "insufficient_balance_lease_expired";
+          alloc.stoppedAt ??= nowIso;
+          if (alloc.stage === "ready") {
+            alloc.stage = "stopping";
+          }
+        }
+      }
+
       alloc.updatedAt = nowIso;
       return {
         desiredState: alloc.desiredState,
         leaseExpiresAt: Date.parse(alloc.leaseExpiresAt),
+        pendingCommands: structuredClone(alloc.pendingCommands ?? []),
+        idleAutoStopMinutes: service?.idleAutoStopMinutes ??
+          DEFAULT_IDLE_AUTO_STOP_MINUTES,
       };
+    });
+  }
+
+  /** Agent reports startup/runtime failure with diagnostic error and recent console lines. */
+  async reportAgentFailure(
+    agentToken: string,
+    input: { error: string; consoleLines?: readonly string[] },
+  ): Promise<{ allocationId: string; stage: DedicatedV1AllocationStage }> {
+    return await this.store.transaction((state) => {
+      const alloc = this.findAllocationByAgentToken(state, agentToken);
+      const nowIso = this.now().toISOString();
+      alloc.lastError = sanitizeConsoleLine(input.error || "agent_startup_failed");
+      if (input.consoleLines && input.consoleLines.length > 0) {
+        alloc.consoleTail = appendConsoleTail(
+          alloc.consoleTail,
+          input.consoleLines,
+        );
+      }
+      alloc.desiredState = "stop";
+      alloc.stopReason = "startup_failed";
+      alloc.stoppedAt ??= nowIso;
+      if (!alloc.usage.reachedReadiness && alloc.stage !== "released" && alloc.stage !== "failed") {
+        alloc.stage = "stopping";
+      }
+      alloc.updatedAt = nowIso;
+      return { allocationId: alloc.allocationId, stage: alloc.stage };
+    });
+  }
+
+  /** Enqueues a console command for the active running allocation of a service. */
+  async enqueueConsoleCommand(input: {
+    accountId: string;
+    serviceId: string;
+    command: string;
+  }): Promise<DedicatedV1PendingCommand> {
+    if (
+      typeof input.command !== "string" ||
+      /[\r\n]/.test(input.command)
+    ) {
+      throw new AccountError(422, "invalid_console_command");
+    }
+    const trimmed = input.command.trim();
+    if (trimmed.length < 1 || trimmed.length > MAX_COMMAND_LENGTH) {
+      throw new AccountError(422, "invalid_console_command");
+    }
+    return await this.store.transaction((state) => {
+      const service = state.dedicatedV1Services.get(input.serviceId);
+      if (!service || service.accountId !== input.accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      if (!service.activeAllocationId) {
+        throw new AccountError(409, "dedicated_no_active_allocation");
+      }
+      const alloc = state.dedicatedV1Allocations.get(service.activeAllocationId);
+      if (!alloc || alloc.stage !== "ready" || alloc.desiredState !== "running") {
+        throw new AccountError(409, "dedicated_allocation_not_running");
+      }
+      const queue = alloc.pendingCommands ?? [];
+      if (queue.length >= MAX_PENDING_COMMANDS) {
+        throw new AccountError(409, "console_command_queue_full");
+      }
+      const nowIso = this.now().toISOString();
+      const entry: DedicatedV1PendingCommand = {
+        commandId: this.createId("cmd"),
+        command: trimmed,
+        createdAt: nowIso,
+      };
+      alloc.pendingCommands = [...queue, entry];
+      alloc.updatedAt = nowIso;
+      return structuredClone(entry);
+    });
+  }
+
+  /** Returns live console tail, player presence, and status for the service's active allocation. */
+  async getServiceConsole(
+    accountId: string,
+    serviceId: string,
+  ): Promise<{
+    allocationId: string | null;
+    stage: DedicatedV1AllocationStage | "stopped";
+    lines: string[];
+    onlinePlayers: number;
+    onlinePlayerNames: string[];
+    lastError?: string;
+  }> {
+    return await this.store.read((state) => {
+      const service = state.dedicatedV1Services.get(serviceId);
+      if (!service || service.accountId !== accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      const alloc = service.activeAllocationId
+        ? state.dedicatedV1Allocations.get(service.activeAllocationId)
+        : undefined;
+      if (!alloc) {
+        return {
+          allocationId: null,
+          stage: "stopped" as const,
+          lines: [],
+          onlinePlayers: 0,
+          onlinePlayerNames: [],
+        };
+      }
+      return {
+        allocationId: alloc.allocationId,
+        stage: alloc.stage,
+        lines: [...(alloc.consoleTail ?? [])],
+        onlinePlayers: alloc.onlinePlayers ?? 0,
+        onlinePlayerNames: [...(alloc.onlinePlayerNames ?? [])],
+        ...(alloc.lastError ? { lastError: alloc.lastError } : {}),
+      };
+    });
+  }
+
+  /** Cancels a service (refuses if any active non-terminal allocation exists). */
+  async cancelService(input: {
+    accountId: string;
+    serviceId: string;
+  }): Promise<{
+    service: DedicatedV1ServiceRecord;
+    previousHostname?: string;
+  }> {
+    return await this.store.transaction((state) => {
+      const service = state.dedicatedV1Services.get(input.serviceId);
+      if (!service || service.accountId !== input.accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      if (service.activeAllocationId) {
+        const current = state.dedicatedV1Allocations.get(
+          service.activeAllocationId,
+        );
+        if (
+          current && current.stage !== "released" && current.stage !== "failed"
+        ) {
+          throw new AccountError(409, "dedicated_service_running");
+        }
+      }
+      const previousHostname = service.hostname;
+      service.status = "cancelled";
+      service.updatedAt = this.now().toISOString();
+      return {
+        service: this.hydrateServiceRecord(service),
+        previousHostname,
+      };
+    });
+  }
+
+  /** Updates service metadata (`name`, `idleAutoStopMinutes`) and/or `serverSettings`. */
+  async updateServiceSettings(input: {
+    accountId: string;
+    serviceId: string;
+    name?: string;
+    idleAutoStopMinutes?: number;
+    serverSettings?: Partial<DedicatedV1ServerSettings>;
+  }): Promise<DedicatedV1ServiceRecord> {
+    let sanitizedName: string | undefined;
+    if (input.name !== undefined) {
+      sanitizedName = input.name.trim();
+      if (sanitizedName.length < 1 || sanitizedName.length > 64) {
+        throw new AccountError(422, "dedicated_invalid_service_name");
+      }
+    }
+    if (input.idleAutoStopMinutes !== undefined) {
+      if (
+        typeof input.idleAutoStopMinutes !== "number" ||
+        !Number.isSafeInteger(input.idleAutoStopMinutes) ||
+        input.idleAutoStopMinutes < 0 ||
+        input.idleAutoStopMinutes > 1440
+      ) {
+        throw new AccountError(422, "invalid_idle_auto_stop_minutes");
+      }
+    }
+    const sanitizedSettings = input.serverSettings
+      ? sanitizeServerSettings(input.serverSettings)
+      : undefined;
+
+    return await this.store.transaction((state) => {
+      const service = state.dedicatedV1Services.get(input.serviceId);
+      if (!service || service.accountId !== input.accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      if (service.status === "cancelled") {
+        throw new AccountError(409, "dedicated_service_not_active");
+      }
+      if (sanitizedName !== undefined) {
+        service.name = sanitizedName;
+      }
+      if (input.idleAutoStopMinutes !== undefined) {
+        service.idleAutoStopMinutes = input.idleAutoStopMinutes;
+      }
+      if (sanitizedSettings) {
+        service.serverSettings = {
+          ...(service.serverSettings ?? {}),
+          ...sanitizedSettings,
+        };
+      }
+      service.updatedAt = this.now().toISOString();
+      return this.hydrateServiceRecord(service);
+    });
+  }
+
+  /** Resets the service's canonical world snapshot so next start generates a fresh world. */
+  async resetServiceWorld(input: {
+    accountId: string;
+    serviceId: string;
+  }): Promise<DedicatedV1ServiceRecord> {
+    return await this.store.transaction((state) => {
+      const service = state.dedicatedV1Services.get(input.serviceId);
+      if (!service || service.accountId !== input.accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      if (service.status !== "active") {
+        throw new AccountError(409, "dedicated_service_not_active");
+      }
+      if (service.activeAllocationId) {
+        const current = state.dedicatedV1Allocations.get(
+          service.activeAllocationId,
+        );
+        if (
+          current && current.stage !== "released" && current.stage !== "failed"
+        ) {
+          throw new AccountError(409, "dedicated_service_running");
+        }
+      }
+      delete service.canonical;
+      service.updatedAt = this.now().toISOString();
+      return this.hydrateServiceRecord(service);
+    });
+  }
+
+  /**
+   * Monthly period renewal hook for cron: idempotently renews active/past_due services
+   * whose `currentPeriodEndsAt <= now`. Charges monthly base fee if balance suffices
+   * (restoring `past_due -> active`), otherwise marks `past_due` (blocking new starts
+   * without deleting saved worlds).
+   */
+  async renewDueServices(now: Date = this.now()): Promise<{
+    examined: number;
+    renewed: string[];
+    markedPastDue: string[];
+  }> {
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
+    return await this.store.transaction((state) => {
+      let examined = 0;
+      const renewed: string[] = [];
+      const markedPastDue: string[] = [];
+
+      for (const service of state.dedicatedV1Services.values()) {
+        if (service.status === "cancelled") continue;
+        const periodEndMs = Date.parse(service.currentPeriodEndsAt);
+        if (!Number.isFinite(periodEndMs) || periodEndMs > nowMs) continue;
+        examined++;
+
+        const periodKey = scopeKey(
+          service.accountId,
+          `monthly_renew:${service.serviceId}`,
+          service.currentPeriodEndsAt,
+        );
+        if (state.idempotencies.has(periodKey)) continue;
+
+        const balance = balanceOf(state, service.accountId);
+        if (balance.availableMinor >= service.offer.monthlyBaseMinor) {
+          balance.availableMinor -= service.offer.monthlyBaseMinor;
+          const nextStart = new Date(periodEndMs);
+          const nextEnd = addCalendarMonth(nextStart);
+          service.currentPeriodStartedAt = nextStart.toISOString();
+          service.currentPeriodEndsAt = nextEnd.toISOString();
+          service.status = "active";
+          service.updatedAt = nowIso;
+
+          appendLedger(state, {
+            ledgerEntryId: this.createId("ledger"),
+            accountId: service.accountId,
+            kind: "dedicated_base_fee",
+            amount: {
+              currency: service.offer.currency,
+              amountMinor: service.offer.monthlyBaseMinor,
+            },
+            occurredAt: nowIso,
+            referenceId: service.serviceId,
+          });
+          state.idempotencies.set(periodKey, {
+            fingerprint: service.currentPeriodEndsAt,
+            response: { renewed: true, periodEndsAt: service.currentPeriodEndsAt },
+          });
+          renewed.push(service.serviceId);
+        } else {
+          if (service.status !== "past_due") {
+            service.status = "past_due";
+            service.updatedAt = nowIso;
+          }
+          markedPastDue.push(service.serviceId);
+        }
+      }
+
+      return { examined, renewed, markedPastDue };
     });
   }
 
@@ -1712,6 +2323,10 @@ export class DedicatedRentalV1Service {
     }
     return await this.store.transaction((state) => {
       const alloc = this.findAllocationByAgentToken(state, input.agentToken);
+      const maxStorageBytes = alloc.offer.maxStorageGiB * 1024 * 1024 * 1024;
+      if (input.sizeBytes > maxStorageBytes) {
+        throw new AccountError(422, "storage_quota_exceeded");
+      }
       const nowIso = this.now().toISOString();
       const revisionId = this.createId(`rev_g${alloc.generation}`);
       const blobKey =
@@ -1900,24 +2515,36 @@ export class DedicatedRentalV1Service {
           BigInt(allocation.usage.chargedMinor),
       );
 
+      let extraFromAvailableMinor = 0;
+      let settledChargeMinor = chargeMinor;
+      let unusedMinor = 0;
+
       if (chargeMinor > auth.reservedMinor) {
-        throw new AccountError(409, "reservation_exhausted");
+        // Graceful shutdown/saving may slightly exceed reservedMinor (e.g. 2h + 2 min).
+        // Settle the excess from available balance (capped at available) so VM release
+        // is never blocked by 409 reservation_exhausted, while preserving strict ledger invariants.
+        const deficitMinor = chargeMinor - auth.reservedMinor;
+        extraFromAvailableMinor = Math.min(balance.availableMinor, deficitMinor);
+        balance.availableMinor -= extraFromAvailableMinor;
+        settledChargeMinor = auth.reservedMinor + extraFromAvailableMinor;
+        unusedMinor = 0;
+      } else {
+        unusedMinor = auth.reservedMinor - chargeMinor;
       }
 
-      const unusedMinor = auth.reservedMinor - chargeMinor;
       balance.reservedMinor = checkedMoneyInteger(
         BigInt(balance.reservedMinor) - BigInt(auth.reservedMinor),
       );
       balance.availableMinor += unusedMinor;
 
-      if (chargeMinor > 0) {
+      if (settledChargeMinor > 0) {
         appendLedger(state, {
           ledgerEntryId: this.createId("ledger"),
           accountId: allocation.accountId,
           kind: "dedicated_runtime_fee",
           amount: {
             currency: allocation.offer.currency,
-            amountMinor: chargeMinor,
+            amountMinor: settledChargeMinor,
           },
           occurredAt: nowIso,
           referenceId: allocation.allocationId,
@@ -1951,7 +2578,7 @@ export class DedicatedRentalV1Service {
 
       state.dedicatedV1Accruals.set(accrualKey, {
         numerator: cumulativeNum.toString(),
-        settledMinor: cumulativeRounded,
+        settledMinor: accrual.settledMinor + settledChargeMinor,
       });
 
       allocation.usage = {
@@ -1960,7 +2587,7 @@ export class DedicatedRentalV1Service {
         minimumAdjustmentSeconds: minAdj,
         exactNumerator: targetNum.toString(),
         denominator: 3600,
-        chargedMinor: allocation.usage.chargedMinor + chargeMinor,
+        chargedMinor: allocation.usage.chargedMinor + settledChargeMinor,
         finalized: true,
       };
       allocation.reservedMinor = 0;
@@ -1978,7 +2605,7 @@ export class DedicatedRentalV1Service {
         allocation: structuredClone(allocation),
         charged: {
           currency: allocation.offer.currency,
-          amountMinor: chargeMinor,
+          amountMinor: settledChargeMinor,
         },
         releasedReservation: {
           currency: allocation.offer.currency,

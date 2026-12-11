@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -42,12 +43,29 @@ type Config struct {
 }
 
 type LoaderSpec struct {
-	Kind       string `json:"kind"` // "vanilla" | "fabric" | "forge" | "neoforge"
-	Version    string `json:"version,omitempty"`
-	JarURL     string `json:"jarUrl,omitempty"`
-	JarSHA256  string `json:"jarSha256,omitempty"`
-	JarSHA1    string `json:"jarSha1,omitempty"`
-	MainJar    string `json:"mainJar,omitempty"`
+	Kind      string `json:"kind"` // "vanilla" | "fabric" | "forge" | "neoforge" | "paper" | "quilt"
+	Version   string `json:"version,omitempty"`
+	JarURL    string `json:"jarUrl,omitempty"`
+	JarSHA256 string `json:"jarSha256,omitempty"`
+	JarSHA1   string `json:"jarSha1,omitempty"`
+	MainJar   string `json:"mainJar,omitempty"`
+}
+
+type ServerSettings struct {
+	OnlineMode       *bool  `json:"onlineMode,omitempty"`
+	Motd             string `json:"motd,omitempty"`
+	MaxPlayers       int    `json:"maxPlayers,omitempty"`
+	ViewDistance     int    `json:"viewDistance,omitempty"`
+	Difficulty       string `json:"difficulty,omitempty"`
+	Gamemode         string `json:"gamemode,omitempty"`
+	Pvp              *bool  `json:"pvp,omitempty"`
+	WhitelistEnabled *bool  `json:"whitelistEnabled,omitempty"`
+}
+
+type PendingCommand struct {
+	CommandID string `json:"commandId"`
+	Command   string `json:"command"`
+	CreatedAt string `json:"createdAt,omitempty"`
 }
 
 type ModDownload struct {
@@ -72,19 +90,23 @@ type ModpackSpec struct {
 }
 
 type EnrollResponse struct {
-	AgentToken      string       `json:"agentToken"`
-	ServerJarURL    string       `json:"serverJarUrl"`
-	ServerJarSHA256 string       `json:"serverJarSha256"`
-	RestoreURL      string       `json:"restoreUrl,omitempty"`
-	RestoreSHA256   string       `json:"restoreSha256,omitempty"`
-	Modpack         *ModpackSpec `json:"modpack,omitempty"`
-	LeaseExpiresAt  int64        `json:"leaseExpiresAt"`
-	ContinuityNote  string       `json:"continuityNote,omitempty"`
+	AgentToken          string          `json:"agentToken"`
+	ServerJarURL        string          `json:"serverJarUrl"`
+	ServerJarSHA256     string          `json:"serverJarSha256"`
+	RestoreURL          string          `json:"restoreUrl,omitempty"`
+	RestoreSHA256       string          `json:"restoreSha256,omitempty"`
+	Modpack             *ModpackSpec    `json:"modpack,omitempty"`
+	ServerSettings      *ServerSettings `json:"serverSettings,omitempty"`
+	IdleAutoStopMinutes int             `json:"idleAutoStopMinutes,omitempty"`
+	LeaseExpiresAt      int64           `json:"leaseExpiresAt"`
+	ContinuityNote      string          `json:"continuityNote,omitempty"`
 }
 
 type HeartbeatResponse struct {
-	DesiredState   string `json:"desiredState"` // "running" | "stop"
-	LeaseExpiresAt int64  `json:"leaseExpiresAt"`
+	DesiredState        string           `json:"desiredState"` // "running" | "stop"
+	LeaseExpiresAt      int64            `json:"leaseExpiresAt"`
+	PendingCommands     []PendingCommand `json:"pendingCommands,omitempty"`
+	IdleAutoStopMinutes int              `json:"idleAutoStopMinutes,omitempty"`
 }
 
 type SaveUploadGrant struct {
@@ -98,17 +120,22 @@ type Agent struct {
 	httpClient *http.Client
 	agentToken string
 
-	mu             sync.Mutex
-	cmd            *exec.Cmd
-	stdin          io.WriteCloser
-	mcReady        bool
-	mcExited       bool
-	mcExitErr      string
-	leaseExpiresAt int64
-	saveConfirmed  chan struct{}
-	consoleLines   []string
-	serverJarPath  string
-	worldDir       string
+	mu                  sync.Mutex
+	cmd                 *exec.Cmd
+	stdin               io.WriteCloser
+	mcReady             bool
+	mcExited            bool
+	mcExitErr           string
+	leaseExpiresAt      int64
+	saveConfirmed       chan struct{}
+	consoleLines        []string
+	unsentConsoleLines  []string
+	ackedCommandIDs     []string
+	onlinePlayers       map[string]struct{}
+	idleSince           time.Time
+	idleAutoStopMinutes int
+	serverJarPath       string
+	worldDir            string
 }
 
 func main() {
@@ -140,6 +167,7 @@ func main() {
 		cfg:           cfg,
 		httpClient:    &http.Client{Timeout: 120 * time.Second},
 		saveConfirmed: make(chan struct{}, 8),
+		onlinePlayers: make(map[string]struct{}),
 		serverJarPath: filepath.Join(cfg.WorkDir, "server.jar"),
 		worldDir:      filepath.Join(cfg.WorkDir, "game"),
 	}
@@ -166,7 +194,16 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	a.agentToken = enrollResp.AgentToken
 	a.leaseExpiresAt = enrollResp.LeaseExpiresAt
-	log.Printf("[agent] enrolled successfully, leaseExpiresAt=%d", a.leaseExpiresAt)
+	a.mu.Lock()
+	a.idleAutoStopMinutes = enrollResp.IdleAutoStopMinutes
+	a.mu.Unlock()
+	log.Printf("[agent] enrolled successfully, leaseExpiresAt=%d, idleAutoStopMinutes=%d", a.leaseExpiresAt, enrollResp.IdleAutoStopMinutes)
+
+	reportPreReadyFailure := func(phaseErr error) error {
+		log.Printf("[agent] pre-ready failure: %v; reporting to control plane and exiting cleanly to avoid restart loop", phaseErr)
+		_ = a.reportFailure(ctx, phaseErr.Error())
+		return nil
+	}
 
 	// 2-4. Download runtime + lean modpack bundle/remote mods + canonical world snapshot concurrently
 	// (extraction happens in deterministic order after downloads complete: runtime -> bundle -> restore).
@@ -215,33 +252,33 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	prepWG.Wait()
 	if runtimeErr != nil {
-		return fmt.Errorf("setup runtime: %w", runtimeErr)
+		return reportPreReadyFailure(fmt.Errorf("setup runtime: %w", runtimeErr))
 	}
 	if modpackErr != nil {
-		return fmt.Errorf("apply modpack: %w", modpackErr)
+		return reportPreReadyFailure(fmt.Errorf("apply modpack: %w", modpackErr))
 	}
 	if restoreErr != nil {
-		return fmt.Errorf("download restore archive: %w", restoreErr)
+		return reportPreReadyFailure(fmt.Errorf("download restore archive: %w", restoreErr))
 	}
 
 	// Extract canonical world snapshot after runtime & modpack files are in place
 	// so persisted world/ and server state overlay cleanly.
 	if restorePath != "" {
 		if err := extractTarGz(restorePath, a.worldDir); err != nil {
-			return fmt.Errorf("extract restore archive: %w", err)
+			return reportPreReadyFailure(fmt.Errorf("extract restore archive: %w", err))
 		}
 		_ = os.Remove(restorePath)
 		log.Printf("[agent] restored canonical world snapshot into %s", a.worldDir)
 	}
 
-	// 5. Write eula.txt and default server.properties (only if absent)
-	if err := a.prepareMinecraftFiles(enrollResp.Modpack); err != nil {
-		return err
+	// 5. Write eula.txt and merge/update managed server.properties keys on every boot
+	if err := a.prepareMinecraftFiles(enrollResp.Modpack, enrollResp.ServerSettings); err != nil {
+		return reportPreReadyFailure(err)
 	}
 
 	// 6. Start Minecraft server process
 	if err := a.startMinecraft(launchCmd); err != nil {
-		return fmt.Errorf("start minecraft: %w", err)
+		return reportPreReadyFailure(fmt.Errorf("start minecraft: %w", err))
 	}
 
 	// 7. Wait for Minecraft readiness (modpacks can take up to 5 minutes on cold start)
@@ -251,9 +288,15 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	if err := a.waitReady(ctx, readyTimeout); err != nil {
 		_ = a.stopMinecraftGracefully()
-		return fmt.Errorf("wait minecraft ready: %w", err)
+		return reportPreReadyFailure(fmt.Errorf("wait minecraft ready: %w", err))
 	}
 	log.Printf("[agent] minecraft is READY on port %d", a.cfg.ServerPort)
+
+	a.mu.Lock()
+	if len(a.onlinePlayers) == 0 {
+		a.idleSince = time.Now()
+	}
+	a.mu.Unlock()
 
 	if enrollResp.ContinuityNote != "" {
 		a.sendConsole(enrollResp.ContinuityNote)
@@ -308,6 +351,34 @@ func (a *Agent) setupRuntime(ctx context.Context, enrollResp *EnrollResponse) (L
 		return LaunchSpec{
 			Command: a.cfg.JavaPath,
 			Args:    []string{"-Xms512M", "-Xmx" + a.cfg.Xmx, "-jar", a.serverJarPath, "nogui"},
+		}, nil
+
+	case "paper":
+		if loader.JarURL == "" {
+			return LaunchSpec{}, errors.New("paper loader missing jarUrl")
+		}
+		paperJar := filepath.Join(a.worldDir, "paper-server.jar")
+		if err := a.downloadVerified(ctx, loader.JarURL, paperJar, HashExpect{SHA256: loader.JarSHA256, SHA1: loader.JarSHA1}); err != nil {
+			return LaunchSpec{}, fmt.Errorf("download paper server jar: %w", err)
+		}
+		log.Printf("[agent] paper server jar ready (build=%s)", loader.Version)
+		return LaunchSpec{
+			Command: a.cfg.JavaPath,
+			Args:    []string{"-Xms512M", "-Xmx" + a.cfg.Xmx, "-jar", paperJar, "nogui"},
+		}, nil
+
+	case "quilt":
+		if loader.JarURL == "" {
+			return LaunchSpec{}, errors.New("quilt loader missing jarUrl")
+		}
+		quiltJar := filepath.Join(a.worldDir, "quilt-server-launch.jar")
+		if err := a.downloadVerified(ctx, loader.JarURL, quiltJar, HashExpect{SHA256: loader.JarSHA256, SHA1: loader.JarSHA1}); err != nil {
+			return LaunchSpec{}, fmt.Errorf("download quilt server jar: %w", err)
+		}
+		log.Printf("[agent] quilt server launcher jar ready (%s)", loader.Version)
+		return LaunchSpec{
+			Command: a.cfg.JavaPath,
+			Args:    []string{"-Xms512M", "-Xmx" + a.cfg.Xmx, "-jar", quiltJar, "nogui"},
 		}, nil
 
 	case "fabric":
@@ -570,6 +641,12 @@ func (a *Agent) runWatchdogLoop(ctx context.Context, interval time.Duration) str
 				log.Printf("[agent] funded lease expired locally; initiating autonomous stop")
 				return "lease_expired"
 			}
+			// Check idle auto-stop condition
+			if a.shouldIdleAutoStop(time.Now()) {
+				log.Printf("[agent] server idle for %d minutes with 0 players; initiating idle_auto_stop", a.getIdleAutoStopMinutes())
+				_, _ = a.heartbeatWithStopReason(ctx, "idle_auto_stop")
+				return "idle_auto_stop"
+			}
 			hb, err := a.heartbeat(ctx)
 			if err != nil {
 				log.Printf("[agent] heartbeat warning: %v", err)
@@ -578,6 +655,29 @@ func (a *Agent) runWatchdogLoop(ctx context.Context, interval time.Duration) str
 			if hb.LeaseExpiresAt > a.getLeaseExpiresAt() {
 				a.setLeaseExpiresAt(hb.LeaseExpiresAt)
 			}
+			a.mu.Lock()
+			a.idleAutoStopMinutes = hb.IdleAutoStopMinutes
+			a.mu.Unlock()
+
+			// Execute pending console commands and queue acks for next heartbeat
+			if len(hb.PendingCommands) > 0 {
+				var acks []string
+				for _, pending := range hb.PendingCommands {
+					cleaned := sanitizeCommandForConsole(pending.Command)
+					if cleaned != "" {
+						a.sendConsole(cleaned)
+					}
+					if pending.CommandID != "" {
+						acks = append(acks, pending.CommandID)
+					}
+				}
+				if len(acks) > 0 {
+					a.mu.Lock()
+					a.ackedCommandIDs = append(a.ackedCommandIDs, acks...)
+					a.mu.Unlock()
+				}
+			}
+
 			if hb.DesiredState == "stop" {
 				log.Printf("[agent] received desiredState=stop from control plane")
 				return "requested_stop"
@@ -627,12 +727,67 @@ func (a *Agent) reportReady(ctx context.Context) error {
 }
 
 func (a *Agent) heartbeat(ctx context.Context) (*HeartbeatResponse, error) {
+	return a.heartbeatWithStopReason(ctx, "")
+}
+
+func (a *Agent) heartbeatWithStopReason(ctx context.Context, stopReason string) (*HeartbeatResponse, error) {
+	a.mu.Lock()
+	lines := a.unsentConsoleLines
+	a.unsentConsoleLines = nil
+	acks := a.ackedCommandIDs
+	a.ackedCommandIDs = nil
+	names := make([]string, 0, len(a.onlinePlayers))
+	for name := range a.onlinePlayers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	a.mu.Unlock()
+
+	payload := map[string]any{
+		"allocationId":      a.cfg.AllocationID,
+		"ready":             true,
+		"onlinePlayers":     len(names),
+		"onlinePlayerNames": names,
+	}
+	if len(lines) > 0 {
+		payload["consoleLines"] = lines
+	}
+	if len(acks) > 0 {
+		payload["ackedCommandIds"] = acks
+	}
+	if stopReason != "" {
+		payload["stopReason"] = stopReason
+	}
+
 	var out HeartbeatResponse
-	err := a.postAuthedJSON(ctx, "/internal/dedicated-v1/heartbeat", map[string]any{
+	err := a.postAuthedJSON(ctx, "/internal/dedicated-v1/heartbeat", payload, &out)
+	if err != nil {
+		// Restore unsent lines/acks on transient failure so they aren't lost
+		a.mu.Lock()
+		a.unsentConsoleLines = append(lines, a.unsentConsoleLines...)
+		if len(a.unsentConsoleLines) > 120 {
+			a.unsentConsoleLines = a.unsentConsoleLines[len(a.unsentConsoleLines)-120:]
+		}
+		a.ackedCommandIDs = append(acks, a.ackedCommandIDs...)
+		a.mu.Unlock()
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (a *Agent) reportFailure(ctx context.Context, errMsg string) error {
+	a.mu.Lock()
+	tail := a.consoleLines
+	if len(tail) > 40 {
+		tail = tail[len(tail)-40:]
+	}
+	linesCopy := append([]string(nil), tail...)
+	a.mu.Unlock()
+	return a.postAuthedJSON(ctx, "/internal/dedicated-v1/failed", map[string]any{
 		"allocationId": a.cfg.AllocationID,
-		"ready":        true,
-	}, &out)
-	return &out, err
+		"error":        errMsg,
+		"consoleLines": linesCopy,
+	}, nil)
 }
 
 func (a *Agent) saveAndCommitSnapshot(ctx context.Context, stopReason string, excludeRuntime bool) error {
@@ -820,45 +975,197 @@ func (a *Agent) downloadVerified(ctx context.Context, url, dest string, expect H
 	return os.Rename(tmp, dest)
 }
 
-func (a *Agent) prepareMinecraftFiles(pack *ModpackSpec) error {
+var (
+	playerJoinRe = regexp.MustCompile(`:\s+([A-Za-z0-9_]{1,32}) joined the game\s*$`)
+	playerLeftRe = regexp.MustCompile(`:\s+([A-Za-z0-9_]{1,32}) left the game\s*$`)
+)
+
+func sanitizeCommandForConsole(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if r == '\r' || r == '\n' || r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func (a *Agent) getIdleAutoStopMinutes() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.idleAutoStopMinutes
+}
+
+func (a *Agent) shouldIdleAutoStop(now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.mcReady || a.idleAutoStopMinutes <= 0 {
+		return false
+	}
+	if len(a.onlinePlayers) > 0 {
+		return false
+	}
+	if a.idleSince.IsZero() {
+		a.idleSince = now
+		return false
+	}
+	return now.Sub(a.idleSince) >= time.Duration(a.idleAutoStopMinutes)*time.Minute
+}
+
+func (a *Agent) processConsoleLine(line string, now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.consoleLines = append(a.consoleLines, line)
+	if len(a.consoleLines) > 200 {
+		a.consoleLines = a.consoleLines[len(a.consoleLines)-200:]
+	}
+	a.unsentConsoleLines = append(a.unsentConsoleLines, line)
+	if len(a.unsentConsoleLines) > 120 {
+		a.unsentConsoleLines = a.unsentConsoleLines[len(a.unsentConsoleLines)-120:]
+	}
+	if strings.Contains(line, ")! For help, type") {
+		a.mcReady = true
+	}
+	if strings.Contains(line, "Saved the game") {
+		select {
+		case a.saveConfirmed <- struct{}{}:
+		default:
+		}
+	}
+	if a.onlinePlayers == nil {
+		a.onlinePlayers = make(map[string]struct{})
+	}
+	if m := playerJoinRe.FindStringSubmatch(line); len(m) == 2 {
+		a.onlinePlayers[m[1]] = struct{}{}
+		a.idleSince = time.Time{}
+	} else if m := playerLeftRe.FindStringSubmatch(line); len(m) == 2 {
+		delete(a.onlinePlayers, m[1])
+		if len(a.onlinePlayers) == 0 {
+			a.idleSince = now
+		}
+	} else if strings.Contains(line, "Stopping the server") {
+		clear(a.onlinePlayers)
+		a.idleSince = now
+	}
+}
+
+func mergeServerProperties(existing string, managed map[string]string, defaults map[string]string) string {
+	lines := strings.Split(strings.ReplaceAll(existing, "\r\n", "\n"), "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(lines)+len(managed)+len(defaults))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			out = append(out, line)
+			continue
+		}
+		idx := strings.IndexByte(line, '=')
+		if idx <= 0 {
+			out = append(out, line)
+			continue
+		}
+		key := strings.TrimSpace(line[:idx])
+		if val, ok := managed[key]; ok {
+			out = append(out, key+"="+val)
+			seen[key] = true
+			continue
+		}
+		seen[key] = true
+		out = append(out, line)
+	}
+	// Append any managed keys not already present
+	managedKeys := make([]string, 0, len(managed))
+	for k := range managed {
+		if !seen[k] {
+			managedKeys = append(managedKeys, k)
+		}
+	}
+	sort.Strings(managedKeys)
+	for _, k := range managedKeys {
+		out = append(out, k+"="+managed[k])
+		seen[k] = true
+	}
+	// Append defaults only if not already present
+	defaultKeys := make([]string, 0, len(defaults))
+	for k := range defaults {
+		if !seen[k] {
+			defaultKeys = append(defaultKeys, k)
+		}
+	}
+	sort.Strings(defaultKeys)
+	for _, k := range defaultKeys {
+		out = append(out, k+"="+defaults[k])
+	}
+	return strings.Join(out, "\n") + "\n"
+}
+
+func (a *Agent) prepareMinecraftFiles(pack *ModpackSpec, settings *ServerSettings) error {
 	if err := os.WriteFile(filepath.Join(a.worldDir, "eula.txt"), []byte("eula=true\n"), 0o644); err != nil {
 		return err
 	}
 	propsPath := filepath.Join(a.worldDir, "server.properties")
-	if _, err := os.Stat(propsPath); errors.Is(err, os.ErrNotExist) {
-		onlineMode := true
-		motd := "XMCL Dedicated Server"
-		maxPlayers := 10
-		viewDistance := 10
-		if pack != nil {
-			if pack.OnlineMode != nil {
-				onlineMode = *pack.OnlineMode
-			}
-			if pack.Motd != "" {
-				motd = pack.Motd
-			}
-			if pack.MaxPlayers > 0 {
-				maxPlayers = pack.MaxPlayers
-			}
-			if pack.ViewDistance > 0 {
-				viewDistance = pack.ViewDistance
-			}
+	existingBytes, _ := os.ReadFile(propsPath)
+
+	managed := map[string]string{
+		"server-port": fmt.Sprintf("%d", a.cfg.ServerPort),
+		"enable-rcon": "false",
+	}
+	defaults := map[string]string{
+		"online-mode":         "true",
+		"motd":                "XMCL Dedicated Server",
+		"max-players":         "10",
+		"view-distance":       "10",
+		"simulation-distance": "8",
+		"spawn-protection":    "0",
+	}
+
+	if pack != nil {
+		if pack.OnlineMode != nil {
+			managed["online-mode"] = fmt.Sprintf("%t", *pack.OnlineMode)
 		}
-		props := fmt.Sprintf(strings.Join([]string{
-			"server-port=%d",
-			"online-mode=%t",
-			"motd=%s",
-			"view-distance=%d",
-			"simulation-distance=8",
-			"spawn-protection=0",
-			"max-players=%d",
-			"enable-rcon=false",
-		}, "\n")+"\n", a.cfg.ServerPort, onlineMode, motd, viewDistance, maxPlayers)
-		if err := os.WriteFile(propsPath, []byte(props), 0o644); err != nil {
-			return err
+		if pack.Motd != "" {
+			managed["motd"] = pack.Motd
+		}
+		if pack.MaxPlayers > 0 {
+			managed["max-players"] = fmt.Sprintf("%d", pack.MaxPlayers)
+		}
+		if pack.ViewDistance > 0 {
+			managed["view-distance"] = fmt.Sprintf("%d", pack.ViewDistance)
 		}
 	}
-	return nil
+	if settings != nil {
+		if settings.OnlineMode != nil {
+			managed["online-mode"] = fmt.Sprintf("%t", *settings.OnlineMode)
+		}
+		if settings.Motd != "" {
+			managed["motd"] = settings.Motd
+		}
+		if settings.MaxPlayers > 0 {
+			managed["max-players"] = fmt.Sprintf("%d", settings.MaxPlayers)
+		}
+		if settings.ViewDistance > 0 {
+			managed["view-distance"] = fmt.Sprintf("%d", settings.ViewDistance)
+		}
+		if settings.Difficulty != "" {
+			managed["difficulty"] = settings.Difficulty
+		}
+		if settings.Gamemode != "" {
+			managed["gamemode"] = settings.Gamemode
+		}
+		if settings.Pvp != nil {
+			managed["pvp"] = fmt.Sprintf("%t", *settings.Pvp)
+		}
+		if settings.WhitelistEnabled != nil {
+			managed["white-list"] = fmt.Sprintf("%t", *settings.WhitelistEnabled)
+		}
+	}
+
+	merged := mergeServerProperties(string(existingBytes), managed, defaults)
+	return os.WriteFile(propsPath, []byte(merged), 0o644)
 }
 
 func (a *Agent) startMinecraft(spec LaunchSpec) error {
@@ -888,18 +1195,7 @@ func (a *Agent) startMinecraft(spec LaunchSpec) error {
 		for scanner.Scan() {
 			line := scanner.Text()
 			log.Printf("[mc] %s", line)
-			a.mu.Lock()
-			a.consoleLines = append(a.consoleLines, line)
-			if strings.Contains(line, ")! For help, type") {
-				a.mcReady = true
-			}
-			if strings.Contains(line, "Saved the game") {
-				select {
-				case a.saveConfirmed <- struct{}{}:
-				default:
-				}
-			}
-			a.mu.Unlock()
+			a.processConsoleLine(line, time.Now())
 		}
 		err := cmd.Wait()
 		a.mu.Lock()

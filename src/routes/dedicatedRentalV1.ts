@@ -188,6 +188,117 @@ export function createDedicatedRentalV1Routes(
     );
   });
 
+  app.patch("/v1/dedicated-rental/services/:serviceId", async (c) => {
+    const principal = c.get("xmclPrincipal")!;
+    requireAccountWrite(principal.scopes);
+    const body = await jsonBody(c);
+    const svc = await serviceFor(c, injected);
+    const settingsObj =
+      body.serverSettings && typeof body.serverSettings === "object"
+        ? body.serverSettings as Record<string, unknown>
+        : body;
+    const serverSettings: Record<string, unknown> = {};
+    for (
+      const key of [
+        "onlineMode",
+        "motd",
+        "maxPlayers",
+        "viewDistance",
+        "difficulty",
+        "gamemode",
+        "pvp",
+        "whitelistEnabled",
+      ]
+    ) {
+      if (settingsObj[key] !== undefined) {
+        serverSettings[key] = settingsObj[key];
+      }
+    }
+    const updated = await svc.updateServiceSettings({
+      accountId: principal.accountId,
+      serviceId: c.req.param("serviceId"),
+      ...(typeof body.name === "string" ? { name: body.name } : {}),
+      ...(typeof body.idleAutoStopMinutes === "number"
+        ? { idleAutoStopMinutes: body.idleAutoStopMinutes }
+        : {}),
+      ...(Object.keys(serverSettings).length > 0 ? { serverSettings } : {}),
+    });
+    return c.json(updated);
+  });
+
+  app.post("/v1/dedicated-rental/services/:serviceId/cancel", async (c) => {
+    const principal = c.get("xmclPrincipal")!;
+    requireAccountWrite(principal.scopes);
+    const svc = await serviceFor(c, injected);
+    const serviceId = c.req.param("serviceId");
+    const cancelled = await svc.cancelService({
+      accountId: principal.accountId,
+      serviceId,
+    });
+    if (cancelled.previousHostname) {
+      const orch = orchestratorFor(c, svc, orchestratorDeps);
+      await orch.syncDnsDeleteForService(serviceId);
+    }
+    return c.json(cancelled.service);
+  });
+
+  app.get(
+    "/v1/dedicated-rental/services/:serviceId/world/download",
+    async (c) => {
+      const principal = c.get("xmclPrincipal")!;
+      const svc = await serviceFor(c, injected);
+      const orch = orchestratorFor(c, svc, orchestratorDeps);
+      return c.json(
+        await orch.getWorldDownloadUrl({
+          accountId: principal.accountId,
+          serviceId: c.req.param("serviceId"),
+        }),
+      );
+    },
+  );
+
+  app.post(
+    "/v1/dedicated-rental/services/:serviceId/world/reset",
+    async (c) => {
+      const principal = c.get("xmclPrincipal")!;
+      requireAccountWrite(principal.scopes);
+      const svc = await serviceFor(c, injected);
+      return c.json(
+        await svc.resetServiceWorld({
+          accountId: principal.accountId,
+          serviceId: c.req.param("serviceId"),
+        }),
+      );
+    },
+  );
+
+  app.get("/v1/dedicated-rental/services/:serviceId/console", async (c) => {
+    const principal = c.get("xmclPrincipal")!;
+    const svc = await serviceFor(c, injected);
+    return c.json(
+      await svc.getServiceConsole(
+        principal.accountId,
+        c.req.param("serviceId"),
+      ),
+    );
+  });
+
+  app.post("/v1/dedicated-rental/services/:serviceId/console", async (c) => {
+    const principal = c.get("xmclPrincipal")!;
+    requireAccountWrite(principal.scopes);
+    const body = await jsonBody(c);
+    if (typeof body.command !== "string") {
+      throw new AccountError(422, "invalid_console_command");
+    }
+    const svc = await serviceFor(c, injected);
+    const queued = await svc.enqueueConsoleCommand({
+      accountId: principal.accountId,
+      serviceId: c.req.param("serviceId"),
+      command: body.command,
+    });
+    return c.json(queued, 202);
+  });
+
   app.put("/v1/dedicated-rental/services/:serviceId/subdomain", async (c) => {
     const principal = c.get("xmclPrincipal")!;
     requireAccountWrite(principal.scopes);
@@ -258,7 +369,9 @@ export function createDedicatedRentalV1Routes(
       (loaderKind !== "vanilla" &&
         loaderKind !== "fabric" &&
         loaderKind !== "forge" &&
-        loaderKind !== "neoforge")
+        loaderKind !== "neoforge" &&
+        loaderKind !== "paper" &&
+        loaderKind !== "quilt")
     ) {
       throw new AccountError(422, "invalid_modpack_config");
     }
@@ -466,8 +579,57 @@ export function createDedicatedRentalV1Routes(
 
     app.post(`${prefix}/heartbeat`, async (c) => {
       const token = readAgentBearer(c);
+      const body = await c.req.json().catch(() => ({})) as Record<
+        string,
+        unknown
+      >;
       const svc = await serviceFor(c, injected);
-      return c.json(await svc.agentHeartbeat(token));
+      return c.json(
+        await svc.agentHeartbeat(token, {
+          consoleLines: Array.isArray(body.consoleLines)
+            ? body.consoleLines.filter((l): l is string =>
+              typeof l === "string"
+            )
+            : undefined,
+          ackedCommandIds: Array.isArray(body.ackedCommandIds)
+            ? body.ackedCommandIds.filter((id): id is string =>
+              typeof id === "string"
+            )
+            : undefined,
+          onlinePlayers: typeof body.onlinePlayers === "number"
+            ? body.onlinePlayers
+            : undefined,
+          onlinePlayerNames: Array.isArray(body.onlinePlayerNames)
+            ? body.onlinePlayerNames.filter((n): n is string =>
+              typeof n === "string"
+            )
+            : undefined,
+          stopReason: typeof body.stopReason === "string"
+            ? body.stopReason
+            : undefined,
+        }),
+      );
+    });
+
+    app.post(`${prefix}/failed`, async (c) => {
+      const token = readAgentBearer(c);
+      const body = await c.req.json().catch(() => ({})) as Record<
+        string,
+        unknown
+      >;
+      const svc = await serviceFor(c, injected);
+      return c.json(
+        await svc.reportAgentFailure(token, {
+          error: typeof body.error === "string"
+            ? body.error
+            : "agent_startup_failed",
+          consoleLines: Array.isArray(body.consoleLines)
+            ? body.consoleLines.filter((l): l is string =>
+              typeof l === "string"
+            )
+            : undefined,
+        }),
+      );
     });
 
     app.post(`${prefix}/snapshot/prepare`, async (c) => {
