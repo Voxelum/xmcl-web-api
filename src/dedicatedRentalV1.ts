@@ -29,7 +29,12 @@ export {
   sanitizeSubdomainCandidate,
   validateSubdomainLabel,
 } from "./dedicatedV1Dns.ts";
-import type { BillingState, BillingStore, LedgerEntry, Money } from "./ledger.ts";
+import type {
+  BillingState,
+  BillingStore,
+  LedgerEntry,
+  Money,
+} from "./ledger.ts";
 
 function addCalendarMonth(value: Date): Date {
   const next = new Date(value);
@@ -61,6 +66,47 @@ export interface DedicatedV1Offer {
   monthlyBaseMinor: number;
   hourlyMinor: number;
   minimumSeconds: number;
+  regionName?: string;
+  continent?: "asia" | "europe" | "north-america" | "south-america";
+  regionGroup?: string;
+  pricingTier?: "premium" | "standard";
+  availabilityStatus?: "available" | "coming_soon";
+}
+
+export interface DedicatedV1RegionSpec {
+  regionCode: string;
+  zoneCode: string;
+  regionName: string;
+  regionGroup: string;
+  continent: NonNullable<DedicatedV1Offer["continent"]>;
+  pricingTier: NonNullable<DedicatedV1Offer["pricingTier"]>;
+}
+
+export interface DedicatedV1LightNodeRegionProfile {
+  imageResourceUUID?: string;
+  firewallUUID?: string;
+  sshKeyUUID?: string;
+  packageCodes?: Partial<Record<NonNullable<DedicatedV1Offer["tier"]>, string>>;
+  enabled?: boolean;
+}
+
+export type DedicatedV1RegionProfiles = Partial<
+  Record<string, DedicatedV1LightNodeRegionProfile>
+>;
+
+export interface ComputeCostCoveredHourlyMinorInput {
+  providerHourlyCostMinor: number;
+  overheadMinor?: number;
+  variableFeeBps?: number;
+  minHourlyMinor?: number;
+}
+
+export interface EstimateSessionGrossContributionMinorInput {
+  hourlyMinor: number;
+  providerHourlyCostMinor: number;
+  playHours: number;
+  overheadMinor?: number;
+  variableFeeBps?: number;
 }
 
 export type DedicatedV1ServiceStatus = "active" | "cancelled";
@@ -186,80 +232,506 @@ export interface DedicatedV1Accrual {
  * Legacy offerId aliases kept for backward compatibility with existing staging
  * services and clients created before the 3-tier Together catalog rollout.
  */
-export const LEGACY_DEDICATED_V1_OFFER_ALIASES: Readonly<Record<string, string>> = {
+export const LEGACY_DEDICATED_V1_OFFER_ALIASES: Readonly<
+  Record<string, string>
+> = {
   "dedicated-tpe-4g": "together-camp-tpe",
 };
 
-/**
- * Approved 3-tier Dedicated Rental v1 catalog for Taipei II (`cn-taiwan-2-a`).
- *
- * LightNode SKU availability in `cn-taiwan-2-a` (verified via live discover):
- * - 2c/4g: `intel-c2m4-bgp-t2000-s50-d100` (50G sys + 100G data, 2000G traffic)
- * - 4c/8g: `intel-c4m8-bgp-t4000-s50-d100` (50G sys + 100G data, 4000G traffic)
- * - 4c/8g high-storage/traffic: `intel-c4m8-bgp-t6000-s50-d300` (50G sys + 300G data, 6000G traffic)
- * Note: No 8c/16g SKU is currently exposed in `cn-taiwan-2-a`; Village maps to
- * the highest available Taipei II SKU (`intel-c4m8-bgp-t6000-s50-d300`) until
- * 8c/16g capacity is listed.
- */
-export const DEFAULT_DEDICATED_V1_OFFERS: readonly DedicatedV1Offer[] = [
+export const DEDICATED_V1_COST_COVERAGE_DEFAULTS = {
+  overheadMinor: 2,
+  variableFeeBps: 1500,
+  minHourlyMinor: 12,
+} as const;
+
+export const DEDICATED_V1_REGION_SPECS: readonly DedicatedV1RegionSpec[] = [
   {
-    offerId: "together-camp-tpe",
-    version: 1,
-    tier: "camp",
-    displayName: "Together Camp (Taipei II)",
-    description: "2 vCPU / 4 GiB RAM — Vanilla & light modpacks",
-    recommendedPlayers: "2–6 players",
-    provider: "lightnode",
     regionCode: "cn-taiwan-2",
     zoneCode: "cn-taiwan-2-a",
-    packageCode: "intel-c2m4-bgp-t2000-s50-d100",
-    vcpu: 2,
-    memoryGiB: 4,
-    maxStorageGiB: 10,
-    currency: "USD",
-    monthlyBaseMinor: 499,
-    hourlyMinor: 25,
-    minimumSeconds: 3600,
+    regionName: "Taipei II",
+    regionGroup: "East Asia",
+    continent: "asia",
+    pricingTier: "premium",
   },
   {
-    offerId: "together-lodge-tpe",
-    version: 1,
-    tier: "lodge",
-    displayName: "Together Lodge (Taipei II)",
-    description: "4 vCPU / 8 GiB RAM — Medium-to-heavy modpacks",
-    recommendedPlayers: "4–12 players",
-    provider: "lightnode",
-    regionCode: "cn-taiwan-2",
-    zoneCode: "cn-taiwan-2-a",
-    packageCode: "intel-c4m8-bgp-t4000-s50-d100",
-    vcpu: 4,
-    memoryGiB: 8,
-    maxStorageGiB: 25,
-    currency: "USD",
-    monthlyBaseMinor: 699,
-    hourlyMinor: 45,
-    minimumSeconds: 3600,
+    regionCode: "ger-frankfurt-1",
+    zoneCode: "ger-frankfurt-1-a",
+    regionName: "Frankfurt",
+    regionGroup: "Europe",
+    continent: "europe",
+    pricingTier: "standard",
   },
   {
-    offerId: "together-village-tpe",
-    version: 1,
-    tier: "village",
-    displayName: "Together Village (Taipei II)",
-    description: "4 vCPU / 8 GiB RAM / 50 GiB world quota — Large worlds & busy communities",
-    recommendedPlayers: "8–20 players",
-    provider: "lightnode",
-    regionCode: "cn-taiwan-2",
-    zoneCode: "cn-taiwan-2-a",
-    packageCode: "intel-c4m8-bgp-t6000-s50-d300",
-    vcpu: 4,
-    memoryGiB: 8,
-    maxStorageGiB: 50,
-    currency: "USD",
-    monthlyBaseMinor: 899,
-    hourlyMinor: 55,
-    minimumSeconds: 3600,
+    regionCode: "us-washington-1",
+    zoneCode: "us-washington-1-a",
+    regionName: "Washington, D.C.",
+    regionGroup: "North America",
+    continent: "north-america",
+    pricingTier: "standard",
+  },
+  {
+    regionCode: "sgp-singapore-1",
+    zoneCode: "sgp-singapore-1-a",
+    regionName: "Singapore",
+    regionGroup: "Southeast Asia & India",
+    continent: "asia",
+    pricingTier: "standard",
+  },
+  {
+    regionCode: "br-saopaulo-1",
+    zoneCode: "br-saopaulo-1-a",
+    regionName: "São Paulo",
+    regionGroup: "South America",
+    continent: "south-america",
+    pricingTier: "standard",
   },
 ];
+
+const REGION_SPEC_BY_CODE = new Map(
+  DEDICATED_V1_REGION_SPECS.map((s) => [s.regionCode, s]),
+);
+
+function roundUpToNextCent(valueInCents: number): number {
+  return Math.ceil(valueInCents);
+}
+
+function ceilRational(numerator: number, denominator: number): number {
+  return Math.floor((numerator + denominator - 1) / denominator);
+}
+
+export function computeCostCoveredHourlyMinor(
+  input: ComputeCostCoveredHourlyMinorInput,
+): number {
+  const overheadMinor = input.overheadMinor ??
+    DEDICATED_V1_COST_COVERAGE_DEFAULTS.overheadMinor;
+  const variableFeeBps = input.variableFeeBps ??
+    DEDICATED_V1_COST_COVERAGE_DEFAULTS.variableFeeBps;
+  const minHourlyMinor = input.minHourlyMinor ??
+    DEDICATED_V1_COST_COVERAGE_DEFAULTS.minHourlyMinor;
+  const c = input.providerHourlyCostMinor;
+  const feeDen = 10_000 - variableFeeBps;
+  if (
+    !Number.isSafeInteger(c) || c < 0 || !Number.isSafeInteger(overheadMinor) ||
+    overheadMinor < 0 || !Number.isSafeInteger(variableFeeBps) ||
+    variableFeeBps < 0 ||
+    variableFeeBps >= 10_000 || !Number.isSafeInteger(minHourlyMinor) ||
+    minHourlyMinor < 0
+  ) {
+    throw new AccountError(422, "invalid_cost_coverage_input");
+  }
+  const floorBy4x = 4 * c;
+  const floorByUnitEconomics = roundUpToNextCent(
+    ceilRational((3 * c + overheadMinor) * 10_000, feeDen),
+  );
+  return Math.max(minHourlyMinor, floorBy4x, floorByUnitEconomics);
+}
+
+export function estimateSessionGrossContributionMinor(
+  input: EstimateSessionGrossContributionMinorInput,
+): number {
+  const overheadMinor = input.overheadMinor ??
+    DEDICATED_V1_COST_COVERAGE_DEFAULTS.overheadMinor;
+  const variableFeeBps = input.variableFeeBps ??
+    DEDICATED_V1_COST_COVERAGE_DEFAULTS.variableFeeBps;
+  if (
+    !Number.isSafeInteger(input.hourlyMinor) ||
+    !Number.isSafeInteger(input.providerHourlyCostMinor) ||
+    !Number.isSafeInteger(input.playHours) ||
+    input.playHours < 0
+  ) {
+    throw new AccountError(422, "invalid_session_economics_input");
+  }
+  const revenueAfterFee = Math.floor(
+    input.playHours * input.hourlyMinor * (10_000 - variableFeeBps) / 10_000,
+  );
+  const billedProviderHours = input.playHours === 0 ? 0 : input.playHours + 1;
+  const providerCost = billedProviderHours * input.providerHourlyCostMinor;
+  return revenueAfterFee - providerCost - overheadMinor;
+}
+
+export function assertCatalogCostCoverage(
+  offers: readonly DedicatedV1Offer[],
+  providerCostByOfferId: Readonly<Record<string, number>>,
+): void {
+  for (const offer of offers) {
+    const providerHourlyCostMinor = providerCostByOfferId[offer.offerId];
+    if (!Number.isSafeInteger(providerHourlyCostMinor)) {
+      throw new AccountError(422, "provider_cost_not_defined");
+    }
+    const expectedMin = computeCostCoveredHourlyMinor({
+      providerHourlyCostMinor,
+    });
+    if (offer.hourlyMinor < expectedMin) {
+      throw new AccountError(422, "offer_below_cost_coverage");
+    }
+    const oneHourContribution = estimateSessionGrossContributionMinor({
+      hourlyMinor: offer.hourlyMinor,
+      providerHourlyCostMinor,
+      playHours: 1,
+    });
+    if (oneHourContribution <= 0) {
+      throw new AccountError(422, "offer_non_positive_one_hour_margin");
+    }
+  }
+}
+
+export function parseDedicatedV1RegionProfiles(
+  json: string | undefined,
+): DedicatedV1RegionProfiles {
+  if (!json?.trim()) return {};
+  const raw = JSON.parse(json) as Record<
+    string,
+    DedicatedV1LightNodeRegionProfile
+  >;
+  if (!raw || typeof raw !== "object") {
+    throw new AccountError(422, "invalid_region_profiles_json");
+  }
+  return raw;
+}
+
+export function resolveDedicatedV1RegionAvailability(
+  offers: readonly DedicatedV1Offer[],
+  options: {
+    regionProfiles?: DedicatedV1RegionProfiles;
+    legacyTaipeiProfileConfigured?: boolean;
+    defaultSshKeyUUID?: string;
+  } = {},
+): DedicatedV1Offer[] {
+  const profiles = options.regionProfiles ?? {};
+  return offers.map((offer) => {
+    const profile = profiles[offer.regionCode];
+    const profileEnabled = profile?.enabled !== false;
+    const isComplete = !!profile?.imageResourceUUID &&
+      !!profile?.firewallUUID &&
+      !!(profile?.sshKeyUUID || options.defaultSshKeyUUID);
+    const availableByProfile = profileEnabled && isComplete;
+    const availableByLegacyTaipei = offer.regionCode === "cn-taiwan-2" &&
+      !!options.legacyTaipeiProfileConfigured;
+    const availabilityStatus = (availableByProfile || availableByLegacyTaipei)
+      ? "available"
+      : "coming_soon";
+    return {
+      ...offer,
+      availabilityStatus,
+    };
+  });
+}
+
+export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
+  const offers: DedicatedV1Offer[] = [
+    {
+      offerId: "together-camp-tpe",
+      version: 1,
+      tier: "camp",
+      displayName: "Together Camp (Taipei II)",
+      description: "2 vCPU / 4 GiB RAM — Vanilla & light modpacks",
+      recommendedPlayers: "2–6 players",
+      provider: "lightnode",
+      regionCode: "cn-taiwan-2",
+      zoneCode: "cn-taiwan-2-a",
+      packageCode: "intel-c2m4-bgp-t2000-s50-d100",
+      vcpu: 2,
+      memoryGiB: 4,
+      maxStorageGiB: 10,
+      currency: "USD",
+      monthlyBaseMinor: 499,
+      hourlyMinor: 25,
+      minimumSeconds: 3600,
+    },
+    {
+      offerId: "together-lodge-tpe",
+      version: 1,
+      tier: "lodge",
+      displayName: "Together Lodge (Taipei II)",
+      description: "4 vCPU / 8 GiB RAM — Medium-to-heavy modpacks",
+      recommendedPlayers: "4–12 players",
+      provider: "lightnode",
+      regionCode: "cn-taiwan-2",
+      zoneCode: "cn-taiwan-2-a",
+      packageCode: "intel-c4m8-bgp-t4000-s50-d100",
+      vcpu: 4,
+      memoryGiB: 8,
+      maxStorageGiB: 25,
+      currency: "USD",
+      monthlyBaseMinor: 699,
+      hourlyMinor: 45,
+      minimumSeconds: 3600,
+    },
+    {
+      offerId: "together-village-tpe",
+      version: 1,
+      tier: "village",
+      displayName: "Together Village (Taipei II)",
+      description:
+        "4 vCPU / 8 GiB RAM / 50 GiB world quota — Large worlds & busy communities",
+      recommendedPlayers: "8–20 players",
+      provider: "lightnode",
+      regionCode: "cn-taiwan-2",
+      zoneCode: "cn-taiwan-2-a",
+      packageCode: "intel-c4m8-bgp-t6000-s50-d300",
+      vcpu: 4,
+      memoryGiB: 8,
+      maxStorageGiB: 50,
+      currency: "USD",
+      monthlyBaseMinor: 899,
+      hourlyMinor: 55,
+      minimumSeconds: 3600,
+    },
+    {
+      offerId: "together-camp-fra",
+      version: 1,
+      tier: "camp",
+      displayName: "Together Camp (Frankfurt)",
+      provider: "lightnode",
+      regionCode: "ger-frankfurt-1",
+      zoneCode: "ger-frankfurt-1-a",
+      packageCode: "intel-c2m4-bgp-t2000-s50-d100",
+      vcpu: 2,
+      memoryGiB: 4,
+      maxStorageGiB: 10,
+      currency: "USD",
+      monthlyBaseMinor: 499,
+      hourlyMinor: 18,
+      minimumSeconds: 3600,
+    },
+    {
+      offerId: "together-lodge-fra",
+      version: 1,
+      tier: "lodge",
+      displayName: "Together Lodge (Frankfurt)",
+      provider: "lightnode",
+      regionCode: "ger-frankfurt-1",
+      zoneCode: "ger-frankfurt-1-a",
+      packageCode: "intel-c4m8-bgp-t4000-s50-d100",
+      vcpu: 4,
+      memoryGiB: 8,
+      maxStorageGiB: 25,
+      currency: "USD",
+      monthlyBaseMinor: 699,
+      hourlyMinor: 32,
+      minimumSeconds: 3600,
+    },
+    {
+      offerId: "together-village-fra",
+      version: 1,
+      tier: "village",
+      displayName: "Together Village (Frankfurt)",
+      provider: "lightnode",
+      regionCode: "ger-frankfurt-1",
+      zoneCode: "ger-frankfurt-1-a",
+      packageCode: "intel-c8m16-bgp-t8000-s50-d200",
+      vcpu: 8,
+      memoryGiB: 16,
+      maxStorageGiB: 50,
+      currency: "USD",
+      monthlyBaseMinor: 899,
+      hourlyMinor: 49,
+      minimumSeconds: 3600,
+    },
+    {
+      offerId: "together-camp-iad",
+      version: 1,
+      tier: "camp",
+      displayName: "Together Camp (Washington, D.C.)",
+      provider: "lightnode",
+      regionCode: "us-washington-1",
+      zoneCode: "us-washington-1-a",
+      packageCode: "intel-c2m4-bgp-t2000-s50-d100",
+      vcpu: 2,
+      memoryGiB: 4,
+      maxStorageGiB: 10,
+      currency: "USD",
+      monthlyBaseMinor: 499,
+      hourlyMinor: 18,
+      minimumSeconds: 3600,
+    },
+    {
+      offerId: "together-lodge-iad",
+      version: 1,
+      tier: "lodge",
+      displayName: "Together Lodge (Washington, D.C.)",
+      provider: "lightnode",
+      regionCode: "us-washington-1",
+      zoneCode: "us-washington-1-a",
+      packageCode: "intel-c4m8-bgp-t4000-s50-d100",
+      vcpu: 4,
+      memoryGiB: 8,
+      maxStorageGiB: 25,
+      currency: "USD",
+      monthlyBaseMinor: 699,
+      hourlyMinor: 32,
+      minimumSeconds: 3600,
+    },
+    {
+      offerId: "together-village-iad",
+      version: 1,
+      tier: "village",
+      displayName: "Together Village (Washington, D.C.)",
+      provider: "lightnode",
+      regionCode: "us-washington-1",
+      zoneCode: "us-washington-1-a",
+      packageCode: "intel-c8m16-bgp-t8000-s50-d200",
+      vcpu: 8,
+      memoryGiB: 16,
+      maxStorageGiB: 50,
+      currency: "USD",
+      monthlyBaseMinor: 899,
+      hourlyMinor: 49,
+      minimumSeconds: 3600,
+    },
+    {
+      offerId: "together-camp-sin",
+      version: 1,
+      tier: "camp",
+      displayName: "Together Camp (Singapore)",
+      provider: "lightnode",
+      regionCode: "sgp-singapore-1",
+      zoneCode: "sgp-singapore-1-a",
+      packageCode: "intel-c2m4-bgp-t2000-s50-d100",
+      vcpu: 2,
+      memoryGiB: 4,
+      maxStorageGiB: 10,
+      currency: "USD",
+      monthlyBaseMinor: 499,
+      hourlyMinor: 25,
+      minimumSeconds: 3600,
+    },
+    {
+      offerId: "together-lodge-sin",
+      version: 1,
+      tier: "lodge",
+      displayName: "Together Lodge (Singapore)",
+      provider: "lightnode",
+      regionCode: "sgp-singapore-1",
+      zoneCode: "sgp-singapore-1-a",
+      packageCode: "intel-c4m8-bgp-t4000-s50-d100",
+      vcpu: 4,
+      memoryGiB: 8,
+      maxStorageGiB: 25,
+      currency: "USD",
+      monthlyBaseMinor: 699,
+      hourlyMinor: 45,
+      minimumSeconds: 3600,
+    },
+    {
+      offerId: "together-village-sin",
+      version: 1,
+      tier: "village",
+      displayName: "Together Village (Singapore)",
+      provider: "lightnode",
+      regionCode: "sgp-singapore-1",
+      zoneCode: "sgp-singapore-1-a",
+      packageCode: "intel-c4m8-bgp-t6000-s50-d300",
+      vcpu: 4,
+      memoryGiB: 8,
+      maxStorageGiB: 50,
+      currency: "USD",
+      monthlyBaseMinor: 899,
+      hourlyMinor: 55,
+      minimumSeconds: 3600,
+    },
+    {
+      offerId: "together-camp-gru",
+      version: 1,
+      tier: "camp",
+      displayName: "Together Camp (São Paulo)",
+      provider: "lightnode",
+      regionCode: "br-saopaulo-1",
+      zoneCode: "br-saopaulo-1-a",
+      packageCode: "intel-c2m4-bgp-t2000-s50-d100",
+      vcpu: 2,
+      memoryGiB: 4,
+      maxStorageGiB: 10,
+      currency: "USD",
+      monthlyBaseMinor: 499,
+      hourlyMinor: 22,
+      minimumSeconds: 3600,
+    },
+    {
+      offerId: "together-lodge-gru",
+      version: 1,
+      tier: "lodge",
+      displayName: "Together Lodge (São Paulo)",
+      provider: "lightnode",
+      regionCode: "br-saopaulo-1",
+      zoneCode: "br-saopaulo-1-a",
+      packageCode: "intel-c4m8-bgp-t4000-s50-d100",
+      vcpu: 4,
+      memoryGiB: 8,
+      maxStorageGiB: 25,
+      currency: "USD",
+      monthlyBaseMinor: 699,
+      hourlyMinor: 39,
+      minimumSeconds: 3600,
+    },
+    {
+      offerId: "together-village-gru",
+      version: 1,
+      tier: "village",
+      displayName: "Together Village (São Paulo)",
+      provider: "lightnode",
+      regionCode: "br-saopaulo-1",
+      zoneCode: "br-saopaulo-1-a",
+      packageCode: "intel-c4m8-bgp-t6000-s50-d300",
+      vcpu: 4,
+      memoryGiB: 8,
+      maxStorageGiB: 50,
+      currency: "USD",
+      monthlyBaseMinor: 899,
+      hourlyMinor: 52,
+      minimumSeconds: 3600,
+    },
+  ];
+  return offers.map((offer) => {
+    const regionSpec = REGION_SPEC_BY_CODE.get(offer.regionCode);
+    return {
+      ...offer,
+      regionName: regionSpec?.regionName,
+      regionGroup: regionSpec?.regionGroup,
+      continent: regionSpec?.continent,
+      pricingTier: regionSpec?.pricingTier,
+    };
+  });
+}
+
+export function parseDedicatedV1OffersOverride(
+  json: string | undefined,
+): DedicatedV1Offer[] | undefined {
+  if (!json?.trim()) return undefined;
+  const parsed = JSON.parse(json);
+  if (!Array.isArray(parsed)) {
+    throw new AccountError(422, "invalid_offers_override_json");
+  }
+  return parsed as DedicatedV1Offer[];
+}
+
+export const DEFAULT_DEDICATED_V1_OFFERS: readonly DedicatedV1Offer[] =
+  buildDedicatedV1DefaultOffers();
+
+export const DEFAULT_PROVIDER_COST_BY_OFFER_ID: Readonly<
+  Record<string, number>
+> = {
+  "together-camp-tpe": 6,
+  "together-lodge-tpe": 10,
+  "together-village-tpe": 12,
+  "together-camp-fra": 4,
+  "together-lodge-fra": 6,
+  "together-village-fra": 11,
+  "together-camp-iad": 4,
+  "together-lodge-iad": 6,
+  "together-village-iad": 11,
+  "together-camp-sin": 6,
+  "together-lodge-sin": 11,
+  "together-village-sin": 13,
+  "together-camp-gru": 5,
+  "together-lodge-gru": 8,
+  "together-village-gru": 12,
+};
+
+assertCatalogCostCoverage(
+  DEFAULT_DEDICATED_V1_OFFERS,
+  DEFAULT_PROVIDER_COST_BY_OFFER_ID,
+);
 
 export interface DedicatedV1ServiceOptions {
   currency?: string;
@@ -334,7 +806,10 @@ export class DedicatedRentalV1Service {
   ): DedicatedV1ServiceRecord {
     const cloned = structuredClone(service);
     if (cloned.subdomain && this.dnsBaseDomain) {
-      cloned.hostname = buildServiceHostname(cloned.subdomain, this.dnsBaseDomain);
+      cloned.hostname = buildServiceHostname(
+        cloned.subdomain,
+        this.dnsBaseDomain,
+      );
     }
     return cloned;
   }
@@ -364,7 +839,9 @@ export class DedicatedRentalV1Service {
 
   async listServices(accountId: string): Promise<{
     services: Array<
-      DedicatedV1ServiceRecord & { activeAllocation?: DedicatedV1AllocationRecord }
+      DedicatedV1ServiceRecord & {
+        activeAllocation?: DedicatedV1AllocationRecord;
+      }
     >;
   }> {
     return await this.store.read((state) => {
@@ -424,8 +901,8 @@ export class DedicatedRentalV1Service {
     subdomain?: string;
     idempotencyKey: string;
   }): Promise<DedicatedV1ServiceRecord> {
-    const canonicalOfferId =
-      LEGACY_DEDICATED_V1_OFFER_ALIASES[input.offerId] ?? input.offerId;
+    const canonicalOfferId = LEGACY_DEDICATED_V1_OFFER_ALIASES[input.offerId] ??
+      input.offerId;
     const offer = this.offers.find(
       (candidate) =>
         (candidate.offerId === input.offerId ||
@@ -436,15 +913,24 @@ export class DedicatedRentalV1Service {
     if (!offer) {
       throw new AccountError(422, "dedicated_offer_not_found");
     }
+    if (offer.availabilityStatus === "coming_soon") {
+      throw new AccountError(409, "dedicated_region_unavailable");
+    }
     const name = (input.name ?? offer.displayName).trim();
     if (name.length < 1 || name.length > 64) {
       throw new AccountError(422, "dedicated_invalid_service_name");
     }
     const rawSubdomain = input.subdomain?.trim();
-    const subdomain = rawSubdomain ? validateSubdomainLabel(rawSubdomain) : undefined;
+    const subdomain = rawSubdomain
+      ? validateSubdomainLabel(rawSubdomain)
+      : undefined;
     const hostname = buildServiceHostname(subdomain, this.dnsBaseDomain);
 
-    const idempKey = scopeKey(input.accountId, "create_service", input.idempotencyKey);
+    const idempKey = scopeKey(
+      input.accountId,
+      "create_service",
+      input.idempotencyKey,
+    );
     const fingerprint = stableFingerprint({
       offerId: offer.offerId,
       offerVersion: offer.version,
@@ -482,7 +968,10 @@ export class DedicatedRentalV1Service {
         ledgerEntryId: this.createId("ledger"),
         accountId: input.accountId,
         kind: "dedicated_base_fee",
-        amount: { currency: this.currency, amountMinor: offer.monthlyBaseMinor },
+        amount: {
+          currency: this.currency,
+          amountMinor: offer.monthlyBaseMinor,
+        },
         occurredAt: startedIso,
         referenceId: serviceId,
       });
@@ -550,7 +1039,9 @@ export class DedicatedRentalV1Service {
           previousHostname,
           nextHostname,
           ...(activeAllocation
-            ? { activeAllocation: sanitizeAllocationForPublic(activeAllocation) }
+            ? {
+              activeAllocation: sanitizeAllocationForPublic(activeAllocation),
+            }
             : {}),
         };
       }
@@ -610,9 +1101,16 @@ export class DedicatedRentalV1Service {
       if (service.status !== "active") {
         throw new AccountError(409, "dedicated_service_not_active");
       }
+      if (service.offer.availabilityStatus === "coming_soon") {
+        throw new AccountError(409, "dedicated_region_unavailable");
+      }
       if (service.activeAllocationId) {
-        const current = state.dedicatedV1Allocations.get(service.activeAllocationId);
-        if (current && current.stage !== "released" && current.stage !== "failed") {
+        const current = state.dedicatedV1Allocations.get(
+          service.activeAllocationId,
+        );
+        if (
+          current && current.stage !== "released" && current.stage !== "failed"
+        ) {
           throw new AccountError(409, "dedicated_allocation_already_active");
         }
       }
@@ -622,7 +1120,8 @@ export class DedicatedRentalV1Service {
         this.initialReservationSeconds,
       );
       const reserveMinor = checkedMoneyInteger(
-        (exactNumerator(service.offer.hourlyMinor, reserveSeconds) + 3599n) / 3600n,
+        (exactNumerator(service.offer.hourlyMinor, reserveSeconds) + 3599n) /
+          3600n,
       );
       const balance = balanceOf(state, input.accountId);
       if (balance.availableMinor < reserveMinor) {
@@ -644,7 +1143,8 @@ export class DedicatedRentalV1Service {
       const allocationId = this.createId("dalloc");
       const authorizationId = this.createId("auth");
       const shortSuffix = allocationId.replace(/[^a-zA-Z0-9]/g, "").slice(-8);
-      const instanceName = `xmcl-d1-g${generation}-${shortSuffix}`.toLowerCase();
+      const instanceName = `xmcl-d1-g${generation}-${shortSuffix}`
+        .toLowerCase();
 
       state.authorizations.set(authorizationId, {
         authorizationId,
@@ -753,7 +1253,10 @@ export class DedicatedRentalV1Service {
       const allocation = service.activeAllocationId
         ? state.dedicatedV1Allocations.get(service.activeAllocationId)
         : undefined;
-      if (!allocation || allocation.stage === "released" || allocation.stage === "failed") {
+      if (
+        !allocation || allocation.stage === "released" ||
+        allocation.stage === "failed"
+      ) {
         throw new AccountError(409, "dedicated_no_active_allocation");
       }
 
@@ -1267,7 +1770,10 @@ export class DedicatedRentalV1Service {
         ? Math.max(0, allocation.offer.minimumSeconds - actualSeconds)
         : 0;
       const billableSeconds = actualSeconds + minAdj;
-      const targetNum = exactNumerator(allocation.offer.hourlyMinor, billableSeconds);
+      const targetNum = exactNumerator(
+        allocation.offer.hourlyMinor,
+        billableSeconds,
+      );
 
       const accrualKey = stableFingerprint([
         allocation.accountId,
@@ -1278,7 +1784,9 @@ export class DedicatedRentalV1Service {
         settledMinor: 0,
       };
       const cumulativeNum = BigInt(accrual.numerator) + targetNum;
-      const cumulativeRounded = checkedMoneyInteger((cumulativeNum + 1800n) / 3600n);
+      const cumulativeRounded = checkedMoneyInteger(
+        (cumulativeNum + 1800n) / 3600n,
+      );
       const chargeMinor = checkedMoneyInteger(
         BigInt(cumulativeRounded) - BigInt(accrual.settledMinor) -
           BigInt(allocation.usage.chargedMinor),

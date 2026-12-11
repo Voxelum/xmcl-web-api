@@ -1,7 +1,8 @@
 import {
-  DEFAULT_DEDICATED_V1_OFFERS,
+  DEDICATED_V1_REGION_SPECS,
   type DedicatedRentalV1Service,
   type DedicatedV1AllocationRecord,
+  parseDedicatedV1RegionProfiles,
 } from "./dedicatedRentalV1.ts";
 import type {
   DedicatedV1Orchestrator,
@@ -106,11 +107,28 @@ export async function runDedicatedV1ScheduledSweep(
       );
       const knownNames = new Set(remainingActive.map((a) => a.instanceName));
 
-      const regionZones = new Map<string, { regionCode: string; zoneCode: string }>();
-      for (const offer of DEFAULT_DEDICATED_V1_OFFERS) {
-        regionZones.set(`${offer.regionCode}/${offer.zoneCode}`, {
-          regionCode: offer.regionCode,
-          zoneCode: offer.zoneCode,
+      const regionZones = new Map<
+        string,
+        { regionCode: string; zoneCode: string }
+      >();
+      const profiles = parseDedicatedV1RegionProfiles(
+        env.MOT_V1_LIGHTNODE_REGION_PROFILES_JSON,
+      );
+      const hasLegacyTaipei = !!(
+        env.MOT_V1_LIGHTNODE_IMAGE_UUID &&
+        env.MOT_V1_LIGHTNODE_FIREWALL_UUID &&
+        env.MOT_V1_LIGHTNODE_SSH_KEY_UUID
+      );
+      for (const spec of DEDICATED_V1_REGION_SPECS) {
+        const profile = profiles[spec.regionCode];
+        if (profile?.enabled === false) continue;
+        const enabledByProfile = !!profile;
+        const enabledByLegacyTaipei =
+          spec.regionCode === "cn-taiwan-2" && hasLegacyTaipei;
+        if (!enabledByProfile && !enabledByLegacyTaipei) continue;
+        regionZones.set(`${spec.regionCode}/${spec.zoneCode}`, {
+          regionCode: spec.regionCode,
+          zoneCode: spec.zoneCode,
         });
       }
       for (const alloc of active) {

@@ -4,7 +4,13 @@ import { AccountError } from "./account.ts";
 import { BillingService } from "./billing.ts";
 import { MemoryBillingStore } from "./ledger.ts";
 import {
+  assertCatalogCostCoverage,
+  computeCostCoveredHourlyMinor,
   DedicatedRentalV1Service,
+  DEFAULT_DEDICATED_V1_OFFERS,
+  DEFAULT_PROVIDER_COST_BY_OFFER_ID,
+  estimateSessionGrossContributionMinor,
+  resolveDedicatedV1RegionAvailability,
   sanitizeSubdomainCandidate,
   validateSubdomainLabel,
 } from "./dedicatedRentalV1.ts";
@@ -264,10 +270,16 @@ Deno.test("DedicatedRentalV1 routes are gated off by default in production and a
   });
   assert.equal(offersRes.status, 200);
   const offersBody = await offersRes.json();
-  assert.equal(offersBody.offers.length, 3);
-  assert.deepEqual(
-    offersBody.offers.map((o: { offerId: string }) => o.offerId),
-    ["together-camp-tpe", "together-lodge-tpe", "together-village-tpe"],
+  assert.equal(offersBody.offers.length, 15);
+  assert.ok(
+    offersBody.offers.some((o: { offerId: string }) =>
+      o.offerId === "together-camp-tpe"
+    ),
+  );
+  assert.ok(
+    offersBody.offers.some((o: { offerId: string }) =>
+      o.offerId === "together-village-gru"
+    ),
   );
 
   // Legacy offerId alias ("dedicated-tpe-4g") still resolves cleanly to Camp
@@ -309,10 +321,111 @@ Deno.test("DedicatedRentalV1 routes are gated off by default in production and a
   assert.equal(stopRes.status, 202);
 });
 
+Deno.test("DedicatedRentalV1 catalog prices satisfy server-side cost coverage formula across all 5 regions", () => {
+  assert.equal(DEFAULT_DEDICATED_V1_OFFERS.length, 15);
+  assert.doesNotThrow(() =>
+    assertCatalogCostCoverage(
+      DEFAULT_DEDICATED_V1_OFFERS,
+      DEFAULT_PROVIDER_COST_BY_OFFER_ID,
+    )
+  );
+  for (const offer of DEFAULT_DEDICATED_V1_OFFERS) {
+    const providerCost = DEFAULT_PROVIDER_COST_BY_OFFER_ID[offer.offerId];
+    const minCovered = computeCostCoveredHourlyMinor({
+      providerHourlyCostMinor: providerCost,
+    });
+    assert.ok(
+      offer.hourlyMinor >= minCovered,
+      `${offer.offerId} below cost floor`,
+    );
+    const oneHourContribution = estimateSessionGrossContributionMinor({
+      hourlyMinor: offer.hourlyMinor,
+      providerHourlyCostMinor: providerCost,
+      playHours: 1,
+    });
+    assert.ok(
+      oneHourContribution > 0,
+      `${offer.offerId} one-hour contribution must be > 0`,
+    );
+  }
+});
+
+Deno.test("estimateSessionGrossContributionMinor uses playHours+1 provider billing model", () => {
+  const oneHour = estimateSessionGrossContributionMinor({
+    hourlyMinor: 25,
+    providerHourlyCostMinor: 6,
+    playHours: 1,
+  });
+  const twoHours = estimateSessionGrossContributionMinor({
+    hourlyMinor: 25,
+    providerHourlyCostMinor: 6,
+    playHours: 2,
+  });
+  // 1h => revenueAfterFee=21, provider=12, overhead=2 => 7
+  assert.equal(oneHour, 7);
+  // 2h => revenueAfterFee=42, provider=18, overhead=2 => 22
+  assert.equal(twoHours, 22);
+});
+
+Deno.test("resolveDedicatedV1RegionAvailability honors shared ssh key fallback", () => {
+  const fraOffer = DEFAULT_DEDICATED_V1_OFFERS.find((o) =>
+    o.offerId === "together-camp-fra"
+  )!;
+  const resolved = resolveDedicatedV1RegionAvailability([fraOffer], {
+    regionProfiles: {
+      "ger-frankfurt-1": {
+        enabled: true,
+        imageResourceUUID: "img-fra",
+        firewallUUID: "fw-fra",
+      },
+    },
+    defaultSshKeyUUID: "shared-ssh-key",
+  });
+  assert.equal(resolved[0].availabilityStatus, "available");
+});
+
+Deno.test("DedicatedRentalV1Service rejects coming_soon region offers", async () => {
+  const store = new MemoryBillingStore();
+  const billing = new BillingService(store, { currency: "USD", rates: [] });
+  await billing.applyAdminOperation({
+    operationId: "op-region-unavailable-fund",
+    action: "balance_adjust",
+    accountId: "acc-region-unavailable",
+    amountMinor: 2000,
+    reason: "test",
+  });
+  const dedicated = new DedicatedRentalV1Service(store, {
+    offers: [
+      {
+        ...DEFAULT_DEDICATED_V1_OFFERS.find((o) =>
+          o.offerId === "together-camp-fra"
+        )!,
+        availabilityStatus: "coming_soon",
+      },
+    ],
+  });
+  await assert.rejects(
+    () =>
+      dedicated.createService({
+        accountId: "acc-region-unavailable",
+        offerId: "together-camp-fra",
+        offerVersion: 1,
+        idempotencyKey: "create-coming-soon",
+      }),
+    /dedicated_region_unavailable/,
+  );
+});
+
 Deno.test("DedicatedRentalV1 subdomain sanitization, validation, and first-come-first-served uniqueness", async () => {
   // Sanitization edge cases
-  assert.equal(sanitizeSubdomainCandidate("My_Cool SMP 2026!"), "my-cool-smp-2026");
-  assert.equal(sanitizeSubdomainCandidate("  ---Alpha__Beta---  "), "alpha-beta");
+  assert.equal(
+    sanitizeSubdomainCandidate("My_Cool SMP 2026!"),
+    "my-cool-smp-2026",
+  );
+  assert.equal(
+    sanitizeSubdomainCandidate("  ---Alpha__Beta---  "),
+    "alpha-beta",
+  );
   assert.equal(sanitizeSubdomainCandidate("我的服务器 survival"), "survival");
   assert.equal(sanitizeSubdomainCandidate("我的服务器"), undefined);
   assert.equal(sanitizeSubdomainCandidate("ab"), undefined); // too short (<3)
@@ -327,15 +440,21 @@ Deno.test("DedicatedRentalV1 subdomain sanitization, validation, and first-come-
   assert.equal(validateSubdomainLabel("  My-SMP-1  "), "my-smp-1");
   await assert.rejects(
     async () => validateSubdomainLabel("ab"),
-    (err: unknown) => err instanceof AccountError && err.status === 422 && err.code === "invalid_subdomain",
+    (err: unknown) =>
+      err instanceof AccountError && err.status === 422 &&
+      err.code === "invalid_subdomain",
   );
   await assert.rejects(
     async () => validateSubdomainLabel("-bad-label"),
-    (err: unknown) => err instanceof AccountError && err.status === 422 && err.code === "invalid_subdomain",
+    (err: unknown) =>
+      err instanceof AccountError && err.status === 422 &&
+      err.code === "invalid_subdomain",
   );
   await assert.rejects(
     async () => validateSubdomainLabel("play-staging"),
-    (err: unknown) => err instanceof AccountError && err.status === 422 && err.code === "subdomain_reserved",
+    (err: unknown) =>
+      err instanceof AccountError && err.status === 422 &&
+      err.code === "subdomain_reserved",
   );
 
   // First-come-first-served uniqueness across two accounts
@@ -379,7 +498,9 @@ Deno.test("DedicatedRentalV1 subdomain sanitization, validation, and first-come-
         subdomain: "my-smp",
         idempotencyKey: "create-b-dup",
       }),
-    (err: unknown) => err instanceof AccountError && err.status === 409 && err.code === "subdomain_taken",
+    (err: unknown) =>
+      err instanceof AccountError && err.status === 409 &&
+      err.code === "subdomain_taken",
   );
 
   // Second account creates with a different subdomain, then tries to rename to acc-a's subdomain -> 409
@@ -398,7 +519,9 @@ Deno.test("DedicatedRentalV1 subdomain sanitization, validation, and first-come-
         serviceId: svcB.serviceId,
         subdomain: "my-smp",
       }),
-    (err: unknown) => err instanceof AccountError && err.status === 409 && err.code === "subdomain_taken",
+    (err: unknown) =>
+      err instanceof AccountError && err.status === 409 &&
+      err.code === "subdomain_taken",
   );
 
   // Same service updating to its own subdomain is an idempotent no-op
@@ -432,4 +555,3 @@ Deno.test("DedicatedRentalV1 subdomain sanitization, validation, and first-come-
   const listed = await dedicated.listServices("acc-b");
   assert.equal(listed.services[0].hostname, "my-smp.play-staging.xmcl.app");
 });
-

@@ -1,44 +1,36 @@
 #!/usr/bin/env bash
-# Bake a LightNode custom image for XMCL Dedicated Rental v1.
-#
-# Usage (run as root on a fresh LightNode Ubuntu 24.04 VM in the target region):
-#   curl -fsSL <raw-url-or-scp> | sudo bash
-#   # Then create a Custom Image ("Self" image) from this VM in LightNode Console
-#   # and set MOT_V1_LIGHTNODE_IMAGE_UUID=<new-img-uuid> in Wrangler secrets/vars.
-#
-# What this pre-bakes (cuts cold-start bootstrap from ~60-100s down to ~3-5s):
-#   1. Unprivileged `xmcl-mc` system user + `/opt/xmcl-dedicated`, `/var/lib/xmcl-dedicated`,
-#      `/etc/xmcl-dedicated`, `/var/log/xmcl-dedicated` directories.
-#   2. Eclipse Temurin JRE 21 (x86_64) at `/opt/xmcl-dedicated/jre` symlinked to
-#      `/usr/local/bin/java` (verified `java -version` >= 21).
-#   3. Base utilities (`curl`, `ca-certificates`, `tar`, `gzip`) and hardened
-#      `xmcl-dedicated-agent.service` systemd unit skeleton.
-#   4. Clean cloud-init / SSH host keys / temp files so each cloned VM generates
-#      fresh host keys for TOFU pinning.
+# Run only on a fresh LightNode Ubuntu 24.04 x86_64 builder in the target zone.
 set -euo pipefail
-
 export DEBIAN_FRONTEND=noninteractive
-JRE_URL="${JRE_URL:-https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jre/hotspot/normal/eclipse}"
-
-echo "[bake] 1/4: ensuring xmcl-mc user and directories..."
-if ! id -u xmcl-mc >/dev/null 2>&1; then
-  useradd --system --no-create-home --shell /usr/sbin/nologin xmcl-mc
+base=/opt/xmcl-dedicated
+unit=xmcl-dedicated-agent.service
+[[ $EUID == 0 && $(uname -m) == x86_64 && ! -e /etc/xmcl-dedicated/agent.json ]] || { echo 'Requires root on a fresh x86_64 builder' >&2; exit 1; }
+if [[ -n ${AGENT_DOWNLOAD_URL:-}${AGENT_SHA256:-} ]]; then
+  [[ ${AGENT_DOWNLOAD_URL:-} == https://* && ${AGENT_SHA256:-} =~ ^[[:xdigit:]]{64}$ ]] || { echo 'Supply both HTTPS agent URL and SHA-256' >&2; exit 1; }
 fi
-mkdir -p /opt/xmcl-dedicated /var/lib/xmcl-dedicated /etc/xmcl-dedicated /var/log/xmcl-dedicated
-chown -R xmcl-mc:xmcl-mc /var/lib/xmcl-dedicated /var/log/xmcl-dedicated
-
-echo "[bake] 2/4: installing base tools and Temurin JRE 21..."
+cloud-init status --wait >/dev/null
+id -u xmcl-mc >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin xmcl-mc
+install -d "$base" /etc/xmcl-dedicated
+install -d -o xmcl-mc -g xmcl-mc /var/lib/xmcl-dedicated /var/log/xmcl-dedicated
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends curl ca-certificates tar gzip
-rm -rf /opt/xmcl-dedicated/jre /tmp/xmcl-jre21.tar.gz
-curl -fsSL --retry 3 -o /tmp/xmcl-jre21.tar.gz "$JRE_URL"
-mkdir -p /opt/xmcl-dedicated/jre
-tar -xzf /tmp/xmcl-jre21.tar.gz --strip-components=1 -C /opt/xmcl-dedicated/jre
-rm -f /tmp/xmcl-jre21.tar.gz
-ln -sf /opt/xmcl-dedicated/jre/bin/java /usr/local/bin/java
-java -version
-
-echo "[bake] 3/4: installing hardened systemd unit skeleton..."
+work=$(mktemp -d "$base/.bake.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+curl -fsSL --retry 3 -o "$work/jre.tar.gz" "${JRE_URL:-https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jre/hotspot/normal/eclipse}"
+mkdir "$work/jre"
+tar -xzf "$work/jre.tar.gz" --strip-components=1 -C "$work/jre" --no-same-owner
+"$work/jre/bin/java" -version 2>&1 | grep -E 'version "21([.+-]|")'
+if [[ -d $base/jre ]]; then mv "$base/jre" "$work/previous-jre"; fi
+mv "$work/jre" "$base/jre"
+ln -sfn "$base/jre/bin/java" /usr/local/bin/java
+if [[ -n ${AGENT_DOWNLOAD_URL:-} ]]; then
+  curl -fsSL --retry 3 -o "$work/agent" "$AGENT_DOWNLOAD_URL"
+  echo "$AGENT_SHA256  $work/agent" | sha256sum -c -
+  chmod 755 "$work/agent"
+  mv -f "$work/agent" "$base/xmcl-dedicated-agent"
+else
+  rm -f "$base/xmcl-dedicated-agent"
+fi
 cat >/etc/systemd/system/xmcl-dedicated-agent.service <<'EOF'
 [Unit]
 Description=XMCL Dedicated Rental v1 Agent
@@ -61,10 +53,12 @@ StandardError=append:/var/log/xmcl-dedicated/agent.log
 [Install]
 WantedBy=multi-user.target
 EOF
-chmod 644 /etc/systemd/system/xmcl-dedicated-agent.service
+chmod 644 "/etc/systemd/system/$unit"
 systemctl daemon-reload
-
-echo "[bake] 4/4: cleaning caches and ephemeral state for imaging..."
+systemctl disable --now "$unit"
 apt-get clean
-rm -rf /var/lib/apt/lists/* /tmp/* /etc/xmcl-dedicated/agent.json /opt/xmcl-dedicated/xmcl-dedicated-agent
-echo "[bake] DONE — stop this VM and create a LightNode Custom Image, then set MOT_V1_LIGHTNODE_IMAGE_UUID."
+# Re-run cloud-init's SSH module on clones. Do not stop or rekey live sshd.
+printf 'ssh_deletekeys: true\n' >/etc/cloud/cloud.cfg.d/99-xmcl-hostkeys.cfg
+cloud-init clean --logs --seed --machine-id
+sync
+echo 'Keep this VM ON. Create Custom Image in its zone; wait until Ready before releasing the VM.'

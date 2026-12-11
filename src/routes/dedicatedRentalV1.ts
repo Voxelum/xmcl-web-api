@@ -3,7 +3,13 @@ import { AccountError } from "../account.ts";
 import { handleAccountError, jsonBody } from "../accountHttp.ts";
 import { getAccountRuntime } from "../accountRuntime.ts";
 import { getConfig } from "../config.ts";
-import { DedicatedRentalV1Service } from "../dedicatedRentalV1.ts";
+import {
+  DedicatedRentalV1Service,
+  DEFAULT_DEDICATED_V1_OFFERS,
+  parseDedicatedV1OffersOverride,
+  parseDedicatedV1RegionProfiles,
+  resolveDedicatedV1RegionAvailability,
+} from "../dedicatedRentalV1.ts";
 import {
   DedicatedV1Orchestrator,
   type DedicatedV1RuntimeDeps,
@@ -68,6 +74,10 @@ function resolveRuntimeEnv(c: Context<AppEnv>): DedicatedV1RuntimeEnv {
     MOT_V1_LIGHTNODE_IMAGE_UUID: pick("MOT_V1_LIGHTNODE_IMAGE_UUID"),
     MOT_V1_LIGHTNODE_FIREWALL_UUID: pick("MOT_V1_LIGHTNODE_FIREWALL_UUID"),
     MOT_V1_LIGHTNODE_SSH_KEY_UUID: pick("MOT_V1_LIGHTNODE_SSH_KEY_UUID"),
+    MOT_V1_LIGHTNODE_REGION_PROFILES_JSON: pick(
+      "MOT_V1_LIGHTNODE_REGION_PROFILES_JSON",
+    ),
+    MOT_V1_OFFERS_OVERRIDE_JSON: pick("MOT_V1_OFFERS_OVERRIDE_JSON"),
     MOT_V1_AGENT_BLOB_KEY: pick("MOT_V1_AGENT_BLOB_KEY"),
     MOT_V1_AGENT_SHA256: pick("MOT_V1_AGENT_SHA256"),
     MOT_V1_SERVER_JAR_URL: pick("MOT_V1_SERVER_JAR_URL"),
@@ -190,27 +200,30 @@ export function createDedicatedRentalV1Routes(
   // Prepare an Azure Blob PUT SAS URL for uploading a lean `.xmcl-server-bundle` ZIP
   // (configs + non-distributable fallback mods; official Modrinth/CurseForge mods are
   // downloaded directly by the VM Agent at boot).
-  app.post("/v1/dedicated-rental/services/:serviceId/bundle/prepare", async (c) => {
-    const principal = c.get("xmclPrincipal")!;
-    requireAccountWrite(principal.scopes);
-    const body = await jsonBody(c);
-    if (
-      typeof body.sha256 !== "string" ||
-      typeof body.sizeBytes !== "number"
-    ) {
-      throw new AccountError(422, "invalid_bundle_metadata");
-    }
-    const svc = await serviceFor(c, injected);
-    const orch = orchestratorFor(c, svc, orchestratorDeps);
-    return c.json(
-      await orch.prepareLeanBundleUpload({
-        accountId: principal.accountId,
-        serviceId: c.req.param("serviceId"),
-        sha256: body.sha256,
-        sizeBytes: body.sizeBytes,
-      }),
-    );
-  });
+  app.post(
+    "/v1/dedicated-rental/services/:serviceId/bundle/prepare",
+    async (c) => {
+      const principal = c.get("xmclPrincipal")!;
+      requireAccountWrite(principal.scopes);
+      const body = await jsonBody(c);
+      if (
+        typeof body.sha256 !== "string" ||
+        typeof body.sizeBytes !== "number"
+      ) {
+        throw new AccountError(422, "invalid_bundle_metadata");
+      }
+      const svc = await serviceFor(c, injected);
+      const orch = orchestratorFor(c, svc, orchestratorDeps);
+      return c.json(
+        await orch.prepareLeanBundleUpload({
+          accountId: principal.accountId,
+          serviceId: c.req.param("serviceId"),
+          sha256: body.sha256,
+          sizeBytes: body.sizeBytes,
+        }),
+      );
+    },
+  );
 
   // Configure Minecraft version, loader (vanilla/fabric/forge/neoforge), official
   // remote mods (Modrinth/CurseForge IDs resolved server-side), and optional lean bundle.
@@ -292,10 +305,7 @@ export function createDedicatedRentalV1Routes(
     const runtimeEnv = resolveRuntimeEnv(c);
     if (
       orchestratorDeps?.lightnode ||
-      (runtimeEnv.LIGHTNODE_API_TOKEN &&
-        runtimeEnv.MOT_V1_LIGHTNODE_IMAGE_UUID &&
-        runtimeEnv.MOT_V1_LIGHTNODE_FIREWALL_UUID &&
-        runtimeEnv.MOT_V1_LIGHTNODE_SSH_KEY_UUID)
+      (runtimeEnv.LIGHTNODE_API_TOKEN && hasAnyProvisioningProfile(runtimeEnv))
     ) {
       const orch = orchestratorFor(c, svc, orchestratorDeps);
       const receipt = await orch.provisionAllocation(allocation.allocationId);
@@ -323,7 +333,9 @@ export function createDedicatedRentalV1Routes(
       throw new AccountError(409, "dedicated_no_active_allocation");
     }
     const orch = orchestratorFor(c, svc, orchestratorDeps);
-    return c.json(await orch.reconcileAllocation(activeAllocation.allocationId));
+    return c.json(
+      await orch.reconcileAllocation(activeAllocation.allocationId),
+    );
   });
 
   app.post("/v1/dedicated-rental/services/:serviceId/bootstrap", async (c) => {
@@ -475,11 +487,34 @@ export function createDedicatedRentalV1Routes(
         sha256: body.sha256,
         sizeBytes: body.sizeBytes,
       });
-      return c.json({ ok: true, canonicalRevisionId: result.canonicalRevisionId });
+      return c.json({
+        ok: true,
+        canonicalRevisionId: result.canonicalRevisionId,
+      });
     });
   }
 
   return app;
+}
+
+function hasAnyProvisioningProfile(env: DedicatedV1RuntimeEnv): boolean {
+  if (
+    env.MOT_V1_LIGHTNODE_IMAGE_UUID &&
+    env.MOT_V1_LIGHTNODE_FIREWALL_UUID &&
+    env.MOT_V1_LIGHTNODE_SSH_KEY_UUID
+  ) {
+    return true;
+  }
+  const profiles = parseDedicatedV1RegionProfiles(
+    env.MOT_V1_LIGHTNODE_REGION_PROFILES_JSON,
+  );
+  return Object.values(profiles).some((profile) =>
+    !!profile &&
+    profile.enabled !== false &&
+    !!profile.imageResourceUUID &&
+    !!profile.firewallUUID &&
+    !!(profile.sshKeyUUID || env.MOT_V1_LIGHTNODE_SSH_KEY_UUID)
+  );
 }
 
 function orchestratorFor(
@@ -501,9 +536,27 @@ async function serviceFor(
     throw new AccountError(404, "not_found");
   }
   const db = await c.get("getDb")();
+  const runtimeEnv = resolveRuntimeEnv(c);
+  const overrideOffers = parseDedicatedV1OffersOverride(
+    runtimeEnv.MOT_V1_OFFERS_OVERRIDE_JSON,
+  );
+  const catalogBase = overrideOffers ?? DEFAULT_DEDICATED_V1_OFFERS;
+  const regionProfiles = parseDedicatedV1RegionProfiles(
+    runtimeEnv.MOT_V1_LIGHTNODE_REGION_PROFILES_JSON,
+  );
+  const offers = resolveDedicatedV1RegionAvailability(catalogBase, {
+    regionProfiles,
+    defaultSshKeyUUID: runtimeEnv.MOT_V1_LIGHTNODE_SSH_KEY_UUID,
+    legacyTaipeiProfileConfigured: !!(
+      runtimeEnv.MOT_V1_LIGHTNODE_IMAGE_UUID &&
+      runtimeEnv.MOT_V1_LIGHTNODE_FIREWALL_UUID &&
+      runtimeEnv.MOT_V1_LIGHTNODE_SSH_KEY_UUID
+    ),
+  });
   const service = new DedicatedRentalV1Service(new MongoBillingStore(db), {
     currency: config.BILLING_CURRENCY ?? "USD",
-    dnsBaseDomain: resolveRuntimeEnv(c).MOT_V1_DNS_BASE_DOMAIN,
+    dnsBaseDomain: runtimeEnv.MOT_V1_DNS_BASE_DOMAIN,
+    offers,
   });
   c.set("dedicatedRentalV1", service);
   return service;

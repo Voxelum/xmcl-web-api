@@ -28,9 +28,18 @@ function createSweepFixture() {
 
   const instances = new Map<
     string,
-    { id: string; name: string; status: string; pendingStatus: string; address: string }
+    {
+      id: string;
+      name: string;
+      status: string;
+      pendingStatus: string;
+      address: string;
+      regionCode?: string;
+      zoneCode?: string;
+    }
   >();
   const releasedIds: string[] = [];
+  const listCalls: Array<{ regionCode: string; zoneCode: string }> = [];
 
   const deps: DedicatedV1RuntimeDeps = {
     now: () => new Date(clock),
@@ -63,21 +72,28 @@ function createSweepFixture() {
           address: found.address,
         });
       },
-      listInstances() {
+      listInstances(regionCode, zoneCode) {
+        listCalls.push({ regionCode, zoneCode });
         return Promise.resolve(
-          [...instances.values()].map((found) => ({
-            id: found.id,
-            name: found.name,
-            regionCode: "cn-taiwan-2",
-            zoneCode: "cn-taiwan-2-a",
-            cpu: 2,
-            memoryGiB: 4,
-            systemDiskGiB: 50,
-            dataDiskGiB: 100,
-            status: found.status,
-            pendingStatus: found.pendingStatus,
-            address: found.address,
-          })),
+          [...instances.values()]
+            .filter((found) => {
+              const foundRegion = found.regionCode ?? "cn-taiwan-2";
+              const foundZone = found.zoneCode ?? "cn-taiwan-2-a";
+              return foundRegion === regionCode && foundZone === zoneCode;
+            })
+            .map((found) => ({
+              id: found.id,
+              name: found.name,
+              regionCode: found.regionCode ?? "cn-taiwan-2",
+              zoneCode: found.zoneCode ?? "cn-taiwan-2-a",
+              cpu: 2,
+              memoryGiB: 4,
+              systemDiskGiB: 50,
+              dataDiskGiB: 100,
+              status: found.status,
+              pendingStatus: found.pendingStatus,
+              address: found.address,
+            })),
         );
       },
       submitReleaseInstance(id) {
@@ -110,6 +126,7 @@ function createSweepFixture() {
     deps,
     instances,
     releasedIds,
+    listCalls,
     advanceMs: (ms: number) => {
       clock += ms;
     },
@@ -198,6 +215,50 @@ Deno.test("DedicatedV1Sweeper: expired lease requests stop (never force-deletes 
   const finalAlloc = (await f.service.getAllocationInternal(alloc.allocationId))!;
   assert.equal(finalAlloc.stage, "released");
   assert.equal(finalAlloc.usage.finalized, true);
+});
+
+Deno.test("DedicatedV1Sweeper: legacy Taipei profile still enables orphan reaping without region profiles JSON", async () => {
+  const f = createSweepFixture();
+  // no active allocations; add one Taipei orphan and one Frankfurt orphan
+  f.instances.set("ecs-orphan-tpe", {
+    id: "ecs-orphan-tpe",
+    name: "xmcl-d1-g9-tpe",
+    status: "STARTED",
+    pendingStatus: "NONE",
+    address: "203.0.113.210",
+    regionCode: "cn-taiwan-2",
+    zoneCode: "cn-taiwan-2-a",
+  });
+  f.instances.set("ecs-orphan-fra", {
+    id: "ecs-orphan-fra",
+    name: "xmcl-d1-g9-fra",
+    status: "STARTED",
+    pendingStatus: "NONE",
+    address: "203.0.113.211",
+    regionCode: "ger-frankfurt-1",
+    zoneCode: "ger-frankfurt-1-a",
+  });
+
+  const res = await runDedicatedV1ScheduledSweep(
+    f.service,
+    f.orchestrator,
+    f.env,
+    f.deps,
+    { now: f.now },
+  );
+
+  assert.deepEqual(res.reapedOrphanInstances, ["ecs-orphan-tpe"]);
+  assert.ok(
+    f.listCalls.some((c) =>
+      c.regionCode === "cn-taiwan-2" && c.zoneCode === "cn-taiwan-2-a"
+    ),
+  );
+  assert.ok(
+    !f.listCalls.some((c) =>
+      c.regionCode === "ger-frankfurt-1" && c.zoneCode === "ger-frankfurt-1-a"
+    ),
+  );
+  assert.equal(f.instances.has("ecs-orphan-fra"), true);
 });
 
 Deno.test("DedicatedV1Sweeper: cleans stuck pre-ready startup with 100% refund and reaps untracked xmcl-d1-* orphans only", async () => {

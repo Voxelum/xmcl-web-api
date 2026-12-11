@@ -16,7 +16,11 @@ import {
   resolveDedicatedLoader,
   resolveRemoteModList,
 } from "./dedicatedV1Modpack.ts";
-import type { DedicatedRentalV1Service } from "./dedicatedRentalV1.ts";
+import {
+  type DedicatedRentalV1Service,
+  type DedicatedV1LightNodeRegionProfile,
+  parseDedicatedV1RegionProfiles,
+} from "./dedicatedRentalV1.ts";
 import { AccountError } from "./account.ts";
 
 export interface SecretBindingLike {
@@ -47,6 +51,8 @@ export interface DedicatedV1RuntimeEnv {
   MOT_V1_LIGHTNODE_IMAGE_UUID?: string;
   MOT_V1_LIGHTNODE_FIREWALL_UUID?: string;
   MOT_V1_LIGHTNODE_SSH_KEY_UUID?: string;
+  MOT_V1_LIGHTNODE_REGION_PROFILES_JSON?: string;
+  MOT_V1_OFFERS_OVERRIDE_JSON?: string;
   MOT_V1_AGENT_BLOB_KEY?: string;
   MOT_V1_AGENT_SHA256?: string;
   MOT_V1_JRE_BLOB_KEY?: string;
@@ -64,7 +70,10 @@ export interface DedicatedV1RuntimeEnv {
 export interface DedicatedV1RuntimeDeps {
   lightnode?: Pick<
     LightNodeOpenApiClient,
-    "submitCreateInstance" | "getInstance" | "listInstances" | "submitReleaseInstance"
+    | "submitCreateInstance"
+    | "getInstance"
+    | "listInstances"
+    | "submitReleaseInstance"
   >;
   blob?: {
     presign(
@@ -192,6 +201,29 @@ export class DedicatedV1Orchestrator {
     }
   }
 
+  private resolveRegionProfiles() {
+    return parseDedicatedV1RegionProfiles(
+      this.env.MOT_V1_LIGHTNODE_REGION_PROFILES_JSON,
+    );
+  }
+
+  private resolveLightNodeProfile(offer: {
+    regionCode: string;
+    tier?: "camp" | "lodge" | "village";
+  }): DedicatedV1LightNodeRegionProfile | undefined {
+    const byRegion = this.resolveRegionProfiles()[offer.regionCode];
+    if (byRegion) return byRegion;
+    if (offer.regionCode === "cn-taiwan-2") {
+      return {
+        imageResourceUUID: this.env.MOT_V1_LIGHTNODE_IMAGE_UUID,
+        firewallUUID: this.env.MOT_V1_LIGHTNODE_FIREWALL_UUID,
+        sshKeyUUID: this.env.MOT_V1_LIGHTNODE_SSH_KEY_UUID,
+        enabled: true,
+      };
+    }
+    return undefined;
+  }
+
   async syncDnsSubdomainChange(input: {
     previousHostname?: string;
     nextHostname?: string;
@@ -240,17 +272,27 @@ export class DedicatedV1Orchestrator {
         stage: alloc.stage,
       };
     }
-    const imageResourceUUID = this.env.MOT_V1_LIGHTNODE_IMAGE_UUID;
-    const firewallUUID = this.env.MOT_V1_LIGHTNODE_FIREWALL_UUID;
-    const sshKeyUUID = this.env.MOT_V1_LIGHTNODE_SSH_KEY_UUID;
-    if (!imageResourceUUID || !firewallUUID || !sshKeyUUID) {
-      throw new AccountError(503, "lightnode_profile_not_configured");
+    const profile = this.resolveLightNodeProfile(alloc.offer);
+    const imageResourceUUID = profile?.imageResourceUUID;
+    const firewallUUID = profile?.firewallUUID;
+    const sshKeyUUID = profile?.sshKeyUUID ??
+      this.env.MOT_V1_LIGHTNODE_SSH_KEY_UUID;
+    if (
+      !imageResourceUUID || !firewallUUID || !sshKeyUUID ||
+      profile?.enabled === false
+    ) {
+      throw new AccountError(503, "region_not_configured");
     }
+
+    const packageCode =
+      (alloc.offer.tier && profile?.packageCodes?.[alloc.offer.tier])
+        ? profile.packageCodes[alloc.offer.tier]!
+        : alloc.offer.packageCode;
 
     const ln = await this.getLightNode();
     try {
       const receipt = await ln.submitCreateInstance({
-        packageCode: alloc.offer.packageCode,
+        packageCode,
         regionCode: alloc.offer.regionCode,
         zoneCode: alloc.offer.zoneCode,
         instanceName: alloc.instanceName,
@@ -275,7 +317,11 @@ export class DedicatedV1Orchestrator {
         allocationId: alloc.allocationId,
         lastError: detail,
       });
-      throw new AccountError(502, "lightnode_create_uncertain_or_failed", detail);
+      throw new AccountError(
+        502,
+        "lightnode_create_uncertain_or_failed",
+        detail,
+      );
     }
   }
 
@@ -534,7 +580,11 @@ export class DedicatedV1Orchestrator {
       | undefined;
     if (enrolled.canonical) {
       signer = await this.getBlobSigner();
-      const signed = await signer.presign(enrolled.canonical.blobKey, "GET", 900);
+      const signed = await signer.presign(
+        enrolled.canonical.blobKey,
+        "GET",
+        900,
+      );
       restoreUrl = signed.url;
       restoreSha256 = enrolled.canonical.sha256;
     }
@@ -766,7 +816,9 @@ export function computeActualRuntimeSeconds(
   if (!readyAtIso) return 0;
   const startMs = Date.parse(readyAtIso);
   const stopMs = Date.parse(stoppedAtIso);
-  if (!Number.isFinite(startMs) || !Number.isFinite(stopMs) || stopMs <= startMs) {
+  if (
+    !Number.isFinite(startMs) || !Number.isFinite(stopMs) || stopMs <= startMs
+  ) {
     return 0;
   }
   return Math.floor((stopMs - startMs) / 1000);
