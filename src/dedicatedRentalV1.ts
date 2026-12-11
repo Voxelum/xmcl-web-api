@@ -400,21 +400,101 @@ export function resolveDedicatedV1RegionAvailability(
   const profiles = options.regionProfiles ?? {};
   return offers.map((offer) => {
     const profile = profiles[offer.regionCode];
-    const profileEnabled = profile?.enabled !== false;
-    const isComplete = !!profile?.imageResourceUUID &&
-      !!profile?.firewallUUID &&
-      !!(profile?.sshKeyUUID || options.defaultSshKeyUUID);
-    const availableByProfile = profileEnabled && isComplete;
-    const availableByLegacyTaipei = offer.regionCode === "cn-taiwan-2" &&
-      !!options.legacyTaipeiProfileConfigured;
-    const availabilityStatus = (availableByProfile || availableByLegacyTaipei)
-      ? "available"
-      : "coming_soon";
+    let availabilityStatus: "available" | "coming_soon";
+    if (profile?.enabled === false) {
+      availabilityStatus = "coming_soon";
+    } else if (profile?.enabled === true) {
+      availabilityStatus = "available";
+    } else if (offer.availabilityStatus === "coming_soon") {
+      availabilityStatus = "coming_soon";
+    } else {
+      availabilityStatus = "available";
+    }
     return {
       ...offer,
       availabilityStatus,
     };
   });
+}
+
+const DEFAULT_RECOMMENDED_REGION = "cn-taiwan-2";
+
+const REGION_BY_COUNTRY_GROUPS: ReadonlyArray<
+  readonly [string, ReadonlySet<string>]
+> = [
+  [
+    "cn-taiwan-2",
+    new Set(["CN", "TW", "HK", "MO", "JP", "KR", "MN", "KP"]),
+  ],
+  [
+    "sgp-singapore-1",
+    new Set([
+      "SG", "MY", "TH", "VN", "ID", "PH", "BN", "KH", "LA", "MM", "TL",
+      "IN", "PK", "BD", "LK", "NP", "BT", "MV",
+      "AU", "NZ", "PG", "FJ",
+    ]),
+  ],
+  [
+    "ger-frankfurt-1",
+    new Set([
+      "DE", "FR", "GB", "UK", "NL", "PL", "ES", "IT", "RU", "UA", "BY",
+      "KZ", "UZ", "SE", "NO", "FI", "DK", "CZ", "SK", "AT", "CH", "BE",
+      "IE", "PT", "RO", "BG", "GR", "HU", "HR", "RS", "SI", "LT", "LV",
+      "EE", "IS", "LU", "MT", "CY", "BA", "ME", "MK", "AL", "MD", "GE",
+      "AM", "AZ", "TR", "IL", "SA", "AE", "QA", "KW", "OM", "BH", "JO",
+      "LB", "EG", "MA", "DZ", "TN", "ZA", "NG", "KE", "GH", "ET",
+    ]),
+  ],
+  [
+    "us-washington-1",
+    new Set([
+      "US", "CA", "MX", "GT", "BZ", "HN", "SV", "NI", "CR", "PA", "CU",
+      "JM", "HT", "DO", "PR", "TT", "BS", "BB",
+    ]),
+  ],
+  [
+    "br-saopaulo-1",
+    new Set([
+      "BR", "AR", "CL", "CO", "PE", "VE", "EC", "BO", "PY", "UY", "GY",
+      "SR", "GF",
+    ]),
+  ],
+];
+
+export function recommendDedicatedV1Region(
+  input: {
+    countryCode?: string;
+    offers?: readonly DedicatedV1Offer[];
+  } = {},
+): string {
+  const normalized = input.countryCode?.trim().toUpperCase();
+  let target = DEFAULT_RECOMMENDED_REGION;
+  if (normalized && normalized !== "XX" && normalized !== "T1") {
+    for (const [regionCode, countries] of REGION_BY_COUNTRY_GROUPS) {
+      if (countries.has(normalized)) {
+        target = regionCode;
+        break;
+      }
+    }
+  }
+
+  const offers = input.offers;
+  if (offers && offers.length > 0) {
+    const exactAvailable = offers.find(
+      (offer) =>
+        offer.regionCode === target &&
+        offer.availabilityStatus !== "coming_soon",
+    );
+    if (exactAvailable) {
+      return exactAvailable.regionCode;
+    }
+    const firstAvailable = offers.find(
+      (offer) => offer.availabilityStatus !== "coming_soon",
+    );
+    return firstAvailable?.regionCode ?? offers[0].regionCode;
+  }
+
+  return target;
 }
 
 export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {

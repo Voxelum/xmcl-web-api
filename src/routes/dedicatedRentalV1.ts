@@ -8,6 +8,7 @@ import {
   DEFAULT_DEDICATED_V1_OFFERS,
   parseDedicatedV1OffersOverride,
   parseDedicatedV1RegionProfiles,
+  recommendDedicatedV1Region,
   resolveDedicatedV1RegionAvailability,
 } from "../dedicatedRentalV1.ts";
 import {
@@ -26,6 +27,16 @@ function requireAccountWrite(scopes: string[]) {
   if (!scopes.includes("account:write")) {
     throw new AccountError(403, "insufficient_scope");
   }
+}
+
+function resolveClientCountry(c: Context<AppEnv>): string | undefined {
+  const cfCountry = (c.req.raw as { cf?: { country?: string } }).cf?.country;
+  const raw = cfCountry ?? c.req.header("cf-ipcountry") ?? c.get("country");
+  const normalized = raw?.trim().toUpperCase();
+  if (!normalized || normalized === "XX" || normalized === "T1") {
+    return undefined;
+  }
+  return normalized;
 }
 
 export function isMotV1Enabled(
@@ -125,7 +136,17 @@ export function createDedicatedRentalV1Routes(
 
   app.get("/v1/dedicated-rental/offers", async (c) => {
     const svc = await serviceFor(c, injected);
-    return c.json(svc.listOffers());
+    const catalog = svc.listOffers();
+    const clientCountry = resolveClientCountry(c);
+    const recommendedRegionCode = recommendDedicatedV1Region({
+      countryCode: clientCountry,
+      offers: catalog.offers,
+    });
+    return c.json({
+      ...catalog,
+      recommendedRegionCode,
+      ...(clientCountry ? { clientCountry } : {}),
+    });
   });
 
   app.get("/v1/dedicated-rental/services", async (c) => {

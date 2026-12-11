@@ -10,6 +10,7 @@ import {
   DEFAULT_DEDICATED_V1_OFFERS,
   DEFAULT_PROVIDER_COST_BY_OFFER_ID,
   estimateSessionGrossContributionMinor,
+  recommendDedicatedV1Region,
   resolveDedicatedV1RegionAvailability,
   sanitizeSubdomainCandidate,
   validateSubdomainLabel,
@@ -554,4 +555,170 @@ Deno.test("DedicatedRentalV1 subdomain sanitization, validation, and first-come-
   // getService / listServices hydrate hostname even if saved without dnsBaseDomain initially
   const listed = await dedicated.listServices("acc-b");
   assert.equal(listed.services[0].hostname, "my-smp.play-staging.xmcl.app");
+});
+
+Deno.test("resolveDedicatedV1RegionAvailability defaults all 5 launch regions to available and respects enabled: false", async () => {
+  const resolvedDefault = resolveDedicatedV1RegionAvailability(
+    DEFAULT_DEDICATED_V1_OFFERS,
+    {},
+  );
+  const regions = new Set(resolvedDefault.map((o) => o.regionCode));
+  assert.deepEqual(
+    [...regions].sort(),
+    [
+      "br-saopaulo-1",
+      "cn-taiwan-2",
+      "ger-frankfurt-1",
+      "sgp-singapore-1",
+      "us-washington-1",
+    ],
+  );
+  assert.equal(
+    resolvedDefault.every((o) => o.availabilityStatus === "available"),
+    true,
+  );
+
+  // Explicit enabled: false marks that region coming_soon and blocks service creation
+  const resolvedWithDisabled = resolveDedicatedV1RegionAvailability(
+    DEFAULT_DEDICATED_V1_OFFERS,
+    {
+      regionProfiles: {
+        "ger-frankfurt-1": {
+          enabled: false,
+          imageResourceUUID: "img-fra",
+          firewallUUID: "fw-fra",
+        },
+      },
+    },
+  );
+  const fraOffers = resolvedWithDisabled.filter((o) =>
+    o.regionCode === "ger-frankfurt-1"
+  );
+  assert.equal(fraOffers.length > 0, true);
+  assert.equal(
+    fraOffers.every((o) => o.availabilityStatus === "coming_soon"),
+    true,
+  );
+  assert.equal(
+    resolvedWithDisabled
+      .filter((o) => o.regionCode !== "ger-frankfurt-1")
+      .every((o) => o.availabilityStatus === "available"),
+    true,
+  );
+
+  const store = new MemoryBillingStore();
+  const billing = new BillingService(store, { currency: "USD", rates: [] });
+  await billing.applyAdminOperation({
+    operationId: "op-disabled-region-fund",
+    action: "balance_adjust",
+    accountId: "acc-disabled-region",
+    amountMinor: 2000,
+    reason: "test",
+  });
+  const dedicated = new DedicatedRentalV1Service(store, {
+    offers: resolvedWithDisabled,
+  });
+  await assert.rejects(
+    () =>
+      dedicated.createService({
+        accountId: "acc-disabled-region",
+        offerId: fraOffers[0].offerId,
+        offerVersion: 1,
+        idempotencyKey: "create-disabled-fra",
+      }),
+    /dedicated_region_unavailable/,
+  );
+});
+
+Deno.test("recommendDedicatedV1Region maps XMCL hotspot countries to nearest v1 region", () => {
+  const cases: Array<[string | undefined, string]> = [
+    ["CN", "cn-taiwan-2"],
+    ["tw", "cn-taiwan-2"],
+    ["JP", "cn-taiwan-2"],
+    ["IN", "sgp-singapore-1"],
+    ["SG", "sgp-singapore-1"],
+    ["AU", "sgp-singapore-1"],
+    ["DE", "ger-frankfurt-1"],
+    ["RU", "ger-frankfurt-1"],
+    ["GB", "ger-frankfurt-1"],
+    ["TR", "ger-frankfurt-1"],
+    ["US", "us-washington-1"],
+    ["CA", "us-washington-1"],
+    ["MX", "us-washington-1"],
+    ["BR", "br-saopaulo-1"],
+    ["AR", "br-saopaulo-1"],
+    ["CL", "br-saopaulo-1"],
+    ["XX", "cn-taiwan-2"],
+    ["T1", "cn-taiwan-2"],
+    [undefined, "cn-taiwan-2"],
+  ];
+
+  for (const [countryCode, expected] of cases) {
+    assert.equal(
+      recommendDedicatedV1Region({
+        countryCode,
+        offers: DEFAULT_DEDICATED_V1_OFFERS,
+      }),
+      expected,
+      `expected ${String(countryCode)} -> ${expected}`,
+    );
+  }
+
+  // If the matched region is marked coming_soon, fall back to an available region
+  const withoutFra = resolveDedicatedV1RegionAvailability(
+    DEFAULT_DEDICATED_V1_OFFERS,
+    { regionProfiles: { "ger-frankfurt-1": { enabled: false } } },
+  );
+  assert.notEqual(
+    recommendDedicatedV1Region({ countryCode: "DE", offers: withoutFra }),
+    "ger-frankfurt-1",
+  );
+});
+
+Deno.test("GET /v1/dedicated-rental/offers returns recommendedRegionCode from CF-IPCountry", async () => {
+  const { dedicated } = setupService();
+  const fakeResolve = () =>
+    Promise.resolve({
+      sessions: {
+        verify: () =>
+          Promise.resolve({
+            accountId: "acc-geo",
+            sessionId: "sess-geo",
+            scopes: ["account:read"],
+          }),
+      },
+    }) as unknown as ReturnType<
+      typeof import("./accountRuntime.ts").getAccountRuntime
+    >;
+  const app = createDedicatedRentalV1Routes(dedicated, fakeResolve);
+
+  const deRes = await app.request("/v1/dedicated-rental/offers", {
+    headers: {
+      Authorization: "Bearer tok-geo",
+      "CF-IPCountry": "DE",
+    },
+  });
+  assert.equal(deRes.status, 200);
+  const deBody = await deRes.json() as {
+    offers: unknown[];
+    recommendedRegionCode: string;
+    clientCountry?: string;
+  };
+  assert.equal(deBody.offers.length, DEFAULT_DEDICATED_V1_OFFERS.length);
+  assert.equal(deBody.recommendedRegionCode, "ger-frankfurt-1");
+  assert.equal(deBody.clientCountry, "DE");
+
+  const xxRes = await app.request("/v1/dedicated-rental/offers", {
+    headers: {
+      Authorization: "Bearer tok-geo",
+      "CF-IPCountry": "XX",
+    },
+  });
+  assert.equal(xxRes.status, 200);
+  const xxBody = await xxRes.json() as {
+    recommendedRegionCode: string;
+    clientCountry?: string;
+  };
+  assert.equal(xxBody.recommendedRegionCode, "cn-taiwan-2");
+  assert.equal(xxBody.clientCountry, undefined);
 });
