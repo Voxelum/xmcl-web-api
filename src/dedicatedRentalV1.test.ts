@@ -348,6 +348,14 @@ Deno.test("DedicatedRentalV1 catalog prices satisfy server-side cost coverage fo
       oneHourContribution > 0,
       `${offer.offerId} one-hour contribution must be > 0`,
     );
+    assert.ok(
+      offer.recommendedPlayers && offer.recommendedPlayers.trim().length > 0,
+      `${offer.offerId} must define recommendedPlayers`,
+    );
+    assert.ok(
+      offer.description && offer.description.trim().length > 0,
+      `${offer.offerId} must define description`,
+    );
   }
 });
 
