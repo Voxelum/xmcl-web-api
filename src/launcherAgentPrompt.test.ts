@@ -148,6 +148,13 @@ Deno.test("launcher prompt renders new 4-tool capabilities, v:* resources, skill
   assert(prompt.includes("Background task tools (`install_apply`, `runtime_install`, `import_modpack`, `launch`) accept an optional `timeoutMs`"));
   assert(prompt.includes("vfs_rollback"));
   assert(prompt.includes("v:skills/marketplace-api"));
+  assert(
+    prompt.includes("servers (local, remote SSH, and XMCL Together cloud)"),
+  );
+  assert(prompt.includes("dedicated_server_"));
+  assert(prompt.includes("v:skills/server-management"));
+  assert(prompt.includes("v:skills/remote-ssh-server"));
+  assert(prompt.includes("v:skills/together-dedicated-server"));
 
   const shaderCtx = parseLauncherAgentRequestContext({
     promptVersion: 1,
