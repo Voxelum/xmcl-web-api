@@ -58,6 +58,22 @@ export function balanceOf(state: BillingState, accountId: string) {
 }
 
 
+export function poolBalanceOf(state: BillingState, serviceId: string) {
+  let entry = state.dedicatedPoolBalances.get(serviceId);
+  if (!entry) {
+    entry = { availableMinor: 0, reservedMinor: 0 };
+    state.dedicatedPoolBalances.set(serviceId, entry);
+  }
+  return entry;
+}
+
+export function appendPoolLedger(
+  state: BillingState,
+  entry: import("../ledger.ts").DedicatedPoolLedgerEntry,
+) {
+  state.dedicatedPoolLedger.push(entry);
+}
+
 export function createDedicatedRentalV1BillingHelpers(
   store: BillingStore,
   billing: BillingService,

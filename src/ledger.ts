@@ -38,6 +38,12 @@ export type LedgerKind =
   | "shared_runtime_fee"
   | "dedicated_base_fee"
   | "dedicated_runtime_fee"
+  | "dedicated_pool_credit"
+  | "dedicated_pool_refund"
+  | "dedicated_pool_reservation"
+  | "dedicated_pool_reservation_release"
+  | "dedicated_pool_base_fee"
+  | "dedicated_pool_runtime_fee"
   | "plus_base_fee"
   | "refund"
   | "balance_adjust";
@@ -72,6 +78,61 @@ export interface StoredIdempotency {
   response: unknown;
 }
 
+export type BillingOrderIntent =
+  | { kind: "wallet_top_up" }
+  | { kind: "plus_pass"; months: 1 | 3 | 12 }
+  | { kind: "plus_subscription" }
+  | {
+    kind: "dedicated_starter_pack";
+    offerId: string;
+    offerVersion: number;
+    name?: string;
+    subdomain?: string;
+    runtimeTopUpMinor: number;
+  }
+  | {
+    kind: "dedicated_service_funding";
+    serviceId: string;
+    shareCode: string;
+    contributorLabel?: string;
+  };
+
+export interface BillingOrderFulfillment {
+  status: "fulfilled" | "failed";
+  fulfilledAt: string;
+  serviceId?: string;
+  subscriptionId?: string;
+  errorCode?: string;
+}
+
+export interface DedicatedFundingLinkRecord {
+  serviceId: string;
+  accountId: string;
+  shareCode: string;
+  enabled: boolean;
+  totalContributedMinor: number;
+  contributionCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DedicatedPoolLedgerEntry {
+  ledgerEntryId: string;
+  serviceId: string;
+  kind:
+    | "dedicated_pool_credit"
+    | "dedicated_pool_refund"
+    | "dedicated_pool_reservation"
+    | "dedicated_pool_reservation_release"
+    | "dedicated_pool_base_fee"
+    | "dedicated_pool_runtime_fee";
+  amount: Money;
+  occurredAt: string;
+  referenceId: string;
+  contributorLabel?: string;
+  orderId?: string;
+}
+
 export interface BillingOrder {
   orderId: string;
   accountId: string;
@@ -95,6 +156,9 @@ export interface BillingOrder {
   status: "pending" | "completed" | "failed";
   /** Gross amount collected by Waffo, including provider-calculated tax. */
   providerPaidTotalMinor?: number;
+  intent?: BillingOrderIntent;
+  fulfillment?: BillingOrderFulfillment;
+  productKind?: "onetime" | "subscription";
   createdAt: string;
   updatedAt?: string;
 }
@@ -110,6 +174,8 @@ export interface StoredAuthorization {
   settlementIntervalSeconds: number;
   rate: CashRate;
   reservedMinor: number;
+  poolReservedMinor?: number;
+  walletReservedMinor?: number;
   status: "authorized" | "rejected" | "expired" | "released";
   expiresAt: string;
   settledAt?: string;
@@ -169,6 +235,10 @@ export interface BillingState {
   dedicatedV1Services: Map<string, DedicatedV1ServiceRecord>;
   dedicatedV1Allocations: Map<string, DedicatedV1AllocationRecord>;
   dedicatedV1Accruals: Map<string, DedicatedV1Accrual>;
+  dedicatedPoolBalances: Map<string, { availableMinor: number; reservedMinor: number }>;
+  dedicatedFundingLinks: Map<string, DedicatedFundingLinkRecord>;
+  dedicatedFundingLinksByCode: Map<string, string>;
+  dedicatedPoolLedger: DedicatedPoolLedgerEntry[];
   balances: Map<string, { availableMinor: number; reservedMinor: number }>;
   ledger: LedgerEntry[];
   idempotencies: Map<string, StoredIdempotency>;
@@ -202,6 +272,10 @@ function emptyState(): BillingState {
     dedicatedV1Services: new Map(),
     dedicatedV1Allocations: new Map(),
     dedicatedV1Accruals: new Map(),
+    dedicatedPoolBalances: new Map(),
+    dedicatedFundingLinks: new Map(),
+    dedicatedFundingLinksByCode: new Map(),
+    dedicatedPoolLedger: [],
     balances: new Map(),
     ledger: [],
     idempotencies: new Map(),
@@ -277,6 +351,10 @@ interface SerializedBillingState {
   dedicatedV1Services?: [string, DedicatedV1ServiceRecord][];
   dedicatedV1Allocations?: [string, DedicatedV1AllocationRecord][];
   dedicatedV1Accruals?: [string, DedicatedV1Accrual][];
+  dedicatedPoolBalances?: [string, { availableMinor: number; reservedMinor: number }][];
+  dedicatedFundingLinks?: [string, DedicatedFundingLinkRecord][];
+  dedicatedFundingLinksByCode?: [string, string][];
+  dedicatedPoolLedger?: DedicatedPoolLedgerEntry[];
   balances: [string, { availableMinor: number; reservedMinor: number }][];
   ledger: LedgerEntry[];
   idempotencies: [string, StoredIdempotency][];
@@ -325,6 +403,10 @@ function serializeState(state: BillingState): SerializedBillingState {
     dedicatedV1Services: [...state.dedicatedV1Services.entries()],
     dedicatedV1Allocations: [...state.dedicatedV1Allocations.entries()],
     dedicatedV1Accruals: [...state.dedicatedV1Accruals.entries()],
+    dedicatedPoolBalances: [...state.dedicatedPoolBalances.entries()],
+    dedicatedFundingLinks: [...state.dedicatedFundingLinks.entries()],
+    dedicatedFundingLinksByCode: [...state.dedicatedFundingLinksByCode.entries()],
+    dedicatedPoolLedger: structuredClone(state.dedicatedPoolLedger),
     balances: [...state.balances.entries()],
     ledger: structuredClone(state.ledger),
     idempotencies: [...state.idempotencies.entries()],
@@ -377,6 +459,30 @@ function deserializeState(value: unknown): BillingState {
     ),
     dedicatedV1Accruals: new Map(
       requireArray(state.dedicatedV1Accruals ?? [], "dedicatedV1Accruals"),
+    ),
+    dedicatedPoolBalances: new Map(
+      requireArray(
+        state.dedicatedPoolBalances ?? [],
+        "dedicatedPoolBalances",
+      ),
+    ),
+    dedicatedFundingLinks: new Map(
+      requireArray(
+        state.dedicatedFundingLinks ?? [],
+        "dedicatedFundingLinks",
+      ),
+    ),
+    dedicatedFundingLinksByCode: new Map(
+      requireArray(
+        state.dedicatedFundingLinksByCode ?? [],
+        "dedicatedFundingLinksByCode",
+      ),
+    ),
+    dedicatedPoolLedger: structuredClone(
+      requireArray<DedicatedPoolLedgerEntry>(
+        state.dedicatedPoolLedger ?? [],
+        "dedicatedPoolLedger",
+      ),
     ),
     balances: new Map(requireArray(state.balances, "balances")),
     ledger: structuredClone(requireArray<LedgerEntry>(state.ledger, "ledger")),

@@ -6,6 +6,8 @@ import {
   parseDedicatedV1OffersOverride,
   parseDedicatedV1RegionProfiles,
   resolveDedicatedV1RegionAvailability,
+  resolveGraceMaxDebtMinor,
+  resolveGracePeriodMs,
 } from "./dedicatedRentalV1.ts";
 import {
   DedicatedV1Orchestrator,
@@ -106,6 +108,8 @@ export function resolveDedicatedV1Offers(
 export interface DedicatedRentalRuntimeOptions {
   currency?: string;
   deps?: DedicatedV1RuntimeDeps;
+  gracePeriodMs?: number;
+  graceMaxDebtMinor?: number;
 }
 
 /**
@@ -114,7 +118,10 @@ export interface DedicatedRentalRuntimeOptions {
  */
 export function createDedicatedRentalRuntime(
   storeOrDb: BillingStore | DedicatedV1Database,
-  env: DedicatedV1RuntimeEnv,
+  env: DedicatedV1RuntimeEnv & {
+    DEDICATED_GRACE_PERIOD_MINUTES?: string;
+    DEDICATED_GRACE_MAX_DEBT_MINOR?: string;
+  },
   options: DedicatedRentalRuntimeOptions = {},
 ): {
   service: DedicatedRentalV1Service;
@@ -128,6 +135,10 @@ export function createDedicatedRentalRuntime(
     currency: options.currency ?? "USD",
     dnsBaseDomain: env.MOT_V1_DNS_BASE_DOMAIN,
     offers,
+    gracePeriodMs: options.gracePeriodMs ??
+      resolveGracePeriodMs(env.DEDICATED_GRACE_PERIOD_MINUTES),
+    graceMaxDebtMinor: options.graceMaxDebtMinor ??
+      resolveGraceMaxDebtMinor(env.DEDICATED_GRACE_MAX_DEBT_MINOR),
   });
   const orchestrator = new DedicatedV1Orchestrator(
     service,

@@ -5,6 +5,8 @@ import { AccountError } from "./account.ts";
 import type { AppConfig } from "./config.ts";
 import type { Db } from "./db.ts";
 import { BillingService } from "./billing.ts";
+import { createDedicatedRentalRuntime } from "./dedicatedRuntime.ts";
+import type { DedicatedRentalV1Service } from "./dedicatedRentalV1.ts";
 import { type CashRate, MongoBillingStore } from "./ledger.ts";
 import { WaffoSdkProvider, WaffoService } from "./waffo.ts";
 import {
@@ -133,11 +135,23 @@ export async function getWaffoService(
   ) {
     throw new AccountError(503, "waffo_unavailable");
   }
+  let dedicated = c.get("dedicatedRentalV1");
+  if (!dedicated && config.MOT_V1_ENABLED === "true") {
+    const db = await c.get("getDb")();
+    dedicated = createDedicatedRentalRuntime(db, config, {
+      currency: config.BILLING_CURRENCY ?? "USD",
+    }).service;
+    c.set("dedicatedRentalV1", dedicated);
+  }
   const service = createWaffoPaymentService(
     runtime.billing,
     config,
     async (accountId, at) => {
       await runtime.plus.recoverPaymentDue(accountId, at);
+    },
+    {
+      plus: runtime.plus,
+      dedicated,
     },
   );
   c.set("waffoService", service);
@@ -147,7 +161,15 @@ export async function getWaffoService(
 export function createWaffoPaymentService(
   billing: BillingService,
   config: AppConfig,
-  recoverPaymentDue?: (accountId: string, at: Date) => Promise<unknown>,
+  recoverPaymentDue?: (
+    accountId: string,
+    at: Date,
+    specificServiceId?: string,
+  ) => Promise<unknown>,
+  extras?: {
+    plus?: XmclPlusService;
+    dedicated?: DedicatedRentalV1Service;
+  },
 ) {
   if (
     !config.WAFFO_MERCHANT_ID || !config.WAFFO_PRIVATE_KEY ||
@@ -162,6 +184,7 @@ export function createWaffoPaymentService(
     privateKey: config.WAFFO_PRIVATE_KEY,
     storeId: config.WAFFO_STORE_ID,
     productId: config.WAFFO_PRODUCT_ID,
+    plusSubscriptionProductId: config.WAFFO_PLUS_SUBSCRIPTION_PRODUCT_ID,
     environment: config.WAFFO_ENVIRONMENT,
     successUrl: config.WAFFO_SUCCESS_URL,
     apiBaseUrl: config.WAFFO_API_BASE_URL,
@@ -172,5 +195,7 @@ export function createWaffoPaymentService(
     storeId: options.storeId,
     environment: options.environment,
     recoverPaymentDue,
+    plus: extras?.plus,
+    dedicated: extras?.dedicated,
   });
 }

@@ -216,6 +216,59 @@ export function createDedicatedRentalV1Routes(
     );
   });
 
+  app.get(
+    "/v1/dedicated-rental/services/:serviceId/funding-link",
+    async (c) => {
+      const svc = await serviceFor(c, injected);
+      return c.json(
+        await svc.getFundingLink(
+          c.get("xmclPrincipal")!.accountId,
+          c.req.param("serviceId"),
+        ),
+      );
+    },
+  );
+
+  app.post(
+    "/v1/dedicated-rental/services/:serviceId/funding-link",
+    async (c) => {
+      const principal = c.get("xmclPrincipal")!;
+      requireAccountWrite(principal.scopes);
+      let body: Record<string, unknown> = {};
+      try {
+        body = await jsonBody(c);
+      } catch {
+        // Optional empty body
+      }
+      const svc = await serviceFor(c, injected);
+      return c.json(
+        await svc.enableFundingLink({
+          accountId: principal.accountId,
+          serviceId: c.req.param("serviceId"),
+          idempotencyKey: requireIdempotencyKey(c),
+          rotate: body.rotate === true,
+        }),
+        201,
+      );
+    },
+  );
+
+  app.delete(
+    "/v1/dedicated-rental/services/:serviceId/funding-link",
+    async (c) => {
+      const principal = c.get("xmclPrincipal")!;
+      requireAccountWrite(principal.scopes);
+      const svc = await serviceFor(c, injected);
+      return c.json(
+        await svc.disableFundingLink({
+          accountId: principal.accountId,
+          serviceId: c.req.param("serviceId"),
+          idempotencyKey: requireIdempotencyKey(c),
+        }),
+      );
+    },
+  );
+
   app.patch("/v1/dedicated-rental/services/:serviceId", async (c) => {
     const principal = c.get("xmclPrincipal")!;
     requireAccountWrite(principal.scopes);

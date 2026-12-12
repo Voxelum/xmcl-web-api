@@ -1,6 +1,8 @@
 import { AccountError, randomId } from "./account.ts";
 import type {
   BillingOrder,
+  BillingOrderFulfillment,
+  BillingOrderIntent,
   BillingResource,
   BillingState,
   BillingStore,
@@ -24,6 +26,9 @@ export interface PublicOrder {
   cashAmount: Money;
   approvalUrl?: string;
   status: BillingOrder["status"];
+  intent?: BillingOrderIntent;
+  fulfillment?: BillingOrderFulfillment;
+  productKind?: "onetime" | "subscription";
   createdAt: string;
   updatedAt: string;
 }
@@ -122,6 +127,11 @@ function publicOrder(order: BillingOrder): PublicOrder {
     cashAmount: order.amount,
     ...(order.approvalUrl ? { approvalUrl: order.approvalUrl } : {}),
     status: order.status,
+    ...(order.intent ? { intent: structuredClone(order.intent) } : {}),
+    ...(order.fulfillment
+      ? { fulfillment: structuredClone(order.fulfillment) }
+      : {}),
+    ...(order.productKind ? { productKind: order.productKind } : {}),
     createdAt: order.createdAt,
     updatedAt: order.updatedAt ?? order.createdAt,
   };
@@ -242,8 +252,11 @@ export class BillingService {
   async createOrder(input: {
     accountId: string;
     idempotencyKey: string;
+    idempotencyScopePrefix?: string;
     amountMinor: number;
     provider: PaymentProvider;
+    intent?: BillingOrderIntent;
+    productKind?: "onetime" | "subscription";
     createProviderOrder: (orderId: string, amount: Money) => Promise<{
       providerOrderId: string;
       approvalUrl: string;
@@ -254,11 +267,13 @@ export class BillingService {
     const fingerprint = stableFingerprint({
       amountMinor: input.amountMinor,
       currency: this.currency,
+      ...(input.intent ? { intent: input.intent } : {}),
+      ...(input.productKind ? { productKind: input.productKind } : {}),
     });
     const providerName = input.provider;
     const claim = await this.store.transaction((state) => {
       const scope = idempotencyScope(
-        input.accountId,
+        input.idempotencyScopePrefix ?? input.accountId,
         `${providerName}_order`,
         input.idempotencyKey,
       );
@@ -284,6 +299,8 @@ export class BillingService {
           amount,
           provider: providerName,
           status: "pending",
+          ...(input.intent ? { intent: structuredClone(input.intent) } : {}),
+          ...(input.productKind ? { productKind: input.productKind } : {}),
           createdAt: this.now().toISOString(),
           updatedAt: this.now().toISOString(),
         };
@@ -516,6 +533,252 @@ export class BillingService {
       if (!order || order.accountId !== accountId) fail(404, "order_not_found");
       if (!order.providerOrderId) fail(409, "order_provider_pending");
       return order;
+    });
+  }
+
+  async getOrderInternal(orderId: string): Promise<BillingOrder | undefined> {
+    return await this.store.read((state) => {
+      const order = state.orders.get(orderId);
+      return order ? structuredClone(order) : undefined;
+    });
+  }
+
+  async setOrderFulfillment(
+    orderId: string,
+    fulfillment: BillingOrderFulfillment,
+  ): Promise<PublicOrder | undefined> {
+    return await this.store.transaction((state) => {
+      const order = state.orders.get(orderId);
+      if (!order) return undefined;
+      order.fulfillment = structuredClone(fulfillment);
+      order.updatedAt = this.now().toISOString();
+      this.updateOrderIdempotencyResponses(state, order);
+      return publicOrder(order);
+    });
+  }
+
+  async markSubscriptionOrderCompleted(
+    orderId: string,
+    subscriptionId: string,
+  ): Promise<PublicOrder | undefined> {
+    return await this.store.transaction((state) => {
+      const order = state.orders.get(orderId);
+      if (!order) return undefined;
+      const nowIso = this.now().toISOString();
+      order.status = "completed";
+      order.fulfillment = {
+        status: "fulfilled",
+        fulfilledAt: nowIso,
+        subscriptionId,
+      };
+      order.updatedAt = nowIso;
+      this.updateOrderIdempotencyResponses(state, order);
+      return publicOrder(order);
+    });
+  }
+
+  async recordWaffoPoolCredit(
+    orderId: string,
+    webhookEventId: string,
+    rawBody: string,
+    paidAmount: Money,
+    providerPaidTotal?: Money,
+  ): Promise<{
+    duplicate: boolean;
+    order?: PublicOrder;
+    accountId?: string;
+    serviceId?: string;
+  }> {
+    return await this.store.transaction((state) => {
+      if (state.webhookEventIds.has(webhookEventId)) {
+        const dupOrder = state.orders.get(orderId);
+        const dupServiceId =
+          dupOrder?.intent?.kind === "dedicated_service_funding"
+            ? dupOrder.intent.serviceId
+            : undefined;
+        return {
+          duplicate: true,
+          ...(dupOrder ? { accountId: dupOrder.accountId } : {}),
+          ...(dupServiceId ? { serviceId: dupServiceId } : {}),
+        };
+      }
+      const order = state.orders.get(orderId);
+      if (!order || (order.provider ?? "paypal") !== "waffo") {
+        fail(422, "waffo_order_not_found");
+      }
+      if (order.intent?.kind !== "dedicated_service_funding") {
+        fail(422, "invalid_webhook_payload");
+      }
+      if (
+        paidAmount.currency !== order.amount.currency ||
+        paidAmount.amountMinor !== order.amount.amountMinor
+      ) {
+        fail(422, "payment_amount_mismatch");
+      }
+      if (
+        providerPaidTotal &&
+        (providerPaidTotal.currency !== order.amount.currency ||
+          providerPaidTotal.amountMinor < order.amount.amountMinor)
+      ) {
+        fail(422, "payment_amount_mismatch");
+      }
+      const serviceId = order.intent.serviceId;
+      if (order.status === "completed") {
+        if (!order.providerPaidTotalMinor && providerPaidTotal) {
+          order.providerPaidTotalMinor = providerPaidTotal.amountMinor;
+        }
+        state.webhookEventIds.add(webhookEventId);
+        return {
+          duplicate: true,
+          order: publicOrder(order),
+          accountId: order.accountId,
+          serviceId,
+        };
+      }
+      const pool = state.dedicatedPoolBalances.get(serviceId) ?? {
+        availableMinor: 0,
+        reservedMinor: 0,
+      };
+      if (
+        pool.availableMinor > Number.MAX_SAFE_INTEGER - order.amount.amountMinor
+      ) {
+        fail(422, "unsafe_amount");
+      }
+      pool.availableMinor += order.amount.amountMinor;
+      state.dedicatedPoolBalances.set(serviceId, pool);
+      const link = state.dedicatedFundingLinks.get(serviceId);
+      const nowIso = this.now().toISOString();
+      if (link) {
+        link.totalContributedMinor += order.amount.amountMinor;
+        link.contributionCount += 1;
+        link.updatedAt = nowIso;
+      }
+      order.status = "completed";
+      order.providerPaidTotalMinor = providerPaidTotal?.amountMinor ??
+        order.amount.amountMinor;
+      order.fulfillment = {
+        status: "fulfilled",
+        fulfilledAt: nowIso,
+        serviceId,
+      };
+      order.updatedAt = nowIso;
+      state.dedicatedPoolLedger.push({
+        ledgerEntryId: this.createId("pledger"),
+        serviceId,
+        kind: "dedicated_pool_credit",
+        amount: order.amount,
+        occurredAt: nowIso,
+        referenceId: webhookEventId,
+        ...(order.intent.contributorLabel
+          ? { contributorLabel: order.intent.contributorLabel }
+          : {}),
+        orderId: order.orderId,
+      });
+      state.webhookEventIds.add(webhookEventId);
+      state.webhookRawBodies.set(webhookEventId, rawBody);
+      this.updateOrderIdempotencyResponses(state, order);
+      return {
+        duplicate: false,
+        order: publicOrder(order),
+        accountId: order.accountId,
+        serviceId,
+      };
+    });
+  }
+
+  async recordWaffoPoolRefund(
+    orderId: string,
+    webhookEventId: string,
+    rawBody: string,
+    providerRefundedAmount: Money,
+    refundedCashAmount?: Money,
+  ): Promise<{ duplicate: boolean; accountId?: string; serviceId?: string }> {
+    return await this.store.transaction((state) => {
+      if (state.webhookEventIds.has(webhookEventId)) {
+        const dupOrder = state.orders.get(orderId);
+        return {
+          duplicate: true,
+          accountId: dupOrder?.accountId,
+          serviceId: dupOrder?.intent?.kind === "dedicated_service_funding"
+            ? dupOrder.intent.serviceId
+            : undefined,
+        };
+      }
+      const order = state.orders.get(orderId);
+      if (
+        !order || (order.provider ?? "paypal") !== "waffo" ||
+        order.status !== "completed" ||
+        order.intent?.kind !== "dedicated_service_funding"
+      ) {
+        fail(422, "waffo_order_not_found");
+      }
+      const serviceId = order.intent.serviceId;
+      const providerRefundedTotal =
+        state.providerRefundTotalsByOrderId.get(orderId) ?? 0;
+      if (
+        providerRefundedAmount.currency !== order.amount.currency ||
+        !Number.isSafeInteger(
+          providerRefundedTotal + providerRefundedAmount.amountMinor,
+        ) ||
+        (order.providerPaidTotalMinor !== undefined &&
+          providerRefundedTotal + providerRefundedAmount.amountMinor >
+            order.providerPaidTotalMinor)
+      ) {
+        fail(422, "refund_amount_mismatch");
+      }
+      if (
+        order.providerPaidTotalMinor === undefined &&
+        refundedCashAmount === undefined
+      ) {
+        fail(422, "refund_amount_mismatch");
+      }
+      const refundedTotal = state.refundTotalsByOrderId.get(orderId) ?? 0;
+      const cumulativeCashAmount = order.providerPaidTotalMinor === undefined
+        ? refundedTotal + refundedCashAmount!.amountMinor
+        : Math.round(
+          (providerRefundedTotal + providerRefundedAmount.amountMinor) *
+            order.amount.amountMinor / order.providerPaidTotalMinor,
+        );
+      const refundedAmount: Money = {
+        currency: order.amount.currency,
+        amountMinor: cumulativeCashAmount - refundedTotal,
+      };
+      if (
+        !Number.isSafeInteger(refundedAmount.amountMinor) ||
+        refundedAmount.amountMinor <= 0 ||
+        refundedTotal > order.amount.amountMinor - refundedAmount.amountMinor
+      ) {
+        fail(422, "refund_amount_mismatch");
+      }
+      const pool = state.dedicatedPoolBalances.get(serviceId) ?? {
+        availableMinor: 0,
+        reservedMinor: 0,
+      };
+      pool.availableMinor = Math.max(
+        0,
+        pool.availableMinor - refundedAmount.amountMinor,
+      );
+      state.dedicatedPoolBalances.set(serviceId, pool);
+      state.refundTotalsByOrderId.set(
+        orderId,
+        refundedTotal + refundedAmount.amountMinor,
+      );
+      state.providerRefundTotalsByOrderId.set(
+        orderId,
+        providerRefundedTotal + providerRefundedAmount.amountMinor,
+      );
+      state.dedicatedPoolLedger.push({
+        ledgerEntryId: this.createId("pledger"),
+        serviceId,
+        kind: "dedicated_pool_refund",
+        amount: refundedAmount,
+        occurredAt: this.now().toISOString(),
+        referenceId: webhookEventId,
+        orderId,
+      });
+      state.webhookEventIds.add(webhookEventId);
+      state.webhookRawBodies.set(webhookEventId, rawBody);
+      return { duplicate: false, accountId: order.accountId, serviceId };
     });
   }
 

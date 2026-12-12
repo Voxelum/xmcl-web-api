@@ -69,6 +69,7 @@ Deno.test("P0: rolling lease renewal extends lease on heartbeat and gracefully s
   const svc = new DedicatedRentalV1Service(store, {
     currency: "USD",
     now,
+    gracePeriodMs: 0,
   });
 
   // Use actual offer prices: monthlyBaseMinor + initial 2h reserve + 1h renewal
