@@ -336,6 +336,7 @@ Deno.test("Dedicated Starter Pack one-step checkout auto-provisions service and 
   const token = await h.issueToken("acc_sp_1");
   const offer = DEFAULT_DEDICATED_V1_OFFERS[0];
 
+  // Also verify stringified numeric offerVersion ("1") is accepted
   const res = await h.app.request("/v1/billing/waffo/dedicated/starter-pack", {
     method: "POST",
     headers: {
@@ -345,7 +346,7 @@ Deno.test("Dedicated Starter Pack one-step checkout auto-provisions service and 
     },
     body: JSON.stringify({
       offerId: offer.offerId,
-      offerVersion: offer.version,
+      offerVersion: String(offer.version),
       name: "Starter Survival",
       subdomain: "starter-world",
       runtimeTopUpMinor: 500,
@@ -530,6 +531,8 @@ Deno.test("Friend AA Server-Exclusive Pool: isolation, pool-first spend & releas
   assertEquals(linkRes.status, 201);
   const link = await linkRes.json();
   assertExists(link.shareCode);
+  assertEquals(link.enabled, true);
+  assertEquals(link.shareEnabled, true);
 
   // Public preview (NO auth!) leaks zero PII
   const prevRes = await h.app.request(
@@ -582,7 +585,11 @@ Deno.test("Friend AA Server-Exclusive Pool: isolation, pool-first spend & releas
   assertEquals(pollOk.status, 200);
   const polledBody = await pollOk.json();
   assertEquals(polledBody.status, "completed");
+  assertEquals(polledBody.order.status, "completed");
+  assertEquals(polledBody.order.orderId, fOrder.orderId);
   assertEquals(polledBody.poolAvailableMinor, 500);
+  assertEquals(polledBody.totalContributedMinor, 500);
+  assertEquals(polledBody.contributionCount, 1);
 
   const pollWrong = await h.app.request(
     `/v1/public/dedicated-funding/WRONG_CODE/orders/${fOrder.orderId}`,
@@ -685,9 +692,60 @@ Deno.test("Checkout polish: sanitizeSuccessUrl blocks open redirects & sanitizeC
     sanitizeSuccessUrl("https://preview.xmcl-page.pages.dev/done", "https://xmcl.app/ok"),
     "https://preview.xmcl-page.pages.dev/done",
   );
-  assertEquals(sanitizeCashierLanguage("zh-Hans"), "zh-CN");
-  assertEquals(sanitizeCashierLanguage("zh-Hant-TW"), "zh-TW");
+  assertEquals(sanitizeCashierLanguage("zh-CN"), "zh-Hans");
+  assertEquals(sanitizeCashierLanguage("zh-Hans"), "zh-Hans");
+  assertEquals(sanitizeCashierLanguage("zh-HK"), "zh-Hant-HK");
+  assertEquals(sanitizeCashierLanguage("zh-TW"), "zh-Hant-TW");
+  assertEquals(sanitizeCashierLanguage("zh-Hant-TW"), "zh-Hant-TW");
+  assertEquals(sanitizeCashierLanguage("ja"), "ja-JP");
+  assertEquals(sanitizeCashierLanguage("ko"), "ko-KR");
+  assertEquals(sanitizeCashierLanguage("fr"), undefined);
+  assertEquals(sanitizeCashierLanguage("de"), undefined);
+  assertEquals(sanitizeCashierLanguage("ar"), undefined);
   assertEquals(sanitizeCashierLanguage("unknown-xx"), undefined);
+});
+
+Deno.test("Together Home direct pass webhook stays 200 and records failed fulfillment if prior negative balance prevents debit", async () => {
+  const h = makeTestHarness();
+  const token = await h.issueToken("acc_neg");
+  // Simulate prior negative balance (e.g., post-spend refund)
+  await h.store.transaction((state) => {
+    state.balances.set("acc_neg", { availableMinor: -500, reservedMinor: 0 });
+  });
+  const res = await h.app.request("/v1/billing/waffo/together-home/checkout", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Idempotency-Key": "pass-neg",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ mode: "pass", months: 1 }),
+  });
+  assertEquals(res.status, 201);
+  const order = await res.json();
+
+  const wh = await h.waffo.receiveWebhook(
+    JSON.stringify({
+      id: "evt_pass_neg",
+      eventType: WebhookEventType.OrderCompleted,
+      storeId: "STO_TEST_1",
+      mode: "test",
+      data: {
+        orderMerchantExternalId: order.orderId,
+        paymentStatus: "succeeded",
+        currency: "USD",
+        amount: "2.99",
+      },
+    }),
+    {},
+  );
+  assertEquals(wh, { accepted: true, duplicate: false });
+  const polled = await h.billing.order("acc_neg", order.orderId);
+  assertEquals(polled.status, "completed");
+  assertEquals(polled.fulfillment?.status, "failed");
+  assertEquals(polled.fulfillment?.errorCode, "insufficient_balance");
+  // Credit was still preserved (-500 + 299 = -201)
+  assertEquals((await h.billing.balance("acc_neg")).available.amountMinor, -201);
 });
 
 Deno.test("Backward-compatible deserializeState loads legacy Mongo document missing all new fields", async () => {

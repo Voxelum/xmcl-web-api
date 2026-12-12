@@ -80,9 +80,16 @@ export function createWaffoRoutes(
     const principal = c.get("xmclPrincipal")!;
     requireAccountWrite(principal.scopes);
     const body = await jsonBody(c);
+    const offerVersion = typeof body.offerVersion === "number"
+      ? body.offerVersion
+      : typeof body.offerVersion === "string" &&
+          /^[0-9]+$/.test(body.offerVersion.trim())
+      ? Number(body.offerVersion.trim())
+      : NaN;
     if (
       typeof body.offerId !== "string" ||
-      typeof body.offerVersion !== "number" ||
+      !Number.isSafeInteger(offerVersion) ||
+      offerVersion <= 0 ||
       (body.name !== undefined && typeof body.name !== "string") ||
       (body.subdomain !== undefined && typeof body.subdomain !== "string")
     ) {
@@ -93,7 +100,7 @@ export function createWaffoRoutes(
         accountId: principal.accountId,
         idempotencyKey: requireIdempotencyKey(c),
         offerId: body.offerId,
-        offerVersion: body.offerVersion,
+        offerVersion,
         name: body.name,
         subdomain: body.subdomain,
         runtimeTopUpMinor: body.runtimeTopUpMinor as number | undefined,

@@ -2505,6 +2505,7 @@ export class DedicatedRentalV1Service {
 
   async getFundingLink(accountId: string, serviceId: string): Promise<{
     enabled: boolean;
+    shareEnabled: boolean;
     shareCode?: string;
     poolAvailableMinor: number;
     poolReservedMinor: number;
@@ -2539,6 +2540,7 @@ export class DedicatedRentalV1Service {
         }));
       return {
         enabled: summary.shareEnabled,
+        shareEnabled: summary.shareEnabled,
         ...(summary.shareCode ? { shareCode: summary.shareCode } : {}),
         poolAvailableMinor: summary.poolAvailableMinor,
         poolReservedMinor: summary.poolReservedMinor,
@@ -2558,6 +2560,7 @@ export class DedicatedRentalV1Service {
     rotate?: boolean;
   }): Promise<{
     enabled: true;
+    shareEnabled: true;
     shareCode: string;
     poolAvailableMinor: number;
     poolReservedMinor: number;
@@ -2582,6 +2585,7 @@ export class DedicatedRentalV1Service {
         return structuredClone(
           replay.response as {
             enabled: true;
+            shareEnabled: true;
             shareCode: string;
             poolAvailableMinor: number;
             poolReservedMinor: number;
@@ -2630,6 +2634,7 @@ export class DedicatedRentalV1Service {
       const pool = poolBalanceOf(state, service.serviceId);
       const result = {
         enabled: true as const,
+        shareEnabled: true as const,
         shareCode: link.shareCode,
         poolAvailableMinor: pool.availableMinor,
         poolReservedMinor: pool.reservedMinor,
@@ -2645,7 +2650,7 @@ export class DedicatedRentalV1Service {
     accountId: string;
     serviceId: string;
     idempotencyKey: string;
-  }): Promise<{ enabled: false }> {
+  }): Promise<{ enabled: false; shareEnabled: false }> {
     const idempKey = scopeKey(
       input.accountId,
       `funding_link_disable:${input.serviceId}`,
@@ -2661,7 +2666,7 @@ export class DedicatedRentalV1Service {
         if (replay.fingerprint !== fingerprint) {
           throw new AccountError(409, "idempotency_conflict");
         }
-        return replay.response as { enabled: false };
+        return replay.response as { enabled: false; shareEnabled: false };
       }
       const service = state.dedicatedV1Services.get(input.serviceId);
       if (!service || service.accountId !== input.accountId) {
@@ -2673,7 +2678,7 @@ export class DedicatedRentalV1Service {
         link.enabled = false;
         link.updatedAt = this.now().toISOString();
       }
-      const result = { enabled: false as const };
+      const result = { enabled: false as const, shareEnabled: false as const };
       state.idempotencies.set(idempKey, { fingerprint, response: result });
       return result;
     });

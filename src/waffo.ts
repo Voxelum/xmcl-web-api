@@ -24,22 +24,29 @@ import {
   type XmclPlusService,
 } from "./xmclPlus.ts";
 
-const VALID_CASHIER_LANGUAGES = new Set<string>([
+const VALID_CASHIER_LANGUAGES = new Set<CashierLanguage>([
   "en",
-  "zh-CN",
-  "zh-TW",
-  "ja",
-  "ko",
-  "es",
-  "fr",
-  "de",
-  "pt",
-  "ru",
-  "th",
-  "vi",
-  "id",
-  "ms",
-  "ar",
+  "pt-BR",
+  "es-MX",
+  "id-ID",
+  "vi-VN",
+  "ru-RU",
+  "en-KE",
+  "es-PE",
+  "es-CO",
+  "es-CL",
+  "zh-Hant-TW",
+  "zh-Hant-HK",
+  "th-TH",
+  "ja-JP",
+  "en-NG",
+  "ko-KR",
+  "en-HK",
+  "zh-Hans-HK",
+  "pl-PL",
+  "tr-TR",
+  "zh-Hans",
+  "ms-MY",
 ]);
 
 export function sanitizeCashierLanguage(
@@ -48,18 +55,28 @@ export function sanitizeCashierLanguage(
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  if (VALID_CASHIER_LANGUAGES.has(trimmed)) {
+  if (VALID_CASHIER_LANGUAGES.has(trimmed as CashierLanguage)) {
     return trimmed as CashierLanguage;
   }
-  const lower = trimmed.toLowerCase();
+  const lower = trimmed.toLowerCase().replaceAll("_", "-");
   if (lower.startsWith("zh")) {
-    return (lower.includes("tw") || lower.includes("hk") || lower.includes("hant")
-      ? "zh-TW"
-      : "zh-CN") as CashierLanguage;
+    if (lower.includes("hans") && lower.includes("hk")) return "zh-Hans-HK";
+    if (lower.includes("hk")) return "zh-Hant-HK";
+    if (lower.includes("tw") || lower.includes("hant")) return "zh-Hant-TW";
+    return "zh-Hans";
   }
-  if (lower.startsWith("ja")) return "ja" as CashierLanguage;
-  if (lower.startsWith("ko")) return "ko" as CashierLanguage;
-  if (lower.startsWith("en")) return "en" as CashierLanguage;
+  if (lower.startsWith("ja") || lower === "jp") return "ja-JP";
+  if (lower.startsWith("ko")) return "ko-KR";
+  if (lower.startsWith("ru")) return "ru-RU";
+  if (lower.startsWith("pt")) return "pt-BR";
+  if (lower.startsWith("es")) return "es-MX";
+  if (lower.startsWith("vi")) return "vi-VN";
+  if (lower.startsWith("id")) return "id-ID";
+  if (lower.startsWith("pl")) return "pl-PL";
+  if (lower.startsWith("tr")) return "tr-TR";
+  if (lower.startsWith("th")) return "th-TH";
+  if (lower.startsWith("ms")) return "ms-MY";
+  if (lower.startsWith("en")) return "en";
   return undefined;
 }
 
@@ -830,12 +847,15 @@ export class WaffoService {
     shareCode: string,
     orderId: string,
   ): Promise<{
+    order: PublicOrder;
     orderId: string;
     status: PublicOrder["status"];
     cashAmount: Money;
     fulfillment?: PublicOrder["fulfillment"];
     poolAvailableMinor: number;
     estimatedHoursFromPool: number;
+    totalContributedMinor: number;
+    contributionCount: number;
   }> {
     if (!this.expected.dedicated) {
       throw new AccountError(503, "dedicated_unavailable");
@@ -851,13 +871,29 @@ export class WaffoService {
     const preview = await this.expected.dedicated.getPublicFundingPreview(
       shareCode,
     );
+    const pubOrder: PublicOrder = {
+      orderId: order.orderId,
+      cashAmount: order.amount,
+      ...(order.approvalUrl ? { approvalUrl: order.approvalUrl } : {}),
+      status: order.status,
+      ...(order.intent ? { intent: structuredClone(order.intent) } : {}),
+      ...(order.fulfillment
+        ? { fulfillment: structuredClone(order.fulfillment) }
+        : {}),
+      ...(order.productKind ? { productKind: order.productKind } : {}),
+      createdAt: order.createdAt,
+      updatedAt: order.updatedAt ?? order.createdAt,
+    };
     return {
+      order: pubOrder,
       orderId: order.orderId,
       status: order.status,
       cashAmount: order.amount,
       ...(order.fulfillment ? { fulfillment: order.fulfillment } : {}),
       poolAvailableMinor: preview.poolAvailableMinor,
       estimatedHoursFromPool: preview.estimatedHoursFromPool,
+      totalContributedMinor: preview.totalContributedMinor,
+      contributionCount: preview.contributionCount,
     };
   }
 
@@ -1114,12 +1150,22 @@ export class WaffoService {
 
     if (!result.duplicate && result.accountId && localOrder?.intent) {
       if (localOrder.intent.kind === "plus_pass" && this.expected.plus) {
-        await this.expected.plus.fulfillDirectPass({
-          orderId,
-          accountId: result.accountId,
-          months: localOrder.intent.months,
-          at: now,
-        });
+        try {
+          await this.expected.plus.fulfillDirectPass({
+            orderId,
+            accountId: result.accountId,
+            months: localOrder.intent.months,
+            at: now,
+          });
+        } catch (error) {
+          await this.billing.setOrderFulfillment(orderId, {
+            status: "failed",
+            fulfilledAt: now.toISOString(),
+            errorCode: error instanceof AccountError
+              ? error.code
+              : "plus_pass_fulfillment_failed",
+          });
+        }
       } else if (
         localOrder.intent.kind === "dedicated_starter_pack" &&
         this.expected.dedicated
