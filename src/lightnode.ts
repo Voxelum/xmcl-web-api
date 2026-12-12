@@ -1,7 +1,7 @@
 import {
   InfrastructureError,
   type InfrastructureErrorCode,
-} from "./sharedNodeInfrastructure.ts";
+} from "./infrastructureError.ts";
 
 export const LIGHTNODE_MVP_REGIONS = {
   tpe: {

@@ -9,15 +9,9 @@ import {
   FakeWaffoWebhookVerifier,
   WaffoService,
 } from "./waffo.ts";
-import {
-  type CanonicalUsageEvent,
-  type UsageAuthorizationRequest,
-  UsageSettlementService,
-} from "./usageSettlement.ts";
 import { handleAccountError } from "./accountHttp.ts";
 import { createBillingRoutes } from "./routes/billing.ts";
 import { createWaffoRoutes } from "./routes/waffo.ts";
-import { createUsageSettlementRoutes } from "./routes/usageSettlement.ts";
 import type { AppEnv } from "./types.ts";
 
 const now = "2026-07-22T10:00:00.000Z";
@@ -53,10 +47,6 @@ function fixture(options: {
     environment: "test",
     minTopUpMinor: 1,
   });
-  const usage = new UsageSettlementService(store, billing, {
-    now: () => new Date(now),
-    createId: (prefix) => `${prefix}_${++ids}`,
-  });
   const runtime = {
     sessions: {
       verify: async (token: string) => {
@@ -90,13 +80,11 @@ function fixture(options: {
   app.onError(handleAccountError);
   app.route("/", createBillingRoutes(billing, resolve));
   app.route("/", createWaffoRoutes(waffo, resolve));
-  app.route("/", createUsageSettlementRoutes(usage, resolve));
   return {
     app,
     billing,
     waffo,
     provider,
-    usage,
     verifier,
     runtime,
     sessionVerifications: () => sessionVerifications,
@@ -135,48 +123,7 @@ async function credit(waffo: WaffoService, amountMinor: number) {
   );
 }
 
-function auth(
-  body: Partial<UsageAuthorizationRequest> = {},
-): UsageAuthorizationRequest {
-  return {
-    accountId: "account_1",
-    resource: "server_time",
-    sourceId: "lease_1",
-    expectedQuantity: 60,
-    unit: "second",
-    settlementIntervalSeconds: 60,
-    rateVersion: 7,
-    idempotencyKey: "authorize_1",
-    expiresAt: "2026-07-22T10:10:00.000Z",
-    ...body,
-  };
-}
-
-function event(
-  authorizationId: string,
-  body: Partial<CanonicalUsageEvent> = {},
-): CanonicalUsageEvent {
-  return {
-    eventType: "usage.recorded.v1",
-    eventId: "event_1",
-    schemaVersion: 1,
-    accountId: "account_1",
-    authorizationId,
-    resource: "server_time",
-    sourceId: "lease_1",
-    quantity: 60,
-    unit: "second",
-    rateVersion: 7,
-    sequence: 1,
-    intervalStart: "2026-07-22T10:00:00.000Z",
-    intervalEnd: "2026-07-22T10:01:00.000Z",
-    occurredAt: "2026-07-22T10:01:00.000Z",
-    idempotencyKey: "settle_1",
-    ...body,
-  };
-}
-
-Deno.test("billing reads and orders require session auth; internal usage requires service scope", async () => {
+Deno.test("billing reads and orders require session auth", async () => {
   const f = fixture();
   assert.equal((await f.app.request("/v1/billing/balance")).status, 401);
   assert.equal(
@@ -184,17 +131,6 @@ Deno.test("billing reads and orders require session auth; internal usage require
       .status,
     401,
   );
-  const denied = await f.app.request("/v1/internal/usage/authorize", {
-    method: "POST",
-    headers: {
-      authorization: "Bearer user",
-      "content-type": "application/json",
-      "idempotency-key": "authorize_1",
-    },
-    body: JSON.stringify(auth()),
-  });
-
-  assert.equal(denied.status, 403);
 });
 
 Deno.test("billing order list and detail authenticate exactly once", async () => {
@@ -216,9 +152,7 @@ Deno.test("the shared Hono app registers the Billing route families", () => {
   const paths = createApp().routes.map((route) => route.path);
   assert(paths.includes("/v1/billing/balance"));
   assert(paths.includes("/v1/billing/waffo/orders"));
-  assert(paths.includes("/v1/internal/usage/authorize"));
   assert(paths.includes("/v1/webhooks/waffo"));
-  assert(paths.includes("/v1/shared-hosting/services"));
 });
 
 Deno.test("Waffo order replays deterministically, conflicts on a changed intent, and never credits a provider failure", async () => {
@@ -474,106 +408,3 @@ Deno.test("verified raw Waffo webhooks credit once; invalid and duplicate bodies
   );
 });
 
-Deno.test("usage reserves cash, settles once, and rejects duplicate, out-of-order, and overlapping streams", async () => {
-  const f = fixture();
-  await credit(f.waffo, 200);
-  const authorization = await f.usage.authorize("producer_1", auth());
-  assert.deepEqual(await f.billing.balance("account_1"), {
-    accountId: "account_1",
-    available: { currency: "USD", amountMinor: 140 },
-    reserved: { currency: "USD", amountMinor: 60 },
-  });
-  const first = await f.usage.settle(
-    "producer_1",
-    event(authorization.authorizationId),
-  );
-  const duplicate = await f.usage.settle(
-    "producer_1",
-    event(authorization.authorizationId),
-  );
-  assert.equal(first.settlementId, duplicate.settlementId);
-  assert.equal(first.action, "continue");
-  assert.equal(
-    (await f.billing.balance("account_1")).available.amountMinor,
-    140,
-  );
-  assert.equal((await f.billing.balance("account_1")).reserved.amountMinor, 0);
-  await assert.rejects(
-    () =>
-      f.usage.settle(
-        "producer_1",
-        event(authorization.authorizationId, {
-          quantity: 59,
-        }),
-      ),
-    (error) =>
-      error instanceof Error && "code" in error &&
-      error.code === "idempotency_conflict",
-  );
-
-  const next = await f.usage.authorize(
-    "producer_1",
-    auth({ idempotencyKey: "authorize_2" }),
-  );
-  await assert.rejects(
-    () =>
-      f.usage.settle(
-        "producer_1",
-        event(next.authorizationId, {
-          eventId: "event_old",
-          idempotencyKey: "settle_old",
-          sequence: 1,
-          intervalStart: "2026-07-22T10:01:00.000Z",
-          intervalEnd: "2026-07-22T10:02:00.000Z",
-          occurredAt: "2026-07-22T10:02:00.000Z",
-        }),
-      ),
-    (error) =>
-      error instanceof Error && "code" in error &&
-      error.code === "usage_out_of_order",
-  );
-  await assert.rejects(
-    () =>
-      f.usage.settle(
-        "producer_1",
-        event(next.authorizationId, {
-          eventId: "event_overlap",
-          idempotencyKey: "settle_overlap",
-          sequence: 2,
-        }),
-      ),
-    (error) =>
-      error instanceof Error && "code" in error &&
-      error.code === "usage_interval_overlap",
-  );
-});
-
-Deno.test("a usage event exceeding its reservation returns stop_required without a negative balance", async () => {
-  const f = fixture();
-  await credit(f.waffo, 60);
-  const authorization = await f.usage.authorize("producer_1", auth());
-  const result = await f.usage.settle(
-    "producer_1",
-    event(authorization.authorizationId, {
-      quantity: 61,
-      eventId: "event_exhausted",
-      idempotencyKey: "settle_exhausted",
-    }),
-  );
-  assert.equal(result.usageEventId, "event_exhausted");
-  assert.deepEqual(result.charged, { currency: "USD", amountMinor: 0 });
-  assert.equal(result.action, "stop_required");
-  assert.equal(result.status, "rejected");
-  const balance = await f.billing.balance("account_1");
-  assert.equal(balance.available.amountMinor, 0);
-  assert.equal(balance.reserved.amountMinor, 60);
-  await f.usage.release(
-    "producer_1",
-    authorization.authorizationId,
-    "release_exhausted",
-  );
-  assert.equal(
-    (await f.billing.balance("account_1")).available.amountMinor,
-    60,
-  );
-});

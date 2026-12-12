@@ -4,13 +4,21 @@ import type {
   BillingState,
   BillingStore,
 } from "./ledger.ts";
-import type { SharedHostingSubscription } from "./sharedHosting.ts";
+import type { DedicatedV1ServiceRecord } from "./dedicatedRentalV1.ts";
 import {
   XMCL_PLUS_OFFER,
   allowanceSourceKey,
   type XmclPlusAllowanceSource,
   type XmclPlusSubscription,
 } from "./xmclPlus.ts";
+
+interface LegacySharedHostingSubscription {
+  subscriptionId: string;
+  accountId: string;
+  status: string;
+  currentPeriodStartedAt: string;
+  currentPeriodEndsAt: string;
+}
 
 export const AI_USAGE_FORMULA_VERSION = 1;
 
@@ -55,7 +63,7 @@ function activeSources(
   }
   for (
     const subscription of state.sharedHostingSubscriptions.values() as Iterable<
-      SharedHostingSubscription
+      LegacySharedHostingSubscription
     >
   ) {
     if (
@@ -71,6 +79,27 @@ function activeSources(
         turnEgressBytes: 0,
         periodStartedAt: subscription.currentPeriodStartedAt,
         periodEndsAt: subscription.currentPeriodEndsAt,
+      });
+    }
+  }
+  for (
+    const service of state.dedicatedV1Services.values() as Iterable<
+      DedicatedV1ServiceRecord
+    >
+  ) {
+    if (
+      service.accountId === accountId &&
+      service.status === "active" &&
+      Date.parse(service.currentPeriodStartedAt) <= now &&
+      Date.parse(service.currentPeriodEndsAt) > now
+    ) {
+      sources.push({
+        source: "dedicated_rental",
+        referenceId: service.serviceId,
+        aiUnits: XMCL_PLUS_OFFER.aiUnitsPerPeriod,
+        turnEgressBytes: 0,
+        periodStartedAt: service.currentPeriodStartedAt,
+        periodEndsAt: service.currentPeriodEndsAt,
       });
     }
   }

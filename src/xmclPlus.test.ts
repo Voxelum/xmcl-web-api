@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { AllowanceMeter } from "./allowanceMetering.ts";
 import { BillingService } from "./billing.ts";
+import {
+  DEFAULT_DEDICATED_V1_OFFERS,
+  type DedicatedV1ServiceRecord,
+} from "./dedicatedRentalV1.ts";
+import { BillingEntitlementReader } from "./entitlements.ts";
 import { MemoryBillingStore } from "./ledger.ts";
-import { SharedHostingService } from "./sharedHosting.ts";
 import { XMCL_PLUS_OFFER, XmclPlusService } from "./xmclPlus.ts";
 
 function fixture() {
@@ -18,14 +23,14 @@ function fixture() {
     now: () => now,
     createId: (prefix) => `${prefix}_${++sequence}`,
   });
-  const shared = new SharedHostingService(store, {
-    now: () => now,
-    createId: (prefix) => `${prefix}_${++sequence}`,
-  });
+  const metering = new AllowanceMeter(store, () => now);
+  const entitlements = new BillingEntitlementReader(store, () => now);
   return {
+    store,
     billing,
     plus,
-    shared,
+    metering,
+    entitlements,
     setNow(value: string) {
       now = new Date(value);
     },
@@ -93,10 +98,14 @@ Deno.test("active shared hosting adds AI units but never TURN", async () => {
     accountId: "account_1",
     idempotencyKey: "plus",
   });
-  await f.shared.subscribe({
-    accountId: "account_1",
-    planId: "shared-small",
-    idempotencyKey: "server",
+  await f.store.transaction((state) => {
+    state.sharedHostingSubscriptions.set("legacy_sh_1", {
+      subscriptionId: "legacy_sh_1",
+      accountId: "account_1",
+      status: "active",
+      currentPeriodStartedAt: "2026-08-12T00:00:00.000Z",
+      currentPeriodEndsAt: "2026-09-12T00:00:00.000Z",
+    });
   });
   const allowances = await f.plus.allowances("account_1");
   assert.equal(allowances.sources.length, 2);
@@ -113,6 +122,56 @@ Deno.test("active shared hosting adds AI units but never TURN", async () => {
     allowances.sources.find((source) => source.source === "shared_hosting")
       ?.turnEgressBytes,
     0,
+  );
+});
+
+Deno.test("active Dedicated v1 service grants AI allowance (source=dedicated_rental) without Together Home and supports consumption", async () => {
+  const f = fixture();
+  await f.store.transaction((state) => {
+    const rec: DedicatedV1ServiceRecord = {
+      serviceId: "d1svc_1",
+      accountId: "account_dedicated",
+      name: "Together Camp",
+      offer: DEFAULT_DEDICATED_V1_OFFERS[0],
+      status: "active",
+      generation: 1,
+      currentPeriodStartedAt: "2026-08-12T00:00:00.000Z",
+      currentPeriodEndsAt: "2026-09-12T00:00:00.000Z",
+      createdAt: "2026-08-12T00:00:00.000Z",
+      updatedAt: "2026-08-12T00:00:00.000Z",
+    };
+    state.dedicatedV1Services.set("d1svc_1", rec);
+  });
+  const entitlements = await f.entitlements.read("account_dedicated");
+  assert.deepEqual(entitlements, { ai: true, turn: false });
+
+  const allowances = await f.plus.allowances("account_dedicated");
+  assert.equal(allowances.sources.length, 1);
+  assert.equal(allowances.sources[0].source, "dedicated_rental");
+  assert.equal(allowances.sources[0].referenceId, "d1svc_1");
+  assert.equal(allowances.aiUnits.included, XMCL_PLUS_OFFER.aiUnitsPerPeriod);
+  assert.equal(allowances.turnEgressBytes.included, 0);
+
+  const reserved = await f.metering.reserveAi(
+    "account_dedicated",
+    "auth_dedicated_1",
+    1_000,
+  );
+  assert.equal(reserved, true);
+  await f.metering.settleAi(
+    "auth_dedicated_1",
+    "usage_dedicated_1",
+    {
+      promptTokens: 100,
+      cachedPromptTokens: 0,
+      completionTokens: 50,
+    },
+  );
+  const after = await f.plus.allowances("account_dedicated");
+  assert.ok(after.aiUnits.consumed > 0);
+  assert.equal(
+    after.aiUnits.remaining,
+    XMCL_PLUS_OFFER.aiUnitsPerPeriod - after.aiUnits.consumed,
   );
 });
 

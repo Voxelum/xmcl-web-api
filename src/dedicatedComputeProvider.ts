@@ -11,6 +11,7 @@
  * runtime dependencies).
  */
 
+import { AccountError } from "./account.ts";
 import type {
   LightNodeInstance,
   LightNodeOpenApiClient,
@@ -27,6 +28,10 @@ export type DedicatedComputeProviderKind =
   | "hetzner";
 
 export type DedicatedComputeBootstrapMode = "ssh-tofu" | "container-env";
+
+export type DedicatedComputeBillingModel =
+  | "hourly_on_demand"
+  | "monthly_fixed";
 
 export type DedicatedComputeInstanceStatus =
   | "CREATING"
@@ -70,7 +75,19 @@ export interface DedicatedComputeInstance {
 
 export interface DedicatedComputeProvider {
   readonly kind: DedicatedComputeProviderKind;
+  readonly billingModel: DedicatedComputeBillingModel;
   readonly bootstrapMode: DedicatedComputeBootstrapMode;
+  /** Optional provider-specific precomputed instance ID for container-env bootstrap. */
+  resolvePrecomputedInstanceId?(instanceName: string): string;
+  /** Optional provider-specific preflight check before `createInstance` (throws AccountError on misconfiguration). */
+  validateRegionConfigured?(input: {
+    regionCode: string;
+    tier?: "camp" | "lodge" | "village";
+  }): void;
+  /** Optional provider-owned enumeration of all instances across configured regions for orphan sweeping. */
+  listOrphanCandidates?(
+    signal?: AbortSignal,
+  ): Promise<DedicatedComputeInstance[]>;
   createInstance(
     input: DedicatedComputeCreateInput,
     signal?: AbortSignal,
@@ -113,6 +130,11 @@ export interface LightNodeComputeProviderOptions {
   defaultProfile?: DedicatedV1LightNodeRegionProfile;
   /** Optional default zoneCode map keyed by `regionCode` (used when `input.zoneCode` is omitted). */
   defaultZoneByRegion?: Record<string, string>;
+  /** Optional list of configured region/zone pairs for orphan sweeping. */
+  configuredRegionZones?: ReadonlyArray<{
+    regionCode: string;
+    zoneCode: string;
+  }>;
 }
 
 /**
@@ -165,6 +187,7 @@ function toDedicatedComputeInstance(
  */
 export class LightNodeComputeProvider implements DedicatedComputeProvider {
   readonly kind: DedicatedComputeProviderKind = "lightnode";
+  readonly billingModel: DedicatedComputeBillingModel = "monthly_fixed";
   readonly bootstrapMode: DedicatedComputeBootstrapMode = "ssh-tofu";
 
   private readonly client: LightNodeComputeClient;
@@ -174,6 +197,10 @@ export class LightNodeComputeProvider implements DedicatedComputeProvider {
   ];
   private readonly defaultProfile?: DedicatedV1LightNodeRegionProfile;
   private readonly defaultZoneByRegion: Record<string, string>;
+  private readonly configuredRegionZones: ReadonlyArray<{
+    regionCode: string;
+    zoneCode: string;
+  }>;
 
   constructor(options: LightNodeComputeProviderOptions) {
     this.client = options.client;
@@ -181,6 +208,40 @@ export class LightNodeComputeProvider implements DedicatedComputeProvider {
     this.resolveProfileFn = options.resolveProfile;
     this.defaultProfile = options.defaultProfile;
     this.defaultZoneByRegion = options.defaultZoneByRegion ?? {};
+    this.configuredRegionZones = options.configuredRegionZones ?? [];
+  }
+
+  validateRegionConfigured(input: {
+    regionCode: string;
+    tier?: "camp" | "lodge" | "village";
+  }): void {
+    const profile = this.resolveRegionProfile(input.regionCode, input.tier);
+    if (
+      !profile ||
+      profile.enabled === false ||
+      !profile.imageResourceUUID ||
+      !profile.firewallUUID ||
+      !profile.sshKeyUUID
+    ) {
+      throw new AccountError(503, "region_not_configured");
+    }
+  }
+
+  async listOrphanCandidates(
+    signal?: AbortSignal,
+  ): Promise<DedicatedComputeInstance[]> {
+    const zones = this.configuredRegionZones.length > 0
+      ? this.configuredRegionZones
+      : Object.keys(this.regionProfiles).map((regionCode) => ({
+        regionCode,
+        zoneCode: this.defaultZoneByRegion[regionCode] ?? `${regionCode}-a`,
+      }));
+    const results: DedicatedComputeInstance[] = [];
+    for (const { regionCode, zoneCode } of zones) {
+      const list = await this.listInstances(regionCode, zoneCode, signal);
+      results.push(...list);
+    }
+    return results;
   }
 
   private resolveRegionProfile(

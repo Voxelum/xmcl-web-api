@@ -26,8 +26,6 @@ import {
   USER_SESSION_SCOPES,
 } from "./session.ts";
 import { createAccountRoutes } from "./routes/account.ts";
-import { createAiRoutes } from "./routes/ai.ts";
-import { createModpackDeploymentRoutes } from "./routes/modpackDeployments.ts";
 import { createSessionRoutes } from "./routes/session.ts";
 import { createBackupStoragePolicyRoutes } from "./routes/backupStoragePolicy.ts";
 import { createGoogleOAuth } from "./oauth/google.ts";
@@ -448,33 +446,6 @@ Deno.test("browser and launcher sessions receive the user scopes required by AI 
   const expectedScopes = [...USER_SESSION_SCOPES];
   assert.deepEqual(launcherSession.session.scopes, expectedScopes);
   assert.deepEqual(browserSession.scopes, expectedScopes);
-
-  const routes = new Hono<AppEnv>();
-  const resolve = () => Promise.resolve(runtime);
-  routes.route("/", createAiRoutes(resolve, () => ({ models: [] })));
-  routes.route(
-    "/",
-    createModpackDeploymentRoutes(
-      {
-        coordinator: {
-          getImport: async () => ({ importId: "import_scope" }),
-        } as never,
-      },
-      resolve,
-    ),
-  );
-  const headers = {
-    authorization: `Bearer ${browserSession.accessToken}`,
-  };
-  assert.equal(
-    (await routes.request("/v1/ai/models", { headers })).status,
-    200,
-  );
-  assert.equal(
-    (await routes.request("/v1/modpack-imports/import_scope", { headers }))
-      .status,
-    200,
-  );
 });
 
 Deno.test("OAuth transactions reject state mismatch, invalid redirects, and expiry", async () => {

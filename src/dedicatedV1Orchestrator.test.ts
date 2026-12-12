@@ -227,7 +227,7 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
 
   // 5. Outbound Agent enroll
   const enrollRes = await app.request(
-    "/internal/poc/v1/enroll",
+    "/internal/dedicated-v1/enroll",
     {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -246,7 +246,7 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
 
   // Replay rejected
   const replayRes = await app.request(
-    "/internal/poc/v1/enroll",
+    "/internal/dedicated-v1/enroll",
     {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -262,7 +262,7 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
 
   // 6. Agent ready + 10 min gameplay + heartbeat
   const readyRes = await app.request(
-    "/internal/poc/v1/ready",
+    "/internal/dedicated-v1/ready",
     {
       method: "POST",
       headers: {
@@ -294,7 +294,7 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
   assert.equal(stopRes.status, 202);
 
   const hbRes = await app.request(
-    "/internal/poc/v1/heartbeat",
+    "/internal/dedicated-v1/heartbeat",
     {
       method: "POST",
       headers: {
@@ -313,7 +313,7 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
   const worldSha = createHash("sha256").update(worldBytes).digest("hex");
 
   const prepRes = await app.request(
-    "/internal/poc/v1/snapshot/prepare",
+    "/internal/dedicated-v1/snapshot/prepare",
     {
       method: "POST",
       headers: {
@@ -329,7 +329,7 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
 
   // Commit before blob upload fails closed (409)
   const badCommit = await app.request(
-    "/internal/poc/v1/snapshot/commit",
+    "/internal/dedicated-v1/snapshot/commit",
     {
       method: "POST",
       headers: {
@@ -351,7 +351,7 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
   blobs.set(blobKey, worldBytes);
 
   const okCommit = await app.request(
-    "/internal/poc/v1/snapshot/commit",
+    "/internal/dedicated-v1/snapshot/commit",
     {
       method: "POST",
       headers: {

@@ -4,15 +4,11 @@ import { handleAccountError, jsonBody } from "../accountHttp.ts";
 import { getAccountRuntime } from "../accountRuntime.ts";
 import { getConfig } from "../config.ts";
 import {
-  DEFAULT_AZURE_ACI_REGION_MAP,
-} from "../azureAci.ts";
+  createDedicatedRentalRuntime,
+} from "../dedicatedRuntime.ts";
 import {
-  DedicatedRentalV1Service,
-  DEFAULT_DEDICATED_V1_OFFERS,
-  parseDedicatedV1OffersOverride,
-  parseDedicatedV1RegionProfiles,
+  type DedicatedRentalV1Service,
   recommendDedicatedV1Region,
-  resolveDedicatedV1RegionAvailability,
 } from "../dedicatedRentalV1.ts";
 import {
   DedicatedV1Orchestrator,
@@ -162,7 +158,6 @@ export function createDedicatedRentalV1Routes(
   };
 
   app.use("/v1/dedicated-rental/*", requireEnabled);
-  app.use("/internal/poc/v1/*", requireEnabled);
   app.use("/internal/dedicated-v1/*", requireEnabled);
 
   app.use("/v1/dedicated-rental/*", xmclAuth(["account:read"], resolve));
@@ -580,9 +575,8 @@ export function createDedicatedRentalV1Routes(
     return c.json(sweep);
   });
 
-  // Outbound Agent HTTPS endpoints (mounted under both /internal/dedicated-v1/*
-  // and /internal/poc/v1/* for compatibility with the verified xmcl-poc-agent binary).
-  for (const prefix of ["/internal/dedicated-v1", "/internal/poc/v1"]) {
+  // Outbound Agent HTTPS endpoints under /internal/dedicated-v1/*
+  for (const prefix of ["/internal/dedicated-v1"]) {
     app.post(`${prefix}/enroll`, async (c) => {
       const body = await jsonBody(c);
       if (
@@ -722,27 +716,6 @@ function orchestratorFor(
   return new DedicatedV1Orchestrator(service, resolveRuntimeEnv(c), deps);
 }
 
-function parseAzureRegionMap(
-  rawJson?: string,
-): Record<string, string> {
-  const merged: Record<string, string> = { ...DEFAULT_AZURE_ACI_REGION_MAP };
-  const raw = rawJson?.trim();
-  if (!raw) return merged;
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-        if (typeof v === "string" && v.trim()) {
-          merged[k.trim().toLowerCase()] = v.trim().toLowerCase();
-        }
-      }
-    }
-  } catch {
-    // Ignore malformed JSON; fall back to defaults
-  }
-  return merged;
-}
-
 async function serviceFor(
   c: Context<AppEnv>,
   injected?: DedicatedRentalV1Service,
@@ -755,39 +728,8 @@ async function serviceFor(
   }
   const db = await c.get("getDb")();
   const runtimeEnv = resolveRuntimeEnv(c);
-  const overrideOffers = parseDedicatedV1OffersOverride(
-    runtimeEnv.MOT_V1_OFFERS_OVERRIDE_JSON,
-  );
-  const catalogBase = overrideOffers ?? DEFAULT_DEDICATED_V1_OFFERS;
-  const isAzureAci =
-    runtimeEnv.MOT_V1_COMPUTE_PROVIDER?.trim().toLowerCase() === "azure-aci";
-  const offers = isAzureAci
-    ? (() => {
-      const azureRegions = parseAzureRegionMap(
-        runtimeEnv.MOT_V1_AZURE_REGION_MAP_JSON,
-      );
-      return catalogBase.map((offer) => ({
-        ...offer,
-        availabilityStatus: (offer.regionCode.toLowerCase() in azureRegions
-          ? "available"
-          : "coming_soon") as "available" | "coming_soon",
-      }));
-    })()
-    : resolveDedicatedV1RegionAvailability(catalogBase, {
-      regionProfiles: parseDedicatedV1RegionProfiles(
-        runtimeEnv.MOT_V1_LIGHTNODE_REGION_PROFILES_JSON,
-      ),
-      defaultSshKeyUUID: runtimeEnv.MOT_V1_LIGHTNODE_SSH_KEY_UUID,
-      legacyTaipeiProfileConfigured: !!(
-        runtimeEnv.MOT_V1_LIGHTNODE_IMAGE_UUID &&
-        runtimeEnv.MOT_V1_LIGHTNODE_FIREWALL_UUID &&
-        runtimeEnv.MOT_V1_LIGHTNODE_SSH_KEY_UUID
-      ),
-    });
-  const service = new DedicatedRentalV1Service(new MongoBillingStore(db), {
+  const { service } = createDedicatedRentalRuntime(db, runtimeEnv, {
     currency: config.BILLING_CURRENCY ?? "USD",
-    dnsBaseDomain: runtimeEnv.MOT_V1_DNS_BASE_DOMAIN,
-    offers,
   });
   c.set("dedicatedRentalV1", service);
   return service;

@@ -1,10 +1,4 @@
 // deno-lint-ignore-file no-explicit-any
-import { createSharedHostingRuntime } from "../../src/sharedHostingRuntime.ts";
-import { hasSharedNodeRuntimeSettings } from "../../src/productionComposition.ts";
-import { createS3SigV4Presigner } from "../../src/s3SigV4.ts";
-import { runServerControlScheduledSweep } from "../../src/serverControlScheduling.ts";
-import { runSharedHostingBillingScheduledSweep } from "../../src/sharedHostingScheduling.ts";
-import { runSharedNodeScheduledSweep } from "../../src/sharedNodeScheduling.ts";
 import { getTranslationEdgeCache } from "../../src/translationEdgeCache.ts";
 import { runTranslationScheduledSweep } from "../../src/translationScheduling.ts";
 import { resolveTranslationStore } from "../../src/translationStore.ts";
@@ -26,8 +20,7 @@ import {
 import { isRetiredServicePath } from "../../src/realtime.ts";
 import { MongoBillingStore } from "../../src/ledger.ts";
 import { XmclPlusService } from "../../src/xmclPlus.ts";
-import { DedicatedRentalV1Service } from "../../src/dedicatedRentalV1.ts";
-import { DedicatedV1Orchestrator } from "../../src/dedicatedV1Orchestrator.ts";
+import { createDedicatedRentalRuntime } from "../../src/dedicatedRuntime.ts";
 import { runDedicatedV1ScheduledSweep } from "../../src/dedicatedV1Sweeper.ts";
 
 export { AlertCooldownObject } from "../../src/cloudflare/alertCooldown.ts";
@@ -91,13 +84,13 @@ export default {
         try {
           const envError = enforceConfiguredRuntimeEnvironment(env);
           if (envError) {
-            throw new Error(`Invalid runtime environment: ${envError}`);
-          }
-          if (env.SERVER_CONTROL_SCHEDULED_WORK) {
-            await runServerControlScheduledSweep(
-              env.SERVER_CONTROL_SCHEDULED_WORK,
-              new Date(controller.scheduledTime).toISOString(),
-            );
+            console.error({
+              event: "worker.scheduled.invalid_environment",
+              error: envError,
+              scheduledTime: controller.scheduledTime,
+              cron: controller.cron,
+            });
+            return;
           }
           if (
             (env.TRANSLATION_DB || env.AZURE_TRANSLATION_TABLE_URL) &&
@@ -129,7 +122,6 @@ export default {
               });
             }
           }
-          const scheduledAt = new Date(controller.scheduledTime).toISOString();
           if (env.MONGO_CONNECION_STRING) {
             const db = await getCloudflareDb(env);
             const billingStore = new MongoBillingStore(db);
@@ -143,13 +135,10 @@ export default {
             });
             if (env.MOT_V1_ENABLED === "true") {
               try {
-                const dedicatedService = new DedicatedRentalV1Service(
-                  billingStore,
-                  {
+                const { service: dedicatedService, orchestrator: dedicatedOrch } =
+                  createDedicatedRentalRuntime(billingStore, env, {
                     currency: env.BILLING_CURRENCY ?? "USD",
-                    dnsBaseDomain: env.MOT_V1_DNS_BASE_DOMAIN,
-                  },
-                );
+                  });
                 const renewalResult = await dedicatedService.renewDueServices(
                   new Date(controller.scheduledTime),
                 );
@@ -157,10 +146,6 @@ export default {
                   event: "dedicated_v1.monthly_renewal.completed",
                   ...renewalResult,
                 });
-                const dedicatedOrch = new DedicatedV1Orchestrator(
-                  dedicatedService,
-                  env,
-                );
                 const sweepResult = await runDedicatedV1ScheduledSweep(
                   dedicatedService,
                   dedicatedOrch,
@@ -178,44 +163,6 @@ export default {
               }
             }
           }
-          const signer = createS3SigV4Presigner({
-            endpoint: env.XMCL_VULTR_OBJECT_STORAGE_ENDPOINT,
-            region: env.XMCL_VULTR_OBJECT_STORAGE_REGION,
-            bucket: env.XMCL_VULTR_OBJECT_STORAGE_BUCKET,
-            accessKey: env.XMCL_VULTR_OBJECT_STORAGE_ACCESS_KEY,
-            secretKey: env.XMCL_VULTR_OBJECT_STORAGE_SECRET_KEY,
-          });
-          if (
-            hasSharedNodeRuntimeSettings(env, {
-              SHARED_NODE_WORKSPACE_SIGNER: signer,
-            })
-          ) {
-            const runtime = createSharedHostingRuntime(
-              await getCloudflareDb(env),
-              env,
-              signer,
-            );
-            await runSharedHostingBillingScheduledSweep(
-              runtime.billingScheduledWork,
-              scheduledAt,
-            );
-            await runtime.scheduler.processCapacityRequests();
-            await runSharedNodeScheduledSweep(
-              runtime.transport,
-              scheduledAt,
-            );
-          } else if (env.SHARED_HOSTING_BILLING_SCHEDULED_WORK) {
-            await runSharedHostingBillingScheduledSweep(
-              env.SHARED_HOSTING_BILLING_SCHEDULED_WORK,
-              scheduledAt,
-            );
-          } else if (env.SHARED_NODE_SCHEDULED_WORK) {
-            await runSharedNodeScheduledSweep(
-              env.SHARED_NODE_SCHEDULED_WORK,
-              scheduledAt,
-            );
-          }
-          await env.RECONCILIATION_SCHEDULED_WORK?.run?.();
         } catch (error) {
           console.error({
             event: "worker.scheduled.exception",
