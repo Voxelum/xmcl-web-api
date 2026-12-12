@@ -29,6 +29,9 @@ export interface DedicatedV1BlobSigner {
     sha256: string;
     sizeBytes: number;
   }): Promise<boolean>;
+  headObject?(
+    key: string,
+  ): Promise<{ exists: boolean; contentLength?: number }>;
 }
 
 export interface DedicatedV1BlobEnv {

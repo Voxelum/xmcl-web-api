@@ -163,6 +163,35 @@ export class AzureBlobSasSigner {
     };
   }
 
+  async headObject(key: string): Promise<{ exists: boolean; contentLength?: number }> {
+    const signed = await this.presign(key, "GET", 60);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+    try {
+      const response = await this.fetchImpl(signed.url, {
+        method: "HEAD",
+        redirect: "manual",
+        headers: { "x-ms-version": serviceVersion },
+        signal: controller.signal,
+      }).catch(() => undefined);
+      if (!response || response.redirected || response.status !== 200) {
+        return { exists: false };
+      }
+      const rawLength = response.headers.get("content-length");
+      const contentLength = rawLength !== null ? Number(rawLength) : NaN;
+      return {
+        exists: true,
+        ...(Number.isSafeInteger(contentLength) && contentLength >= 0
+          ? { contentLength }
+          : {}),
+      };
+    } catch {
+      return { exists: false };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async verifyExact(input: {
     key: string;
     sha256: string;

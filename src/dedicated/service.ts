@@ -40,8 +40,10 @@ import {
   MAX_PENDING_COMMANDS,
   MAX_RECENT_PRE_READY_FAILURES,
   MAX_WORLD_DOWNLOADS_PER_DAY,
+  MAX_WORLD_UPLOADS_PER_WINDOW,
   PRE_READY_FAILURE_RETENTION_MS,
   WORLD_DOWNLOAD_WINDOW_MS,
+  WORLD_UPLOAD_WINDOW_MS,
   appendConsoleTail,
   pruneRecentIsoTimestamps,
   sanitizeConsoleLine,
@@ -89,6 +91,15 @@ export interface DedicatedV1PendingBundleUpload {
   createdAt: string;
 }
 
+export interface DedicatedV1PendingWorldUpload {
+  uploadId: string;
+  blobKey: string;
+  blobRegion?: string;
+  sha256: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
 export interface DedicatedV1ServiceFundingSummary {
   poolAvailableMinor: number;
   poolReservedMinor: number;
@@ -116,10 +127,13 @@ export interface DedicatedV1ServiceRecord {
   /** Idle auto-stop timeout in minutes (default 20; 0 disables). */
   idleAutoStopMinutes?: number;
   pendingBundleUpload?: DedicatedV1PendingBundleUpload;
+  pendingWorldUpload?: DedicatedV1PendingWorldUpload;
   /** Recent ISO timestamps of pre-ready failed starts (within 24h, capped at 10) for anti-abuse cooldown. */
   recentPreReadyFailures?: string[];
   /** Recent ISO timestamps of world snapshot downloads (within 24h) for egress rate limiting. */
   recentWorldDownloads?: string[];
+  /** Recent ISO timestamps of world archive upload prepares (within 60m) for rate limiting. */
+  recentWorldUploads?: string[];
   /** Bounded unpaid grace debt in minor units (settled on next top-up/start). */
   graceDebtMinor?: number;
   /** Hydrated server-exclusive friend funding pool summary (not persisted on record). */
@@ -1819,6 +1833,170 @@ export class DedicatedRentalV1Service {
       }
       delete service.canonical;
       service.updatedAt = this.now().toISOString();
+      return this.hydrateServiceRecord(service);
+    });
+  }
+
+  /**
+   * Validates metadata, quota, stopped state, and hourly rate limit, then registers
+   * a pending manual world archive upload on the service record.
+   */
+  async prepareServiceWorldUpload(input: {
+    accountId: string;
+    serviceId: string;
+    sha256: string;
+    sizeBytes: number;
+    blobPrefix: string;
+    blobRegion?: string;
+  }): Promise<{
+    uploadId: string;
+    blobKey: string;
+    blobRegion?: string;
+    regionCode: string;
+  }> {
+    if (
+      !/^[a-f0-9]{64}$/i.test(input.sha256) ||
+      !Number.isSafeInteger(input.sizeBytes) ||
+      input.sizeBytes < 1
+    ) {
+      throw new AccountError(422, "invalid_world_upload_metadata");
+    }
+    return await this.store.transaction((state) => {
+      const service = state.dedicatedV1Services.get(input.serviceId);
+      if (!service || service.accountId !== input.accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      if (service.status !== "active") {
+        throw new AccountError(409, "dedicated_service_not_active");
+      }
+      if (service.activeAllocationId) {
+        const current = state.dedicatedV1Allocations.get(
+          service.activeAllocationId,
+        );
+        if (
+          current && current.stage !== "released" && current.stage !== "failed"
+        ) {
+          throw new AccountError(409, "dedicated_world_upload_requires_stopped");
+        }
+      }
+      const maxStorageBytes = service.offer.maxStorageGiB * 1024 * 1024 * 1024;
+      if (input.sizeBytes > maxStorageBytes) {
+        throw new AccountError(422, "world_upload_exceeds_quota");
+      }
+      const nowDate = this.now();
+      const nowMs = nowDate.getTime();
+      const nowIso = nowDate.toISOString();
+      const recent = pruneRecentIsoTimestamps(
+        service.recentWorldUploads,
+        nowMs,
+        WORLD_UPLOAD_WINDOW_MS,
+      );
+      if (recent.length >= MAX_WORLD_UPLOADS_PER_WINDOW) {
+        throw new AccountError(429, "world_upload_rate_limited");
+      }
+      recent.push(nowIso);
+      service.recentWorldUploads = recent;
+
+      const uploadId = this.createId("dwup");
+      const blobKey =
+        `${input.blobPrefix}/services/${service.serviceId}/world-uploads/${uploadId}.tar.gz`;
+      const blobRegion = input.blobRegion?.trim() || undefined;
+      service.pendingWorldUpload = {
+        uploadId,
+        blobKey,
+        ...(blobRegion ? { blobRegion } : {}),
+        sha256: input.sha256.toLowerCase(),
+        sizeBytes: input.sizeBytes,
+        createdAt: nowIso,
+      };
+      service.updatedAt = nowIso;
+      return {
+        uploadId,
+        blobKey,
+        ...(blobRegion ? { blobRegion } : {}),
+        regionCode: service.offer.regionCode,
+      };
+    });
+  }
+
+  /**
+   * Reads and validates the service's pending world upload prior to blob HEAD verification.
+   */
+  async getPendingWorldUploadForCommit(input: {
+    accountId: string;
+    serviceId: string;
+    uploadId: string;
+  }): Promise<DedicatedV1PendingWorldUpload> {
+    return await this.store.read((state) => {
+      const service = state.dedicatedV1Services.get(input.serviceId);
+      if (!service || service.accountId !== input.accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      if (service.status !== "active") {
+        throw new AccountError(409, "dedicated_service_not_active");
+      }
+      if (service.activeAllocationId) {
+        const current = state.dedicatedV1Allocations.get(
+          service.activeAllocationId,
+        );
+        if (
+          current && current.stage !== "released" && current.stage !== "failed"
+        ) {
+          throw new AccountError(409, "dedicated_world_upload_requires_stopped");
+        }
+      }
+      const pending = service.pendingWorldUpload;
+      if (!pending || pending.uploadId !== input.uploadId) {
+        throw new AccountError(404, "world_upload_not_found");
+      }
+      return structuredClone(pending);
+    });
+  }
+
+  /**
+   * Atomically promotes a verified pending world upload to the service's canonical snapshot
+   * and clears `pendingWorldUpload`.
+   */
+  async commitServiceWorldUpload(input: {
+    accountId: string;
+    serviceId: string;
+    uploadId: string;
+  }): Promise<DedicatedV1ServiceRecord> {
+    return await this.store.transaction((state) => {
+      const service = state.dedicatedV1Services.get(input.serviceId);
+      if (!service || service.accountId !== input.accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      if (service.status !== "active") {
+        throw new AccountError(409, "dedicated_service_not_active");
+      }
+      if (service.activeAllocationId) {
+        const current = state.dedicatedV1Allocations.get(
+          service.activeAllocationId,
+        );
+        if (
+          current && current.stage !== "released" && current.stage !== "failed"
+        ) {
+          throw new AccountError(409, "dedicated_world_upload_requires_stopped");
+        }
+      }
+      const pending = service.pendingWorldUpload;
+      if (!pending || pending.uploadId !== input.uploadId) {
+        throw new AccountError(404, "world_upload_not_found");
+      }
+      const nowIso = this.now().toISOString();
+      service.canonical = {
+        revisionId: this.createId("rev"),
+        allocationId: "manual_upload",
+        generation: service.generation,
+        blobKey: pending.blobKey,
+        ...(pending.blobRegion ? { blobRegion: pending.blobRegion } : {}),
+        sha256: pending.sha256,
+        sizeBytes: pending.sizeBytes,
+        committedAt: nowIso,
+      };
+      delete service.pendingWorldUpload;
+      service.updatedAt = nowIso;
       return this.hydrateServiceRecord(service);
     });
   }

@@ -353,6 +353,52 @@ export function createDedicatedRentalV1Routes(
     },
   );
 
+  app.post(
+    "/v1/dedicated-rental/services/:serviceId/world/upload/prepare",
+    async (c) => {
+      const principal = c.get("xmclPrincipal")!;
+      requireAccountWrite(principal.scopes);
+      const body = await jsonBody(c);
+      if (
+        typeof body.sha256 !== "string" ||
+        typeof body.sizeBytes !== "number"
+      ) {
+        throw new AccountError(422, "invalid_world_upload_metadata");
+      }
+      const svc = await serviceFor(c, injected);
+      const orch = orchestratorFor(c, svc, orchestratorDeps);
+      return c.json(
+        await orch.prepareWorldUpload({
+          accountId: principal.accountId,
+          serviceId: c.req.param("serviceId"),
+          sha256: body.sha256,
+          sizeBytes: body.sizeBytes,
+        }),
+      );
+    },
+  );
+
+  app.post(
+    "/v1/dedicated-rental/services/:serviceId/world/upload/commit",
+    async (c) => {
+      const principal = c.get("xmclPrincipal")!;
+      requireAccountWrite(principal.scopes);
+      const body = await jsonBody(c);
+      if (typeof body.uploadId !== "string" || !body.uploadId.trim()) {
+        throw new AccountError(422, "invalid_world_upload_metadata");
+      }
+      const svc = await serviceFor(c, injected);
+      const orch = orchestratorFor(c, svc, orchestratorDeps);
+      return c.json(
+        await orch.commitWorldUpload({
+          accountId: principal.accountId,
+          serviceId: c.req.param("serviceId"),
+          uploadId: body.uploadId.trim(),
+        }),
+      );
+    },
+  );
+
   app.get("/v1/dedicated-rental/services/:serviceId/console", async (c) => {
     const principal = c.get("xmclPrincipal")!;
     const svc = await serviceFor(c, injected);
