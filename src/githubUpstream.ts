@@ -2,6 +2,7 @@ export type GitHubResource =
   | "release_changelog"
   | "releases"
   | "notifications"
+  | "news"
   | "workflow_artifacts"
   | "workflow_runs";
 
