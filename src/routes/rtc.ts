@@ -14,11 +14,6 @@ import {
 import type { AppEnv } from "../types.ts";
 
 const CREDENTIAL_TTL_SECONDS = 24 * 60 * 60;
-const BUILTIN_TURNS = [
-  { ip: "20.239.69.131", realm: "hk" },
-  { ip: "20.199.15.21", realm: "fr" },
-  { ip: "20.215.243.212", realm: "po" },
-] as const;
 const STUNS = [
   "stun.miwifi.com:3478",
   "stun.l.google.com:19302",
@@ -96,18 +91,20 @@ async function getBuiltinTurnCredentials(
   secret: string,
   configuredTurns: ReturnType<typeof parseTurns>,
 ) {
+  if (configuredTurns.length === 0) {
+    return { uris: [], servers: [] };
+  }
   const username = `${
     Math.floor(Date.now() / 1000) + CREDENTIAL_TTL_SECONDS
   }:${accountId}`;
   const password = await hmacSha1Base64(secret, username);
-  const turns = [...BUILTIN_TURNS, ...configuredTurns];
-  const uris = turns.map((turn) => `turn:${turn.ip}`);
+  const uris = configuredTurns.map((turn) => `turn:${turn.ip}`);
   return {
     username,
     password,
     ttl: CREDENTIAL_TTL_SECONDS,
     uris,
-    meta: Object.fromEntries(turns.map((turn) => [turn.ip, turn.realm])),
+    meta: Object.fromEntries(configuredTurns.map((turn) => [turn.ip, turn.realm])),
     servers: uris.map((urls) => ({
       urls,
       username,

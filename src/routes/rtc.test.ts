@@ -135,3 +135,19 @@ Deno.test("exhausted Together allowance returns no TURN credentials", async () =
   assert.deepEqual(body.uris, []);
   assert.deepEqual(body.servers, []);
 });
+
+Deno.test("returns no hardcoded Azure TURN servers when Cloudflare and TURNS are unset", async () => {
+  const response = await app("active", () => {
+    throw new Error("must not call Cloudflare");
+  }, {
+    RTC_SECRET: "rtc-secret",
+  }).request("/v1/rtc/official", {
+    method: "POST",
+    headers: authorization,
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.deepEqual(body.uris, []);
+  assert.deepEqual(body.servers, []);
+  assert.ok(Array.isArray(body.stuns) && body.stuns.length > 0);
+});
