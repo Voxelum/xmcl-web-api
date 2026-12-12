@@ -310,7 +310,21 @@ async function sweepSingleAllocation(
         return true;
       }
     }
+    if (canAdvanceStartup && alloc.stage === "enrolled" && !alloc.ip) {
+      const rec = await orchestrator.reconcileAllocation(alloc.allocationId);
+      if ("ip" in rec && typeof rec.ip === "string" && rec.ip) {
+        result.advancedStartups.push(alloc.allocationId);
+        return true;
+      }
+    }
     return false;
+  }
+
+  if (canAdvanceStartup && alloc.stage === "ready" && !alloc.ip) {
+    const rec = await orchestrator.reconcileAllocation(alloc.allocationId);
+    if ("ip" in rec && typeof rec.ip === "string" && rec.ip) {
+      result.advancedStartups.push(alloc.allocationId);
+    }
   }
 
   const leaseMs = Date.parse(alloc.leaseExpiresAt);

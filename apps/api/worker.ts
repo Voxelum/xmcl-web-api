@@ -145,7 +145,10 @@ export default {
               try {
                 const dedicatedService = new DedicatedRentalV1Service(
                   billingStore,
-                  { currency: env.BILLING_CURRENCY ?? "USD" },
+                  {
+                    currency: env.BILLING_CURRENCY ?? "USD",
+                    dnsBaseDomain: env.MOT_V1_DNS_BASE_DOMAIN,
+                  },
                 );
                 const renewalResult = await dedicatedService.renewDueServices(
                   new Date(controller.scheduledTime),

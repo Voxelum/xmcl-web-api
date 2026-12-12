@@ -801,6 +801,50 @@ export class DedicatedV1Orchestrator {
     };
   }
 
+  /**
+   * Best-effort provider IP lookup + Cloudflare DNS A-record sync for an
+   * allocation that skipped `reconcileAllocation()` (e.g., `container-env`
+   * agents on Azure ACI that self-enroll straight from `creating` to `enrolled`/`ready`).
+   * Never throws: agent enrollment and readiness must not fail on transient ARM/DNS blips.
+   */
+  private async ensureAllocationIpAndDns(allocationId: string): Promise<void> {
+    try {
+      const alloc = await this.service.getAllocationInternal(allocationId);
+      if (!alloc) return;
+      if (alloc.ip) return;
+      if (!(await this.hasProvisioningConfigured())) return;
+      const provider = await this.getComputeProvider(alloc.offer);
+      let found = alloc.instanceId
+        ? await provider.getInstance(alloc.instanceId, alloc.offer.regionCode)
+        : undefined;
+      if (!found) {
+        const instances = await provider.listInstances(
+          alloc.offer.regionCode,
+          alloc.offer.zoneCode,
+        );
+        found = instances.find(
+          (i) =>
+            (alloc.instanceId && i.id === alloc.instanceId) ||
+            i.name === alloc.instanceName,
+        );
+      }
+      if (!found?.address) return;
+      await this.service.recordReconciledProviderState({
+        allocationId: alloc.allocationId,
+        providerFound: true,
+        instanceId: found.id,
+        status: found.status,
+        ip: found.address,
+      });
+      await this.syncDnsUpsertForService(alloc.serviceId, found.address);
+    } catch (err) {
+      console.warn(
+        `[dedicated-v1] best-effort IP/DNS sync failed for ${allocationId}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
   /** Outbound Agent enroll: returns agentToken, server.jar info, optional modpack spec, and optional restore SAS URL. */
   async enrollAgent(input: {
     allocationId: string;
@@ -808,6 +852,7 @@ export class DedicatedV1Orchestrator {
     enrollmentToken: string;
   }) {
     const enrolled = await this.service.enrollAgent(input);
+    await this.ensureAllocationIpAndDns(input.allocationId);
     let restoreUrl = "";
     let restoreSha256 = "";
     let signer:
@@ -898,6 +943,13 @@ export class DedicatedV1Orchestrator {
         leaseExpiresAt: enrolled.leaseExpiresAtMs,
       };
     }
+
+  /** Outbound Agent ready: marks allocation ready and backfills IP + DNS if missed during startup. */
+  async markAgentReady(agentToken: string): Promise<{ allocationId: string }> {
+    const res = await this.service.markAgentReady(agentToken);
+    await this.ensureAllocationIpAndDns(res.allocationId);
+    return res;
+  }
 
   /** Issues a short-lived read-only Azure Blob SAS URL for downloading the service's canonical world snapshot. */
   async getWorldDownloadUrl(input: {

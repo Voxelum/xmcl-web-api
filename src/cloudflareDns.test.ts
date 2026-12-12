@@ -133,3 +133,29 @@ Deno.test("CloudflareDnsClient throws on Cloudflare API failure", async () => {
     /Authentication error/,
   );
 });
+
+Deno.test("CloudflareDnsClient invokes fetchImpl without binding `this` to the client instance", async () => {
+  const seenThis: unknown[] = [];
+  const strictFetch = function (this: unknown) {
+    seenThis.push(this);
+    if (this !== undefined && this !== globalThis) {
+      throw new TypeError("Illegal invocation: incorrect `this` reference");
+    }
+    return Promise.resolve(
+      new Response(JSON.stringify({ success: true, result: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+  } as unknown as typeof fetch;
+
+  const client = new CloudflareDnsClient({
+    apiToken: "tok",
+    zoneId: "zone-123",
+    fetchImpl: strictFetch,
+  });
+
+  await client.upsertARecord("bind-test.play-staging.xmcl.app", "1.2.3.4");
+  assert.equal(seenThis.length, 2);
+});
+

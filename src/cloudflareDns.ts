@@ -36,7 +36,8 @@ export class CloudflareDnsClient implements DedicatedV1DnsProvider {
   constructor(options: CloudflareDnsClientOptions) {
     this.apiToken = options.apiToken;
     this.zoneId = options.zoneId;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = options.fetchImpl ??
+      ((input, init) => globalThis.fetch(input, init));
     const base = (options.apiBaseUrl ?? DEFAULT_CLOUDFLARE_API_BASE).replace(
       /\/+$/,
       "",
@@ -55,7 +56,8 @@ export class CloudflareDnsClient implements DedicatedV1DnsProvider {
     url: string,
     init: RequestInit,
   ): Promise<CloudflareApiResponse<T>> {
-    const res = await this.fetchImpl(url, {
+    const fetchFn = this.fetchImpl;
+    const res = await fetchFn(url, {
       ...init,
       headers: {
         ...this.headers(),

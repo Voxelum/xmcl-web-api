@@ -600,7 +600,8 @@ export function createDedicatedRentalV1Routes(
     app.post(`${prefix}/ready`, async (c) => {
       const token = readAgentBearer(c);
       const svc = await serviceFor(c, injected);
-      await svc.markAgentReady(token);
+      const orch = orchestratorFor(c, svc, orchestratorDeps);
+      await orch.markAgentReady(token);
       return c.json({ ok: true });
     });
 

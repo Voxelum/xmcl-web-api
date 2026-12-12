@@ -377,3 +377,119 @@ Deno.test("DedicatedV1 Azure ACI container-env end-to-end lifecycle & orphan swe
   assertEquals(groups.has("xmcl-d1-orphan-999"), false);
   assertEquals(groups.has("unrelated-service-1"), true);
 });
+
+Deno.test("Azure ACI self-enrollment without prior reconcile backfills IP and upserts DNS on enroll/ready and sweeper", async () => {
+  const store = new MemoryBillingStore();
+  let nowMs = Date.parse("2026-08-02T00:00:00.000Z");
+  const now = () => new Date(nowMs);
+  const billing = new BillingService(store, {
+    currency: "USD",
+    rates: [],
+    now,
+  });
+  await billing.applyAdminOperation({
+    operationId: "topup_fast_1",
+    action: "balance_adjust",
+    accountId: "acct_aci_fast",
+    amountMinor: 5000,
+    reason: "test",
+  });
+
+  const service = new DedicatedRentalV1Service(store, {
+    currency: "USD",
+    dnsBaseDomain: "play-staging.xmcl.app",
+    now,
+  });
+  const sub = await service.createService({
+    accountId: "acct_aci_fast",
+    offerId: "together-camp-tpe",
+    offerVersion: 1,
+    name: "Fast Enroll",
+    subdomain: "fast-aci",
+    idempotencyKey: "sub_fast_1",
+  });
+
+  const groups = new Map<string, FakeAciGroup>();
+  const mockFetch = createMockAzureArmFetch(groups);
+  const dnsEvents: string[] = [];
+  const dns: DedicatedV1DnsProvider = {
+    upsertARecord: async (hostname, ip) => {
+      dnsEvents.push(`upsert:${hostname}=${ip}`);
+    },
+    deleteARecord: async (hostname) => {
+      dnsEvents.push(`delete:${hostname}`);
+    },
+  };
+
+  const env: DedicatedV1RuntimeEnv = {
+    MOT_V1_ENABLED: "true",
+    MOT_V1_COMPUTE_PROVIDER: "azure-aci",
+    MOT_V1_AZURE_SUBSCRIPTION_ID: "sub-1",
+    MOT_V1_AZURE_RESOURCE_GROUP: "rg-1",
+    MOT_V1_AZURE_ACCESS_TOKEN: "static-arm-token",
+    MOT_V1_AZURE_CONTAINER_IMAGE: "ghcr.io/voxelum/xmcl-dedicated-agent:latest",
+    MOT_V1_CONTROL_PLANE_URL: "https://api-staging.xmcl.app",
+  };
+  const deps: DedicatedV1RuntimeDeps = {
+    fetchImpl: mockFetch,
+    dns,
+    now,
+    blob: {
+      presign: async (key, method) => ({
+        url: `https://blob.example/${key}?m=${method}`,
+      }),
+      verifyExact: async () => true,
+    },
+  };
+  const orch = new DedicatedV1Orchestrator(service, env, deps);
+
+  // Start + provision (ARM PUT returns no IP initially)
+  const alloc = await service.startService({
+    accountId: "acct_aci_fast",
+    serviceId: sub.serviceId,
+    idempotencyKey: "start_fast_1",
+  });
+  const receipt = await orch.provisionAllocation(
+    alloc.allocationId,
+    "https://api-staging.xmcl.app",
+  );
+  const group = groups.get(receipt.instanceId)!;
+  const injected = JSON.parse(group.secureEnv.XMCL_AGENT_CONFIG_JSON) as {
+    allocationId: string;
+    instanceId: string;
+    enrollmentToken: string;
+  };
+  assertEquals(dnsEvents, []);
+
+  // Container gets public IP and agent enrolls immediately WITHOUT reconcileAllocation()
+  group.provisioningState = "Succeeded";
+  group.instanceViewState = "Running";
+  group.ip = "167.105.86.178";
+
+  const enrolled = await orch.enrollAgent({
+    allocationId: injected.allocationId,
+    instanceId: injected.instanceId,
+    enrollmentToken: injected.enrollmentToken,
+  });
+  const afterEnroll = await service.getAllocationInternal(alloc.allocationId);
+  assertEquals(afterEnroll?.stage, "enrolled");
+  assertEquals(afterEnroll?.ip, "167.105.86.178");
+  assertEquals(dnsEvents, ["upsert:fast-aci.play-staging.xmcl.app=167.105.86.178"]);
+
+  // markAgentReady when IP is already populated should not emit duplicate DNS upsert
+  await orch.markAgentReady(enrolled.agentToken);
+  assertEquals(dnsEvents, ["upsert:fast-aci.play-staging.xmcl.app=167.105.86.178"]);
+
+  // Sweeper self-healing check: if IP was somehow still missing on ready, sweeper reconciles & upserts DNS
+  await store.transaction((s) => {
+    const a = s.dedicatedV1Allocations.get(alloc.allocationId)!;
+    delete a.ip;
+  });
+  await runDedicatedV1ScheduledSweep(service, orch, env, deps, { now });
+  const afterSweep = await service.getAllocationInternal(alloc.allocationId);
+  assertEquals(afterSweep?.ip, "167.105.86.178");
+  assertEquals(dnsEvents, [
+    "upsert:fast-aci.play-staging.xmcl.app=167.105.86.178",
+    "upsert:fast-aci.play-staging.xmcl.app=167.105.86.178",
+  ]);
+});
