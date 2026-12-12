@@ -126,6 +126,8 @@ export interface DedicatedV1CanonicalSnapshot {
   allocationId: string;
   generation: number;
   blobKey: string;
+  /** Logical storage region code (e.g. `"cn-taiwan-2"`). Undefined = legacy default Blob account. */
+  blobRegion?: string;
   sha256: string;
   sizeBytes: number;
   committedAt: string;
@@ -134,6 +136,7 @@ export interface DedicatedV1CanonicalSnapshot {
 export interface DedicatedV1PendingBundleUpload {
   bundleId: string;
   blobKey: string;
+  blobRegion?: string;
   sha256: string;
   sizeBytes: number;
   createdAt: string;
@@ -185,6 +188,7 @@ export interface DedicatedV1Usage {
 export interface DedicatedV1PendingUpload {
   revisionId: string;
   blobKey: string;
+  blobRegion?: string;
   sha256: string;
   sizeBytes: number;
   createdAt: string;
@@ -1775,7 +1779,13 @@ export class DedicatedRentalV1Service {
     sha256: string;
     sizeBytes: number;
     blobPrefix: string;
-  }): Promise<{ bundleId: string; blobKey: string }> {
+    blobRegion?: string;
+  }): Promise<{
+    bundleId: string;
+    blobKey: string;
+    blobRegion?: string;
+    regionCode: string;
+  }> {
     if (
       !/^[a-f0-9]{64}$/i.test(input.sha256) ||
       !Number.isSafeInteger(input.sizeBytes) ||
@@ -1802,15 +1812,22 @@ export class DedicatedRentalV1Service {
       const bundleId = this.createId("dbnd");
       const blobKey =
         `${input.blobPrefix}/bundles/${service.serviceId}/${bundleId}.zip`;
+      const blobRegion = input.blobRegion?.trim() || undefined;
       service.pendingBundleUpload = {
         bundleId,
         blobKey,
+        ...(blobRegion ? { blobRegion } : {}),
         sha256: input.sha256.toLowerCase(),
         sizeBytes: input.sizeBytes,
         createdAt: nowIso,
       };
       service.updatedAt = nowIso;
-      return { bundleId, blobKey };
+      return {
+        bundleId,
+        blobKey,
+        ...(blobRegion ? { blobRegion } : {}),
+        regionCode: service.offer.regionCode,
+      };
     });
   }
 
@@ -2309,9 +2326,12 @@ export class DedicatedRentalV1Service {
     sha256: string;
     sizeBytes: number;
     blobPrefix: string;
+    resolveBlobRegion?: (regionCode: string) => string | undefined;
   }): Promise<{
     revisionId: string;
     blobKey: string;
+    blobRegion?: string;
+    regionCode: string;
     allocationId: string;
     serviceId: string;
   }> {
@@ -2332,9 +2352,13 @@ export class DedicatedRentalV1Service {
       const revisionId = this.createId(`rev_g${alloc.generation}`);
       const blobKey =
         `${input.blobPrefix}/worlds/${alloc.serviceId}/${revisionId}.tar.gz`;
+      const blobRegion = input.resolveBlobRegion
+        ? input.resolveBlobRegion(alloc.offer.regionCode)?.trim() || undefined
+        : undefined;
       alloc.pendingUpload = {
         revisionId,
         blobKey,
+        ...(blobRegion ? { blobRegion } : {}),
         sha256: input.sha256,
         sizeBytes: input.sizeBytes,
         createdAt: nowIso,
@@ -2343,6 +2367,8 @@ export class DedicatedRentalV1Service {
       return {
         revisionId,
         blobKey,
+        ...(blobRegion ? { blobRegion } : {}),
+        regionCode: alloc.offer.regionCode,
         allocationId: alloc.allocationId,
         serviceId: alloc.serviceId,
       };
@@ -2361,6 +2387,7 @@ export class DedicatedRentalV1Service {
     sizeBytes: number;
     verifyBlobExact: (target: {
       key: string;
+      blobRegion?: string;
       sha256: string;
       sizeBytes: number;
     }) => Promise<boolean>;
@@ -2392,6 +2419,9 @@ export class DedicatedRentalV1Service {
     // 2. Streaming SHA-256 verification of Azure Blob bytes BEFORE committing canonical pointer
     const verified = await input.verifyBlobExact({
       key: preflight.pending.blobKey,
+      ...(preflight.pending.blobRegion
+        ? { blobRegion: preflight.pending.blobRegion }
+        : {}),
       sha256: preflight.pending.sha256,
       sizeBytes: preflight.pending.sizeBytes,
     });
@@ -2420,6 +2450,7 @@ export class DedicatedRentalV1Service {
         allocationId: alloc.allocationId,
         generation: alloc.generation,
         blobKey: pending.blobKey,
+        ...(pending.blobRegion ? { blobRegion: pending.blobRegion } : {}),
         sha256: pending.sha256,
         sizeBytes: pending.sizeBytes,
         committedAt: nowIso,

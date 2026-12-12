@@ -66,6 +66,10 @@ export interface DedicatedV1RuntimeEnv {
   XMCL_AZURE_BLOB_CONTAINER?: string;
   XMCL_AZURE_STORAGE_ACCOUNT_NAME?: string;
   XMCL_AZURE_STORAGE_ACCOUNT_KEY?: SecretValue;
+  /** Optional JSON map of logical regionCode -> `{ accountName, endpoint, container }` for same-region Blob storage. */
+  MOT_V1_AZURE_BLOB_REGIONS_JSON?: string;
+  /** Optional JSON secret map of logical regionCode -> Azure Storage Account key. */
+  MOT_V1_AZURE_BLOB_REGION_KEYS_JSON?: SecretValue;
   MOT_V1_BLOB_PREFIX?: string;
   MOT_V1_SSH_PRIVATE_KEY?: SecretValue;
   MOT_V1_SSH_PRIVATE_KEY_B64?: SecretValue;
@@ -109,6 +113,8 @@ export interface DedicatedV1RuntimeDeps {
       sizeBytes: number;
     }): Promise<boolean>;
   };
+  /** Optional region-aware Blob signer factory for tests. */
+  blobForRegion?: (region?: string) => DedicatedV1RuntimeDeps["blob"];
   sshBootstrap?: (
     opts: DedicatedV1SshBootstrapOptions,
   ) => Promise<{ fingerprint: string; stdout: string }>;
@@ -317,8 +323,113 @@ export class DedicatedV1Orchestrator {
     });
   }
 
-  private async getBlobSigner() {
+  private parseBlobRegions(): Record<
+    string,
+    { accountName: string; endpoint: string; container: string }
+  > {
+    const raw = this.env.MOT_V1_AZURE_BLOB_REGIONS_JSON?.trim();
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return {};
+      }
+      const out: Record<
+        string,
+        { accountName: string; endpoint: string; container: string }
+      > = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+        const rec = v as Record<string, unknown>;
+        const accountName = typeof rec.accountName === "string"
+          ? rec.accountName.trim()
+          : "";
+        const container = typeof rec.container === "string"
+          ? rec.container.trim()
+          : "";
+        const endpoint = typeof rec.endpoint === "string" && rec.endpoint.trim()
+          ? rec.endpoint.trim()
+          : accountName
+          ? `https://${accountName}.blob.core.windows.net`
+          : "";
+        if (k.trim() && accountName && container && endpoint) {
+          out[k.trim().toLowerCase()] = { accountName, endpoint, container };
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  private async parseBlobRegionKeys(): Promise<Record<string, string>> {
+    const raw = await readDedicatedSecret(
+      this.env.MOT_V1_AZURE_BLOB_REGION_KEYS_JSON,
+    );
+    if (!raw?.trim()) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return {};
+      }
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === "string" && v.trim() && k.trim()) {
+          out[k.trim().toLowerCase()] = v.trim();
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * Returns the configured logical storage region key if a dedicated regional
+   * Blob account is configured for `regionCode`, otherwise `undefined` (legacy default account).
+   */
+  resolveConfiguredBlobRegion(regionCode?: string): string | undefined {
+    const normalized = regionCode?.trim().toLowerCase();
+    if (!normalized) return undefined;
+    const regions = this.parseBlobRegions();
+    return regions[normalized] ? normalized : undefined;
+  }
+
+  private async getBlobSigner(regionCode?: string) {
+    const normalizedRegion = regionCode?.trim().toLowerCase() || undefined;
+    if (this.deps.blobForRegion) {
+      const injected = this.deps.blobForRegion(normalizedRegion);
+      if (injected) return injected;
+    }
     if (this.deps.blob) return this.deps.blob;
+
+    if (normalizedRegion) {
+      const regionConfig = this.parseBlobRegions()[normalizedRegion];
+      if (regionConfig) {
+        const regionKeys = await this.parseBlobRegionKeys();
+        const accountKey = regionKeys[normalizedRegion];
+        if (!accountKey) {
+          throw new AccountError(
+            503,
+            `azure_blob_region_key_not_configured:${normalizedRegion}`,
+          );
+        }
+        const signer = createAzureBlobSasSigner({
+          endpoint: regionConfig.endpoint,
+          container: regionConfig.container,
+          accountName: regionConfig.accountName,
+          accountKey,
+        });
+        if (!signer) {
+          throw new AccountError(
+            503,
+            `azure_blob_region_invalid:${normalizedRegion}`,
+          );
+        }
+        return signer;
+      }
+    }
+
     const accountKey = await readDedicatedSecret(
       this.env.XMCL_AZURE_STORAGE_ACCOUNT_KEY,
     );
@@ -855,12 +966,11 @@ export class DedicatedV1Orchestrator {
     await this.ensureAllocationIpAndDns(input.allocationId);
     let restoreUrl = "";
     let restoreSha256 = "";
-    let signer:
-      | Awaited<ReturnType<DedicatedV1Orchestrator["getBlobSigner"]>>
-      | undefined;
     if (enrolled.canonical) {
-      signer = await this.getBlobSigner();
-      const signed = await signer.presign(
+      const canonicalSigner = await this.getBlobSigner(
+        enrolled.canonical.blobRegion,
+      );
+      const signed = await canonicalSigner.presign(
         enrolled.canonical.blobKey,
         "GET",
         900,
@@ -892,8 +1002,10 @@ export class DedicatedV1Orchestrator {
     if (enrolled.modpack) {
       let bundleUrl: string | undefined;
       if (enrolled.modpack.bundleBlobKey) {
-        signer ??= await this.getBlobSigner();
-        const signed = await signer.presign(
+        const bundleSigner = await this.getBlobSigner(
+          enrolled.modpack.bundleBlobRegion,
+        );
+        const signed = await bundleSigner.presign(
           enrolled.modpack.bundleBlobKey,
           "GET",
           900,
@@ -965,7 +1077,7 @@ export class DedicatedV1Orchestrator {
       throw new AccountError(404, "dedicated_world_snapshot_not_found");
     }
     const ttl = input.expiresInSeconds ?? 900;
-    const signer = await this.getBlobSigner();
+    const signer = await this.getBlobSigner(service.canonical.blobRegion);
     const signed = await signer.presign(service.canonical.blobKey, "GET", ttl);
     const expiresAt = new Date(this.now().getTime() + ttl * 1000).toISOString();
     return {
@@ -1023,11 +1135,19 @@ export class DedicatedV1Orchestrator {
     sha256: string;
     sizeBytes: number;
   }) {
+    const { service } = await this.service.getService(
+      input.accountId,
+      input.serviceId,
+    );
+    const blobRegion = this.resolveConfiguredBlobRegion(
+      service.offer.regionCode,
+    );
     const prepared = await this.service.prepareServiceBundleUpload({
       ...input,
       blobPrefix: this.blobPrefix(),
+      ...(blobRegion ? { blobRegion } : {}),
     });
-    const signer = await this.getBlobSigner();
+    const signer = await this.getBlobSigner(prepared.blobRegion);
     const signed = await signer.presign(prepared.blobKey, "PUT", 900);
     return {
       bundleId: prepared.bundleId,
@@ -1075,6 +1195,7 @@ export class DedicatedV1Orchestrator {
     );
 
     let bundleBlobKey: string | undefined;
+    let bundleBlobRegion: string | undefined;
     let bundleSha256: string | undefined;
     let bundleSizeBytes: number | undefined;
     if (input.bundleId) {
@@ -1085,7 +1206,7 @@ export class DedicatedV1Orchestrator {
       if (!pending || pending.bundleId !== input.bundleId) {
         throw new AccountError(409, "bundle_upload_not_found");
       }
-      const signer = await this.getBlobSigner();
+      const signer = await this.getBlobSigner(pending.blobRegion);
       const verified = await signer.verifyExact({
         key: pending.blobKey,
         sha256: pending.sha256,
@@ -1095,6 +1216,7 @@ export class DedicatedV1Orchestrator {
         throw new AccountError(409, "bundle_blob_verification_failed");
       }
       bundleBlobKey = pending.blobKey;
+      bundleBlobRegion = pending.blobRegion;
       bundleSha256 = pending.sha256;
       bundleSizeBytes = pending.sizeBytes;
     }
@@ -1103,7 +1225,12 @@ export class DedicatedV1Orchestrator {
       minecraftVersion: input.minecraftVersion.trim(),
       loader,
       ...(bundleBlobKey
-        ? { bundleBlobKey, bundleSha256, bundleSizeBytes }
+        ? {
+          bundleBlobKey,
+          ...(bundleBlobRegion ? { bundleBlobRegion } : {}),
+          bundleSha256,
+          bundleSizeBytes,
+        }
         : {}),
       remoteMods,
       ...(typeof input.onlineMode === "boolean"
@@ -1141,8 +1268,10 @@ export class DedicatedV1Orchestrator {
     const prepared = await this.service.prepareAgentSnapshot({
       ...input,
       blobPrefix: this.blobPrefix(),
+      resolveBlobRegion: (regionCode) =>
+        this.resolveConfiguredBlobRegion(regionCode),
     });
-    const signer = await this.getBlobSigner();
+    const signer = await this.getBlobSigner(prepared.blobRegion);
     const signed = await signer.presign(prepared.blobKey, "PUT", 900);
     return {
       revisionId: prepared.revisionId,
@@ -1157,10 +1286,16 @@ export class DedicatedV1Orchestrator {
     sha256: string;
     sizeBytes: number;
   }) {
-    const signer = await this.getBlobSigner();
     return await this.service.commitAgentSnapshot({
       ...input,
-      verifyBlobExact: (target) => signer.verifyExact(target),
+      verifyBlobExact: async (target) => {
+        const signer = await this.getBlobSigner(target.blobRegion);
+        return await signer.verifyExact({
+          key: target.key,
+          sha256: target.sha256,
+          sizeBytes: target.sizeBytes,
+        });
+      },
     });
   }
 }

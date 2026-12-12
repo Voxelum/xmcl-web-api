@@ -493,3 +493,178 @@ Deno.test("Azure ACI self-enrollment without prior reconcile backfills IP and up
     "upsert:fast-aci.play-staging.xmcl.app=167.105.86.178",
   ]);
 });
+
+Deno.test("Per-region Azure Blob routing writes new snapshots/bundles to regional account while reading legacy snapshots from default account", async () => {
+  const store = new MemoryBillingStore();
+  let nowMs = Date.parse("2026-08-03T00:00:00.000Z");
+  const now = () => new Date(nowMs);
+  const billing = new BillingService(store, {
+    currency: "USD",
+    rates: [],
+    now,
+  });
+  await billing.applyAdminOperation({
+    operationId: "topup_blob_region_1",
+    action: "balance_adjust",
+    accountId: "acct_blob_region",
+    amountMinor: 10_000,
+    reason: "test",
+  });
+  const service = new DedicatedRentalV1Service(store, {
+    currency: "USD",
+    dnsBaseDomain: "play-staging.xmcl.app",
+    now,
+  });
+
+  // Service in cn-taiwan-2 (has dedicated regional Blob configured)
+  const twSvc = await service.createService({
+    accountId: "acct_blob_region",
+    offerId: "together-camp-tpe",
+    offerVersion: 1,
+    name: "TW World",
+    idempotencyKey: "sub_tw_blob",
+  });
+
+  // Seed a legacy canonical snapshot without blobRegion (must still read from default account!)
+  await store.transaction((s) => {
+    const rec = s.dedicatedV1Services.get(twSvc.serviceId)!;
+    rec.canonical = {
+      revisionId: "rev_g1_legacy",
+      allocationId: "dalloc_legacy",
+      generation: 1,
+      blobKey: "mot-v1-staging/worlds/legacy/rev_g1_legacy.tar.gz",
+      sha256: "b".repeat(64),
+      sizeBytes: 1024,
+      committedAt: now().toISOString(),
+    };
+  });
+
+  const dummyDefaultKey = btoa("default-secret-key-bytes-1234567890");
+  const dummyTwKey = btoa("taiwan-secret-key-bytes-0987654321");
+  const groups = new Map<string, FakeAciGroup>();
+  const mockFetch = createMockAzureArmFetch(groups);
+
+  const verifiedRegions: Array<string | undefined> = [];
+  const env: DedicatedV1RuntimeEnv = {
+    MOT_V1_ENABLED: "true",
+    MOT_V1_COMPUTE_PROVIDER: "azure-aci",
+    MOT_V1_AZURE_SUBSCRIPTION_ID: "sub-1",
+    MOT_V1_AZURE_RESOURCE_GROUP: "rg-1",
+    MOT_V1_AZURE_ACCESS_TOKEN: "static-arm-token",
+    MOT_V1_AZURE_CONTAINER_IMAGE: "ghcr.io/voxelum/xmcl-dedicated-agent:latest",
+    MOT_V1_CONTROL_PLANE_URL: "https://api-staging.xmcl.app",
+    XMCL_AZURE_BLOB_ENDPOINT: "https://xmclcampstaging.blob.core.windows.net",
+    XMCL_AZURE_BLOB_CONTAINER: "camp-staging",
+    XMCL_AZURE_STORAGE_ACCOUNT_NAME: "xmclcampstaging",
+    XMCL_AZURE_STORAGE_ACCOUNT_KEY: dummyDefaultKey,
+    MOT_V1_AZURE_BLOB_REGIONS_JSON: JSON.stringify({
+      "cn-taiwan-2": {
+        accountName: "xmclcampstagingtw",
+        endpoint: "https://xmclcampstagingtw.blob.core.windows.net",
+        container: "camp-staging",
+      },
+    }),
+    MOT_V1_AZURE_BLOB_REGION_KEYS_JSON: JSON.stringify({
+      "cn-taiwan-2": dummyTwKey,
+    }),
+  };
+
+  // Real SAS signing check (no injected blob mock) for legacy GET vs regional PUT
+  const orchRealSas = new DedicatedV1Orchestrator(service, env, {
+    fetchImpl: mockFetch,
+    now,
+  });
+
+  // 1. Legacy world download uses default account (xmclcampstaging)
+  const legacyDl = await orchRealSas.getWorldDownloadUrl({
+    accountId: "acct_blob_region",
+    serviceId: twSvc.serviceId,
+  });
+  assertEquals(
+    new URL(legacyDl.url).hostname,
+    "xmclcampstaging.blob.core.windows.net",
+  );
+
+  // 2. New lean bundle upload for cn-taiwan-2 routes to xmclcampstagingtw
+  const bundlePrep = await orchRealSas.prepareLeanBundleUpload({
+    accountId: "acct_blob_region",
+    serviceId: twSvc.serviceId,
+    sha256: "c".repeat(64),
+    sizeBytes: 2048,
+  });
+  assertEquals(
+    new URL(bundlePrep.uploadUrl).hostname,
+    "xmclcampstagingtw.blob.core.windows.net",
+  );
+
+  // 3. Start + enroll reads legacy restoreUrl from default account, then prepareSnapshot writes to xmclcampstagingtw
+  const alloc = await service.startService({
+    accountId: "acct_blob_region",
+    serviceId: twSvc.serviceId,
+    idempotencyKey: "start_tw_blob_1",
+  });
+  const receipt = await orchRealSas.provisionAllocation(
+    alloc.allocationId,
+    "https://api-staging.xmcl.app",
+  );
+  const group = groups.get(receipt.instanceId)!;
+  const injected = JSON.parse(group.secureEnv.XMCL_AGENT_CONFIG_JSON) as {
+    allocationId: string;
+    instanceId: string;
+    enrollmentToken: string;
+  };
+  const enrolled = await orchRealSas.enrollAgent({
+    allocationId: injected.allocationId,
+    instanceId: injected.instanceId,
+    enrollmentToken: injected.enrollmentToken,
+  });
+  assertEquals(
+    new URL(enrolled.restoreUrl).hostname,
+    "xmclcampstaging.blob.core.windows.net",
+  );
+
+  const snapPrep = await orchRealSas.prepareAgentSnapshot({
+    agentToken: enrolled.agentToken,
+    sha256: "d".repeat(64),
+    sizeBytes: 4096,
+  });
+  assertEquals(
+    new URL(snapPrep.uploadUrl).hostname,
+    "xmclcampstagingtw.blob.core.windows.net",
+  );
+
+  // 4. Commit verifies against regional account and stamps canonical.blobRegion = "cn-taiwan-2"
+  const orchVerify = new DedicatedV1Orchestrator(service, env, {
+    fetchImpl: mockFetch,
+    now,
+    blobForRegion: (region) => ({
+      presign: async (key) => ({
+        url: `https://${region ?? "default"}.blob.example/${key}`,
+      }),
+      verifyExact: async () => {
+        verifiedRegions.push(region);
+        return true;
+      },
+    }),
+  });
+  await orchVerify.commitAgentSnapshot({
+    agentToken: enrolled.agentToken,
+    revisionId: snapPrep.revisionId,
+    sha256: "d".repeat(64),
+    sizeBytes: 4096,
+  });
+  assertEquals(verifiedRegions, ["cn-taiwan-2"]);
+
+  const afterCommit = await service.getServiceInternal(twSvc.serviceId);
+  assertEquals(afterCommit?.canonical?.blobRegion, "cn-taiwan-2");
+
+  // 5. Subsequent world download now routes to xmclcampstagingtw!
+  const regionalDl = await orchRealSas.getWorldDownloadUrl({
+    accountId: "acct_blob_region",
+    serviceId: twSvc.serviceId,
+  });
+  assertEquals(
+    new URL(regionalDl.url).hostname,
+    "xmclcampstagingtw.blob.core.windows.net",
+  );
+});

@@ -100,6 +100,12 @@ function resolveRuntimeEnv(c: Context<AppEnv>): DedicatedV1RuntimeEnv {
       cfg.XMCL_AZURE_STORAGE_ACCOUNT_KEY) as DedicatedV1RuntimeEnv[
         "XMCL_AZURE_STORAGE_ACCOUNT_KEY"
       ],
+    MOT_V1_AZURE_BLOB_REGIONS_JSON: pick("MOT_V1_AZURE_BLOB_REGIONS_JSON"),
+    MOT_V1_AZURE_BLOB_REGION_KEYS_JSON: (rawEnv
+      .MOT_V1_AZURE_BLOB_REGION_KEYS_JSON ??
+      cfg.MOT_V1_AZURE_BLOB_REGION_KEYS_JSON) as DedicatedV1RuntimeEnv[
+        "MOT_V1_AZURE_BLOB_REGION_KEYS_JSON"
+      ],
     MOT_V1_BLOB_PREFIX: pick("MOT_V1_BLOB_PREFIX"),
     MOT_V1_SSH_PRIVATE_KEY: (rawEnv.MOT_V1_SSH_PRIVATE_KEY ??
       cfg.MOT_V1_SSH_PRIVATE_KEY) as DedicatedV1RuntimeEnv[

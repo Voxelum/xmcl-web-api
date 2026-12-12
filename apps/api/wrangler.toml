@@ -79,6 +79,7 @@ XMCL_OAUTH_REDIRECT_URIS = "https://staging.xmcl.app/oauth/callback,https://xmcl
 XMCL_AZURE_BLOB_ENDPOINT = "https://xmclcampstaging.blob.core.windows.net"
 XMCL_AZURE_BLOB_CONTAINER = "camp-staging"
 XMCL_AZURE_STORAGE_ACCOUNT_NAME = "xmclcampstaging"
+MOT_V1_AZURE_BLOB_REGIONS_JSON = '{"cn-taiwan-2":{"accountName":"xmclcampstagingtw","endpoint":"https://xmclcampstagingtw.blob.core.windows.net","container":"camp-staging"}}'
 MOT_V1_BLOB_PREFIX = "mot-v1-staging"
 MOT_V1_LIGHTNODE_IMAGE_UUID = "img-5100003f0syd"
 MOT_V1_LIGHTNODE_FIREWALL_UUID = "fw-d000003acxkl"

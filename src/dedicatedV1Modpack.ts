@@ -79,6 +79,7 @@ export interface DedicatedV1ModpackConfig extends DedicatedV1ServerSettings {
   minecraftVersion: string;
   loader: DedicatedV1LoaderConfig;
   bundleBlobKey?: string;
+  bundleBlobRegion?: string;
   bundleSha256?: string;
   bundleSizeBytes?: number;
   remoteMods: DedicatedV1ResolvedMod[];
