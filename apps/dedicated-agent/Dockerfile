@@ -13,10 +13,10 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 
 FROM eclipse-temurin:21-jdk-noble AS jre-builder
 
-# Build a minimal headless JRE tailored for Minecraft servers (Fabric/Forge/NeoForge/Paper/Quilt + sqlite-jdbc + HTTP/TLS + JMX).
-# Drops desktop/AWT/sound/Swing/compiler/jdb/debug symbols (~300 MB -> ~60 MB) while keeping glibc compatibility.
+# Build a minimal JRE tailored for Minecraft servers (Fabric/Forge/NeoForge/Paper/Quilt + Log4j2 java.beans + sqlite-jdbc + HTTP/TLS + JMX).
+# Note: Log4j2 (used by MC/Fabric/Forge) references java.beans.PropertyChangeEvent from java.desktop.
 RUN jlink \
-    --add-modules java.base,java.compiler,java.instrument,java.logging,java.management,java.naming,java.net.http,java.prefs,java.rmi,java.scripting,java.security.jgss,java.security.sasl,java.sql,java.xml,jdk.crypto.ec,jdk.management,jdk.naming.dns,jdk.unsupported,jdk.zipfs \
+    --add-modules java.base,java.compiler,java.desktop,java.instrument,java.logging,java.management,java.naming,java.net.http,java.prefs,java.rmi,java.scripting,java.security.jgss,java.security.sasl,java.sql,java.xml,jdk.crypto.ec,jdk.management,jdk.naming.dns,jdk.unsupported,jdk.zipfs \
     --strip-debug \
     --no-man-pages \
     --no-header-files \
