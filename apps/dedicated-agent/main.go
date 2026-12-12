@@ -196,7 +196,9 @@ func main() {
 				ResponseHeaderTimeout: 60 * time.Second,
 				TLSHandshakeTimeout:   30 * time.Second,
 				IdleConnTimeout:       90 * time.Second,
-				MaxIdleConnsPerHost:   16,
+				MaxIdleConns:          64,
+				MaxIdleConnsPerHost:   32,
+				ForceAttemptHTTP2:     true,
 			},
 		},
 		saveConfirmed: make(chan struct{}, 8),
@@ -240,13 +242,14 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	// 2-4. Download runtime + lean modpack bundle/remote mods + canonical world snapshot concurrently
 	// (extraction happens in deterministic order after downloads complete: runtime -> bundle -> restore).
+	prepStart := time.Now()
 	var (
-		launchCmd    LaunchSpec
-		runtimeErr   error
-		modpackErr   error
-		restoreErr   error
-		restorePath  string
-		prepWG       sync.WaitGroup
+		launchCmd           LaunchSpec
+		runtimeErr          error
+		modpackErr          error
+		restoreErr          error
+		restorePath         string
+		prepWG              sync.WaitGroup
 		prepCtx, cancelPrep = context.WithCancel(ctx)
 	)
 	defer cancelPrep()
@@ -254,9 +257,12 @@ func (a *Agent) Run(ctx context.Context) error {
 	prepWG.Add(1)
 	go func() {
 		defer prepWG.Done()
+		t := time.Now()
 		launchCmd, runtimeErr = a.setupRuntime(prepCtx, enrollResp)
 		if runtimeErr != nil {
 			cancelPrep()
+		} else {
+			log.Printf("[agent] phase=setup_runtime duration=%s", time.Since(t).Round(time.Millisecond))
 		}
 	}()
 
@@ -264,9 +270,12 @@ func (a *Agent) Run(ctx context.Context) error {
 		prepWG.Add(1)
 		go func() {
 			defer prepWG.Done()
+			t := time.Now()
 			modpackErr = a.applyModpack(prepCtx, enrollResp.Modpack)
 			if modpackErr != nil {
 				cancelPrep()
+			} else {
+				log.Printf("[agent] phase=apply_modpack duration=%s", time.Since(t).Round(time.Millisecond))
 			}
 		}()
 	}
@@ -276,9 +285,12 @@ func (a *Agent) Run(ctx context.Context) error {
 		prepWG.Add(1)
 		go func() {
 			defer prepWG.Done()
+			t := time.Now()
 			restoreErr = a.downloadVerified(prepCtx, enrollResp.RestoreURL, restorePath, HashExpect{SHA256: enrollResp.RestoreSHA256})
 			if restoreErr != nil {
 				cancelPrep()
+			} else {
+				log.Printf("[agent] phase=download_restore duration=%s", time.Since(t).Round(time.Millisecond))
 			}
 		}()
 	}
@@ -293,15 +305,17 @@ func (a *Agent) Run(ctx context.Context) error {
 	if restoreErr != nil {
 		return reportPreReadyFailure(fmt.Errorf("download restore archive: %w", restoreErr))
 	}
+	log.Printf("[agent] phase=prep_downloads_total duration=%s", time.Since(prepStart).Round(time.Millisecond))
 
 	// Extract canonical world snapshot after runtime & modpack files are in place
 	// so persisted world/ and server state overlay cleanly.
 	if restorePath != "" {
+		extractStart := time.Now()
 		if err := extractTarGz(restorePath, a.worldDir); err != nil {
 			return reportPreReadyFailure(fmt.Errorf("extract restore archive: %w", err))
 		}
 		_ = os.Remove(restorePath)
-		log.Printf("[agent] restored canonical world snapshot into %s", a.worldDir)
+		log.Printf("[agent] phase=extract_restore duration=%s dir=%s", time.Since(extractStart).Round(time.Millisecond), a.worldDir)
 	}
 
 	// 5. Write eula.txt and merge/update managed server.properties keys on every boot
@@ -310,6 +324,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 
 	// 6. Start Minecraft server process
+	mcStart := time.Now()
 	if err := a.startMinecraft(launchCmd); err != nil {
 		return reportPreReadyFailure(fmt.Errorf("start minecraft: %w", err))
 	}
@@ -323,7 +338,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		_ = a.stopMinecraftGracefully()
 		return reportPreReadyFailure(fmt.Errorf("wait minecraft ready: %w", err))
 	}
-	log.Printf("[agent] minecraft is READY on port %d", a.cfg.ServerPort)
+	log.Printf("[agent] phase=minecraft_boot_to_ready duration=%s port=%d", time.Since(mcStart).Round(time.Millisecond), a.cfg.ServerPort)
 
 	a.mu.Lock()
 	if len(a.onlinePlayers) == 0 {
@@ -535,11 +550,12 @@ func (a *Agent) applyModpack(ctx context.Context, pack *ModpackSpec) error {
 
 	// 2. Download verified remote mods concurrently directly from Modrinth/CurseForge CDN
 	if len(pack.RemoteMods) > 0 {
-		log.Printf("[agent] downloading %d remote mod(s) directly from official CDNs...", len(pack.RemoteMods))
-		if err := a.downloadRemoteModsConcurrently(ctx, pack.RemoteMods, 6); err != nil {
+		dlStart := time.Now()
+		log.Printf("[agent] downloading %d remote mod(s) directly from official CDNs (concurrency=16)...", len(pack.RemoteMods))
+		if err := a.downloadRemoteModsConcurrently(ctx, pack.RemoteMods, 16); err != nil {
 			return err
 		}
-		log.Printf("[agent] verified all %d remote mod(s)", len(pack.RemoteMods))
+		log.Printf("[agent] verified all %d remote mod(s) in %s", len(pack.RemoteMods), time.Since(dlStart).Round(time.Millisecond))
 	}
 	return nil
 }
@@ -1392,6 +1408,14 @@ func shouldSkipSnapshotEntry(rel string, excludeRuntime bool) bool {
 	}
 	// When a declarative modpack spec is attached, re-downloadable binaries and mods are
 	// rehydrated from official CDNs + lean bundle on each boot, keeping world snapshots tiny!
+	// Exception: preserve `.fabric/remappedJars` and `.fabric/processedMods` so Fabric skips
+	// the ~12-18s CPU-heavy Minecraft jar remapping on every subsequent cold start, while
+	// excluding `.fabric/server` (Mojang server.jar) so official binaries are never stored.
+	if rel == ".fabric" ||
+		rel == ".fabric/remappedJars" || strings.HasPrefix(rel, ".fabric/remappedJars/") ||
+		rel == ".fabric/processedMods" || strings.HasPrefix(rel, ".fabric/processedMods/") {
+		return false
+	}
 	top := strings.SplitN(rel, "/", 2)[0]
 	switch top {
 	case "mods", "libraries", "versions", ".fabric", "cache", "fabric-server-launch.jar", "server.jar":

@@ -342,3 +342,54 @@ func TestLoadAgentConfigFileFallbackAndDefaults(t *testing.T) {
 	}
 }
 
+func TestSnapshotPreservesFabricRemapCacheWhileExcludingRuntime(t *testing.T) {
+	gameDir := t.TempDir()
+	mustWrite := func(rel, content string) {
+		p := filepath.Join(gameDir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite("world/level.dat", "world")
+	mustWrite(".fabric/remappedJars/minecraft-1.20.1-0.16.10/server-intermediary.jar", "remapped-mc")
+	mustWrite(".fabric/processedMods/example.jar", "processed-mod")
+	mustWrite(".fabric/server/server.jar", "raw-server-jar")
+	mustWrite("mods/fabric-api.jar", "mod-bytes")
+	mustWrite("libraries/net/fabricmc/loader.jar", "lib-bytes")
+	mustWrite("fabric-server-launch.jar", "launcher-bytes")
+
+	snapPath := filepath.Join(t.TempDir(), "snap.tar.gz")
+	if _, _, err := createTarGz(gameDir, snapPath, true); err != nil {
+		t.Fatalf("createTarGz failed: %v", err)
+	}
+	restoreDir := t.TempDir()
+	if err := extractTarGz(snapPath, restoreDir); err != nil {
+		t.Fatalf("extractTarGz failed: %v", err)
+	}
+
+	for _, mustExist := range []string{
+		"world/level.dat",
+		".fabric/remappedJars/minecraft-1.20.1-0.16.10/server-intermediary.jar",
+		".fabric/processedMods/example.jar",
+	} {
+		if _, err := os.Stat(filepath.Join(restoreDir, mustExist)); err != nil {
+			t.Fatalf("expected %s in snapshot, err=%v", mustExist, err)
+		}
+	}
+	for _, mustSkip := range []string{
+		".fabric/server/server.jar",
+		"mods/fabric-api.jar",
+		"libraries/net/fabricmc/loader.jar",
+		"fabric-server-launch.jar",
+	} {
+		if _, err := os.Stat(filepath.Join(restoreDir, mustSkip)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be excluded from snapshot", mustSkip)
+		}
+	}
+}
+
+
