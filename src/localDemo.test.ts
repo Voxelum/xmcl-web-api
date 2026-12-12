@@ -61,7 +61,7 @@ Deno.test("local demo has in-memory idempotency for server and payment APIs", as
   const order = {
     method: "POST",
     headers: { ...headers(), "idempotency-key": "local-demo-order" },
-    body: JSON.stringify({ amountMinor: 100 }),
+    body: JSON.stringify({ amountMinor: 500 }),
   };
   assert.equal(
     (await app.request("/v1/billing/waffo/orders", order)).status,

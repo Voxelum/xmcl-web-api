@@ -51,6 +51,7 @@ function fixture(options: {
   const waffo = new WaffoService(billing, provider, verifier, {
     storeId: "STO_xmcl",
     environment: "test",
+    minTopUpMinor: 1,
   });
   const usage = new UsageSettlementService(store, billing, {
     now: () => new Date(now),

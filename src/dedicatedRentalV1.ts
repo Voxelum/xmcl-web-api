@@ -172,6 +172,10 @@ export interface DedicatedV1ServiceRecord {
   /** Idle auto-stop timeout in minutes (default 20; 0 disables). */
   idleAutoStopMinutes?: number;
   pendingBundleUpload?: DedicatedV1PendingBundleUpload;
+  /** Recent ISO timestamps of pre-ready failed starts (within 24h, capped at 10) for anti-abuse cooldown. */
+  recentPreReadyFailures?: string[];
+  /** Recent ISO timestamps of world snapshot downloads (within 24h) for egress rate limiting. */
+  recentWorldDownloads?: string[];
   currentPeriodStartedAt: string;
   currentPeriodEndsAt: string;
   createdAt: string;
@@ -956,9 +960,55 @@ function appendConsoleTail(
   return next;
 }
 
+export const FAILED_START_WINDOW_MS = 60 * 60_000;
+export const MAX_FAILED_STARTS_PER_WINDOW = 3;
+export const MAX_RECENT_PRE_READY_FAILURES = 10;
+export const PRE_READY_FAILURE_RETENTION_MS = 24 * 60 * 60_000;
+export const WORLD_DOWNLOAD_WINDOW_MS = 24 * 60 * 60_000;
+export const MAX_WORLD_DOWNLOADS_PER_DAY = 3;
+
+export const DEDICATED_V1_TIER_LIMITS: Record<
+  "camp" | "lodge" | "village",
+  { maxViewDistance: number; maxPlayers: number }
+> = {
+  camp: { maxViewDistance: 10, maxPlayers: 10 },
+  lodge: { maxViewDistance: 12, maxPlayers: 20 },
+  village: { maxViewDistance: 16, maxPlayers: 40 },
+};
+
+function tierLimitsForOffer(offer?: DedicatedV1Offer): {
+  maxViewDistance: number;
+  maxPlayers: number;
+} {
+  const tier = offer?.tier ??
+    (offer && offer.memoryGiB >= 16
+      ? "village"
+      : offer && offer.memoryGiB >= 8
+      ? "lodge"
+      : "camp");
+  return DEDICATED_V1_TIER_LIMITS[tier];
+}
+
+function pruneRecentIsoTimestamps(
+  timestamps: readonly string[] | undefined,
+  nowMs: number,
+  windowMs: number,
+  maxKeep?: number,
+): string[] {
+  const pruned = (timestamps ?? []).filter((ts) => {
+    const ms = Date.parse(ts);
+    return Number.isFinite(ms) && nowMs - ms < windowMs;
+  });
+  return maxKeep !== undefined && pruned.length > maxKeep
+    ? pruned.slice(-maxKeep)
+    : pruned;
+}
+
 function sanitizeServerSettings(
   input: Partial<DedicatedV1ServerSettings>,
+  offer?: DedicatedV1Offer,
 ): DedicatedV1ServerSettings {
+  const limits = tierLimitsForOffer(offer);
   const out: DedicatedV1ServerSettings = {};
   if (typeof input.onlineMode === "boolean") {
     out.onlineMode = input.onlineMode;
@@ -974,7 +1024,7 @@ function sanitizeServerSettings(
       typeof input.maxPlayers !== "number" ||
       !Number.isSafeInteger(input.maxPlayers) ||
       input.maxPlayers < 1 ||
-      input.maxPlayers > 100
+      input.maxPlayers > limits.maxPlayers
     ) {
       throw new AccountError(422, "invalid_server_settings");
     }
@@ -985,7 +1035,7 @@ function sanitizeServerSettings(
       typeof input.viewDistance !== "number" ||
       !Number.isSafeInteger(input.viewDistance) ||
       input.viewDistance < 2 ||
-      input.viewDistance > 32
+      input.viewDistance > limits.maxViewDistance
     ) {
       throw new AccountError(422, "invalid_server_settings");
     }
@@ -1393,6 +1443,17 @@ export class DedicatedRentalV1Service {
         }
       }
 
+      const nowDate = this.now();
+      const nowMs = nowDate.getTime();
+      const recentWindowFailures = pruneRecentIsoTimestamps(
+        service.recentPreReadyFailures,
+        nowMs,
+        FAILED_START_WINDOW_MS,
+      );
+      if (recentWindowFailures.length >= MAX_FAILED_STARTS_PER_WINDOW) {
+        throw new AccountError(429, "dedicated_start_rate_limited");
+      }
+
       const reserveSeconds = Math.max(
         service.offer.minimumSeconds,
         this.initialReservationSeconds,
@@ -1406,7 +1467,6 @@ export class DedicatedRentalV1Service {
         throw new AccountError(422, "insufficient_balance");
       }
 
-      const nowDate = this.now();
       const nowIso = nowDate.toISOString();
       const leaseExpiresAt = new Date(
         nowDate.getTime() + reserveSeconds * 1000,
@@ -1904,6 +1964,8 @@ export class DedicatedRentalV1Service {
         throw new AccountError(409, "dedicated_service_running");
       }
       service.modpack = structuredClone(input.modpack);
+      // Give the user a fresh chance after updating/fixing a broken modpack.
+      service.recentPreReadyFailures = [];
       if (
         input.consumeBundleId &&
         service.pendingBundleUpload?.bundleId === input.consumeBundleId
@@ -1935,6 +1997,11 @@ export class DedicatedRentalV1Service {
       alloc.usage.reachedReadiness = true;
       alloc.lastHeartbeatAt = nowIso;
       alloc.updatedAt = nowIso;
+      const service = state.dedicatedV1Services.get(alloc.serviceId);
+      if (service && service.recentPreReadyFailures?.length) {
+        service.recentPreReadyFailures = [];
+        service.updatedAt = nowIso;
+      }
       return { allocationId: alloc.allocationId };
     });
   }
@@ -2236,10 +2303,6 @@ export class DedicatedRentalV1Service {
         throw new AccountError(422, "invalid_idle_auto_stop_minutes");
       }
     }
-    const sanitizedSettings = input.serverSettings
-      ? sanitizeServerSettings(input.serverSettings)
-      : undefined;
-
     return await this.store.transaction((state) => {
       const service = state.dedicatedV1Services.get(input.serviceId);
       if (!service || service.accountId !== input.accountId) {
@@ -2248,6 +2311,9 @@ export class DedicatedRentalV1Service {
       if (service.status === "cancelled") {
         throw new AccountError(409, "dedicated_service_not_active");
       }
+      const sanitizedSettings = input.serverSettings
+        ? sanitizeServerSettings(input.serverSettings, service.offer)
+        : undefined;
       if (sanitizedName !== undefined) {
         service.name = sanitizedName;
       }
@@ -2262,6 +2328,37 @@ export class DedicatedRentalV1Service {
       }
       service.updatedAt = this.now().toISOString();
       return this.hydrateServiceRecord(service);
+    });
+  }
+
+  /**
+   * Enforces the per-service 24h world snapshot download egress rate limit
+   * (`MAX_WORLD_DOWNLOADS_PER_DAY`) and records the new download timestamp.
+   */
+  async recordWorldDownload(
+    accountId: string,
+    serviceId: string,
+  ): Promise<{ remaining: number }> {
+    return await this.store.transaction((state) => {
+      const service = state.dedicatedV1Services.get(serviceId);
+      if (!service || service.accountId !== accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      const nowDate = this.now();
+      const nowMs = nowDate.getTime();
+      const nowIso = nowDate.toISOString();
+      const recent = pruneRecentIsoTimestamps(
+        service.recentWorldDownloads,
+        nowMs,
+        WORLD_DOWNLOAD_WINDOW_MS,
+      );
+      if (recent.length >= MAX_WORLD_DOWNLOADS_PER_DAY) {
+        throw new AccountError(429, "world_download_rate_limited");
+      }
+      recent.push(nowIso);
+      service.recentWorldDownloads = recent;
+      service.updatedAt = nowIso;
+      return { remaining: MAX_WORLD_DOWNLOADS_PER_DAY - recent.length };
     });
   }
 
@@ -2671,9 +2768,23 @@ export class DedicatedRentalV1Service {
       allocation.updatedAt = nowIso;
 
       const service = state.dedicatedV1Services.get(allocation.serviceId);
-      if (service && service.activeAllocationId === allocation.allocationId) {
-        service.activeAllocationId = undefined;
-        service.updatedAt = nowIso;
+      if (service) {
+        if (service.activeAllocationId === allocation.allocationId) {
+          service.activeAllocationId = undefined;
+          service.updatedAt = nowIso;
+        }
+        if (!reached || input.terminalStage === "failed") {
+          const nowMs = Date.parse(nowIso);
+          const recent = pruneRecentIsoTimestamps(
+            service.recentPreReadyFailures,
+            nowMs,
+            PRE_READY_FAILURE_RETENTION_MS,
+            MAX_RECENT_PRE_READY_FAILURES - 1,
+          );
+          recent.push(nowIso);
+          service.recentPreReadyFailures = recent;
+          service.updatedAt = nowIso;
+        }
       }
 
       return {
