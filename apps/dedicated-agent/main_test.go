@@ -342,7 +342,7 @@ func TestLoadAgentConfigFileFallbackAndDefaults(t *testing.T) {
 	}
 }
 
-func TestSnapshotPreservesFabricRemapCacheWhileExcludingRuntime(t *testing.T) {
+func TestSnapshotExcludesFabricCacheAndRuntime(t *testing.T) {
 	gameDir := t.TempDir()
 	mustWrite := func(rel, content string) {
 		p := filepath.Join(gameDir, rel)
@@ -371,16 +371,12 @@ func TestSnapshotPreservesFabricRemapCacheWhileExcludingRuntime(t *testing.T) {
 		t.Fatalf("extractTarGz failed: %v", err)
 	}
 
-	for _, mustExist := range []string{
-		"world/level.dat",
-		".fabric/remappedJars/minecraft-1.20.1-0.16.10/server-intermediary.jar",
-		".fabric/processedMods/example.jar",
-	} {
-		if _, err := os.Stat(filepath.Join(restoreDir, mustExist)); err != nil {
-			t.Fatalf("expected %s in snapshot, err=%v", mustExist, err)
-		}
+	if _, err := os.Stat(filepath.Join(restoreDir, "world/level.dat")); err != nil {
+		t.Fatalf("expected world/level.dat in snapshot, err=%v", err)
 	}
 	for _, mustSkip := range []string{
+		".fabric/remappedJars/minecraft-1.20.1-0.16.10/server-intermediary.jar",
+		".fabric/processedMods/example.jar",
 		".fabric/server/server.jar",
 		"mods/fabric-api.jar",
 		"libraries/net/fabricmc/loader.jar",

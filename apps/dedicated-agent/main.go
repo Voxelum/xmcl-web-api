@@ -1408,14 +1408,6 @@ func shouldSkipSnapshotEntry(rel string, excludeRuntime bool) bool {
 	}
 	// When a declarative modpack spec is attached, re-downloadable binaries and mods are
 	// rehydrated from official CDNs + lean bundle on each boot, keeping world snapshots tiny!
-	// Exception: preserve `.fabric/remappedJars` and `.fabric/processedMods` so Fabric skips
-	// the ~12-18s CPU-heavy Minecraft jar remapping on every subsequent cold start, while
-	// excluding `.fabric/server` (Mojang server.jar) so official binaries are never stored.
-	if rel == ".fabric" ||
-		rel == ".fabric/remappedJars" || strings.HasPrefix(rel, ".fabric/remappedJars/") ||
-		rel == ".fabric/processedMods" || strings.HasPrefix(rel, ".fabric/processedMods/") {
-		return false
-	}
 	top := strings.SplitN(rel, "/", 2)[0]
 	switch top {
 	case "mods", "libraries", "versions", ".fabric", "cache", "fabric-server-launch.jar", "server.jar":
