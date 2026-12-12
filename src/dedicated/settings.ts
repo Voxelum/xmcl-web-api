@@ -19,6 +19,9 @@ export const LEASE_RENEWAL_INCREMENT_SECONDS = 3600; // +1 hour
 export const DEFAULT_GRACE_PERIOD_MINUTES = 20;
 export const MAX_GRACE_PERIOD_MINUTES = 30;
 export const DEFAULT_GRACE_MAX_DEBT_MINOR = 50; // $0.50
+export const DEFAULT_PAST_DUE_RECLAIM_DAYS = 14;
+export const DEFAULT_PAST_DUE_RECLAIM_MS = DEFAULT_PAST_DUE_RECLAIM_DAYS *
+  24 * 60 * 60 * 1000;
 
 export function resolveGracePeriodMs(raw?: string): number {
   const trimmed = raw?.trim();

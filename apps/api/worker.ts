@@ -142,6 +142,13 @@ export default {
                 const renewalResult = await dedicatedService.renewDueServices(
                   new Date(controller.scheduledTime),
                 );
+                for (const reclaimed of renewalResult.reclaimedPastDue) {
+                  if (reclaimed.hostname) {
+                    await dedicatedOrch.syncDnsDeleteForService(
+                      reclaimed.serviceId,
+                    );
+                  }
+                }
                 console.log({
                   event: "dedicated_v1.monthly_renewal.completed",
                   ...renewalResult,
