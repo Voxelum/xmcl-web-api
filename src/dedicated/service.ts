@@ -28,6 +28,8 @@ import {
   type DedicatedV1Offer,
 } from "./catalog.ts";
 import {
+  DEFAULT_GRACE_MAX_DEBT_MINOR,
+  DEFAULT_GRACE_PERIOD_MINUTES,
   DEFAULT_IDLE_AUTO_STOP_MINUTES,
   FAILED_START_WINDOW_MS,
   LEASE_RENEWAL_INCREMENT_SECONDS,
@@ -49,9 +51,11 @@ import {
 import {
   addCalendarMonth,
   appendLedger,
+  appendPoolLedger,
   balanceOf,
   checkedMoneyInteger,
   exactNumerator,
+  poolBalanceOf,
   safeTokenEqual,
   scopeKey,
 } from "./billing.ts";
@@ -85,6 +89,17 @@ export interface DedicatedV1PendingBundleUpload {
   createdAt: string;
 }
 
+export interface DedicatedV1ServiceFundingSummary {
+  poolAvailableMinor: number;
+  poolReservedMinor: number;
+  currency: string;
+  estimatedHoursFromPool: number;
+  shareCode?: string;
+  shareEnabled: boolean;
+  totalContributedMinor: number;
+  contributionCount: number;
+}
+
 export interface DedicatedV1ServiceRecord {
   serviceId: string;
   accountId: string;
@@ -105,6 +120,10 @@ export interface DedicatedV1ServiceRecord {
   recentPreReadyFailures?: string[];
   /** Recent ISO timestamps of world snapshot downloads (within 24h) for egress rate limiting. */
   recentWorldDownloads?: string[];
+  /** Bounded unpaid grace debt in minor units (settled on next top-up/start). */
+  graceDebtMinor?: number;
+  /** Hydrated server-exclusive friend funding pool summary (not persisted on record). */
+  funding?: DedicatedV1ServiceFundingSummary;
   currentPeriodStartedAt: string;
   currentPeriodEndsAt: string;
   createdAt: string;
@@ -170,6 +189,14 @@ export interface DedicatedV1AllocationRecord {
   lastError?: string;
   lastHeartbeatAt?: string;
   leaseExpiresAt: string;
+  /** Low-balance grace period start ISO timestamp. */
+  graceStartedAt?: string;
+  /** Low-balance grace period expiry ISO timestamp. */
+  graceExpiresAt?: string;
+  /** Deduplicated grace warning milestones already enqueued (e.g. "start", "10m", "5m", "1m"). */
+  graceWarningsSent?: string[];
+  /** Bounded unpaid overage incurred during grace. */
+  graceDebtMinor?: number;
   /** Bounded rolling tail of recent Minecraft console lines (max 120). */
   consoleTail?: string[];
   /** Bounded queue of pending console commands to dispatch to Agent (max 20). */
@@ -218,6 +245,10 @@ export interface DedicatedV1ServiceOptions {
   initialReservationSeconds?: number;
   /** Optional DNS suffix for dynamic subdomains (e.g. "play-staging.xmcl.app" or "play.xmcl.app"). */
   dnsBaseDomain?: string;
+  /** Low-balance grace period duration in milliseconds (default: 20 minutes; 0 disables). */
+  gracePeriodMs?: number;
+  /** Max bounded unpaid grace debt in minor units (default: 50 = $0.50). */
+  graceMaxDebtMinor?: number;
 }
 
 
@@ -228,6 +259,8 @@ export class DedicatedRentalV1Service {
   private readonly createId: (prefix: string) => string;
   private readonly initialReservationSeconds: number;
   private readonly dnsBaseDomain?: string;
+  private readonly gracePeriodMs: number;
+  private readonly graceMaxDebtMinor: number;
 
   constructor(
     private readonly store: BillingStore,
@@ -239,10 +272,40 @@ export class DedicatedRentalV1Service {
     this.createId = options.createId ?? randomId;
     this.initialReservationSeconds = options.initialReservationSeconds ?? 7200;
     this.dnsBaseDomain = normalizeDnsBaseDomain(options.dnsBaseDomain);
+    this.gracePeriodMs = options.gracePeriodMs ??
+      DEFAULT_GRACE_PERIOD_MINUTES * 60 * 1000;
+    this.graceMaxDebtMinor = options.graceMaxDebtMinor ??
+      DEFAULT_GRACE_MAX_DEBT_MINOR;
+  }
+
+  private buildFundingSummary(
+    state: BillingState,
+    service: DedicatedV1ServiceRecord,
+  ): DedicatedV1ServiceFundingSummary {
+    const pool = state.dedicatedPoolBalances.get(service.serviceId) ?? {
+      availableMinor: 0,
+      reservedMinor: 0,
+    };
+    const link = state.dedicatedFundingLinks.get(service.serviceId);
+    const hourlyMinor = Math.max(1, service.offer.hourlyMinor);
+    const estimatedHoursFromPool = Math.round(
+      (pool.availableMinor / hourlyMinor) * 10,
+    ) / 10;
+    return {
+      poolAvailableMinor: pool.availableMinor,
+      poolReservedMinor: pool.reservedMinor,
+      currency: service.offer.currency,
+      estimatedHoursFromPool,
+      ...(link?.enabled ? { shareCode: link.shareCode } : {}),
+      shareEnabled: Boolean(link?.enabled),
+      totalContributedMinor: link?.totalContributedMinor ?? 0,
+      contributionCount: link?.contributionCount ?? 0,
+    };
   }
 
   private hydrateServiceRecord(
     service: DedicatedV1ServiceRecord,
+    state?: BillingState,
   ): DedicatedV1ServiceRecord {
     const cloned = structuredClone(service);
     if (cloned.subdomain && this.dnsBaseDomain) {
@@ -250,6 +313,9 @@ export class DedicatedRentalV1Service {
         cloned.subdomain,
         this.dnsBaseDomain,
       );
+    }
+    if (state) {
+      cloned.funding = this.buildFundingSummary(state, service);
     }
     return cloned;
   }
@@ -293,7 +359,7 @@ export class DedicatedRentalV1Service {
             ? state.dedicatedV1Allocations.get(service.activeAllocationId)
             : undefined;
           return {
-            ...this.hydrateServiceRecord(service),
+            ...this.hydrateServiceRecord(service, state),
             ...(active
               ? { activeAllocation: sanitizeAllocationForPublic(active) }
               : {}),
@@ -316,7 +382,7 @@ export class DedicatedRentalV1Service {
         ? state.dedicatedV1Allocations.get(service.activeAllocationId)
         : undefined;
       return {
-        service: this.hydrateServiceRecord(service),
+        service: this.hydrateServiceRecord(service, state),
         ...(activeAllocation
           ? { activeAllocation: sanitizeAllocationForPublic(activeAllocation) }
           : {}),
@@ -329,8 +395,109 @@ export class DedicatedRentalV1Service {
   ): Promise<DedicatedV1ServiceRecord | undefined> {
     return await this.store.read((state) => {
       const service = state.dedicatedV1Services.get(serviceId);
-      return service ? this.hydrateServiceRecord(service) : undefined;
+      return service ? this.hydrateServiceRecord(service, state) : undefined;
     });
+  }
+
+  /**
+   * Validates create-service parameters (offer, availability, name, subdomain)
+   * BEFORE creating a Waffo Starter Pack checkout session.
+   */
+  async validateCreateInput(input: {
+    offerId: string;
+    offerVersion: number;
+    name?: string;
+    subdomain?: string;
+  }): Promise<{
+    offer: DedicatedV1Offer;
+    name: string;
+    subdomain?: string;
+  }> {
+    const canonicalOfferId = LEGACY_DEDICATED_V1_OFFER_ALIASES[input.offerId] ??
+      input.offerId;
+    const offer = this.offers.find(
+      (candidate) =>
+        (candidate.offerId === input.offerId ||
+          candidate.offerId === canonicalOfferId) &&
+        candidate.version === input.offerVersion &&
+        candidate.currency === this.currency,
+    );
+    if (!offer) {
+      throw new AccountError(422, "dedicated_offer_not_found");
+    }
+    if (offer.availabilityStatus === "coming_soon") {
+      throw new AccountError(409, "dedicated_region_unavailable");
+    }
+    const name = (input.name ?? offer.displayName).trim();
+    if (name.length < 1 || name.length > 64) {
+      throw new AccountError(422, "dedicated_invalid_service_name");
+    }
+    const rawSubdomain = input.subdomain?.trim();
+    const subdomain = rawSubdomain
+      ? validateSubdomainLabel(rawSubdomain)
+      : undefined;
+    if (subdomain) {
+      await this.store.read((state) => {
+        this.assertSubdomainAvailable(state, subdomain);
+      });
+    }
+    return {
+      offer: structuredClone(offer),
+      name,
+      ...(subdomain ? { subdomain } : {}),
+    };
+  }
+
+  async fulfillStarterPack(input: {
+    orderId: string;
+    accountId: string;
+    offerId: string;
+    offerVersion: number;
+    name?: string;
+    subdomain?: string;
+  }): Promise<{ status: "fulfilled"; serviceId: string } | { status: "failed"; errorCode: string }> {
+    const idempotencyKey = `starter_pack:${input.orderId}`;
+    try {
+      const created = await this.createService({
+        accountId: input.accountId,
+        offerId: input.offerId,
+        offerVersion: input.offerVersion,
+        name: input.name,
+        subdomain: input.subdomain,
+        idempotencyKey,
+      });
+      return { status: "fulfilled", serviceId: created.serviceId };
+    } catch (error) {
+      if (
+        error instanceof AccountError &&
+        error.code === "subdomain_taken" &&
+        input.subdomain
+      ) {
+        try {
+          const created = await this.createService({
+            accountId: input.accountId,
+            offerId: input.offerId,
+            offerVersion: input.offerVersion,
+            name: input.name,
+            idempotencyKey: `${idempotencyKey}:no_subdomain`,
+          });
+          return { status: "fulfilled", serviceId: created.serviceId };
+        } catch (retryError) {
+          return {
+            status: "failed",
+            errorCode: retryError instanceof AccountError
+              ? retryError.code
+              : "starter_pack_fulfillment_failed",
+          };
+        }
+      }
+      return {
+        status: "failed",
+        errorCode: error instanceof AccountError
+          ? error.code
+          : "starter_pack_fulfillment_failed",
+      };
+    }
   }
 
   async createService(input: {
@@ -575,7 +742,8 @@ export class DedicatedRentalV1Service {
           3600n,
       );
       const balance = balanceOf(state, input.accountId);
-      if (balance.availableMinor < reserveMinor) {
+      const pool = poolBalanceOf(state, service.serviceId);
+      if (pool.availableMinor + balance.availableMinor < reserveMinor) {
         throw new AccountError(422, "insufficient_balance");
       }
 
@@ -584,10 +752,20 @@ export class DedicatedRentalV1Service {
         nowDate.getTime() + reserveSeconds * 1000,
       ).toISOString();
 
-      balance.availableMinor -= reserveMinor;
-      balance.reservedMinor = checkedMoneyInteger(
-        BigInt(balance.reservedMinor) + BigInt(reserveMinor),
-      );
+      const poolTake = Math.min(pool.availableMinor, reserveMinor);
+      const walletTake = reserveMinor - poolTake;
+      if (poolTake > 0) {
+        pool.availableMinor -= poolTake;
+        pool.reservedMinor = checkedMoneyInteger(
+          BigInt(pool.reservedMinor) + BigInt(poolTake),
+        );
+      }
+      if (walletTake > 0) {
+        balance.availableMinor -= walletTake;
+        balance.reservedMinor = checkedMoneyInteger(
+          BigInt(balance.reservedMinor) + BigInt(walletTake),
+        );
+      }
 
       const generation = service.generation + 1;
       const allocationId = this.createId("dalloc");
@@ -613,19 +791,33 @@ export class DedicatedRentalV1Service {
           effectiveAt: nowIso,
         },
         reservedMinor: reserveMinor,
+        poolReservedMinor: poolTake,
+        walletReservedMinor: walletTake,
         status: "authorized",
         expiresAt: leaseExpiresAt,
         settlementMode: "dedicated_cumulative_v1",
       });
 
-      appendLedger(state, {
-        ledgerEntryId: this.createId("ledger"),
-        accountId: input.accountId,
-        kind: "reservation",
-        amount: { currency: this.currency, amountMinor: reserveMinor },
-        occurredAt: nowIso,
-        referenceId: authorizationId,
-      });
+      if (poolTake > 0) {
+        appendPoolLedger(state, {
+          ledgerEntryId: this.createId("pledger"),
+          serviceId: service.serviceId,
+          kind: "dedicated_pool_reservation",
+          amount: { currency: this.currency, amountMinor: poolTake },
+          occurredAt: nowIso,
+          referenceId: authorizationId,
+        });
+      }
+      if (walletTake > 0) {
+        appendLedger(state, {
+          ledgerEntryId: this.createId("ledger"),
+          accountId: input.accountId,
+          kind: "reservation",
+          amount: { currency: this.currency, amountMinor: walletTake },
+          occurredAt: nowIso,
+          referenceId: authorizationId,
+        });
+      }
 
       const allocation: DedicatedV1AllocationRecord = {
         allocationId,
@@ -1184,13 +1376,12 @@ export class DedicatedRentalV1Service {
         alloc.stopReason = telemetry.stopReason.trim().slice(0, 120);
       }
 
-      // 4. Rolling lease renewal & reservation top-up (eliminates hard 2-hour cap)
+      // 4. Rolling lease renewal, low-balance grace period & pool-first reservation top-up
       const leaseMs = Date.parse(alloc.leaseExpiresAt);
       if (
         (alloc.stage === "ready" || alloc.stage === "enrolled") &&
         alloc.desiredState === "running" &&
-        Number.isFinite(leaseMs) &&
-        leaseMs - nowMs <= LEASE_RENEWAL_THRESHOLD_MS
+        Number.isFinite(leaseMs)
       ) {
         const topUpMinor = checkedMoneyInteger(
           (exactNumerator(
@@ -1199,12 +1390,67 @@ export class DedicatedRentalV1Service {
           ) + 3599n) / 3600n,
         );
         const balance = balanceOf(state, alloc.accountId);
+        const pool = poolBalanceOf(state, alloc.serviceId);
         const auth = state.authorizations.get(alloc.authorizationId);
-        if (auth && balance.availableMinor >= topUpMinor) {
-          balance.availableMinor -= topUpMinor;
-          balance.reservedMinor = checkedMoneyInteger(
-            BigInt(balance.reservedMinor) + BigInt(topUpMinor),
-          );
+        const totalAvailable = pool.availableMinor + balance.availableMinor;
+
+        const enqueueSystemCommand = (commandId: string, command: string) => {
+          alloc.pendingCommands ??= [];
+          if (alloc.pendingCommands.some((c) => c.commandId === commandId)) {
+            return;
+          }
+          if (alloc.pendingCommands.length >= MAX_PENDING_COMMANDS) {
+            alloc.pendingCommands.shift();
+          }
+          alloc.pendingCommands.push({
+            commandId,
+            command,
+            createdAt: nowIso,
+          });
+        };
+
+        const reserveTopUp = (baseMs: number) => {
+          if (!auth) return false;
+          const poolTake = Math.min(pool.availableMinor, topUpMinor);
+          const walletTake = topUpMinor - poolTake;
+          if (poolTake > 0) {
+            pool.availableMinor -= poolTake;
+            pool.reservedMinor = checkedMoneyInteger(
+              BigInt(pool.reservedMinor) + BigInt(poolTake),
+            );
+            auth.poolReservedMinor = checkedMoneyInteger(
+              BigInt(auth.poolReservedMinor ?? 0) + BigInt(poolTake),
+            );
+            appendPoolLedger(state, {
+              ledgerEntryId: this.createId("pledger"),
+              serviceId: alloc.serviceId,
+              kind: "dedicated_pool_reservation",
+              amount: { currency: alloc.offer.currency, amountMinor: poolTake },
+              occurredAt: nowIso,
+              referenceId: auth.authorizationId,
+            });
+          }
+          if (walletTake > 0) {
+            balance.availableMinor -= walletTake;
+            balance.reservedMinor = checkedMoneyInteger(
+              BigInt(balance.reservedMinor) + BigInt(walletTake),
+            );
+            auth.walletReservedMinor = checkedMoneyInteger(
+              BigInt(auth.walletReservedMinor ?? auth.reservedMinor) +
+                BigInt(walletTake),
+            );
+            appendLedger(state, {
+              ledgerEntryId: this.createId("ledger"),
+              accountId: alloc.accountId,
+              kind: "reservation",
+              amount: {
+                currency: alloc.offer.currency,
+                amountMinor: walletTake,
+              },
+              occurredAt: nowIso,
+              referenceId: auth.authorizationId,
+            });
+          }
           auth.reservedMinor = checkedMoneyInteger(
             BigInt(auth.reservedMinor) + BigInt(topUpMinor),
           );
@@ -1212,26 +1458,100 @@ export class DedicatedRentalV1Service {
             BigInt(alloc.reservedMinor) + BigInt(topUpMinor),
           );
           const nextLeaseIso = new Date(
-            Math.max(leaseMs, nowMs) + LEASE_RENEWAL_INCREMENT_SECONDS * 1000,
+            Math.max(baseMs, nowMs) + LEASE_RENEWAL_INCREMENT_SECONDS * 1000,
           ).toISOString();
           alloc.leaseExpiresAt = nextLeaseIso;
           auth.expiresAt = nextLeaseIso;
-          appendLedger(state, {
-            ledgerEntryId: this.createId("ledger"),
-            accountId: alloc.accountId,
-            kind: "reservation",
-            amount: { currency: alloc.offer.currency, amountMinor: topUpMinor },
-            occurredAt: nowIso,
-            referenceId: auth.authorizationId,
-          });
-        } else {
-          // Graceful stop on insufficient balance: never throw 500 or corrupt billing
-          alloc.desiredState = "stop";
-          alloc.lastError = "insufficient_balance_lease_expired";
-          alloc.stopReason = "insufficient_balance_lease_expired";
-          alloc.stoppedAt ??= nowIso;
-          if (alloc.stage === "ready") {
-            alloc.stage = "stopping";
+          return true;
+        };
+
+        if (alloc.graceExpiresAt) {
+          const graceEndMs = Date.parse(alloc.graceExpiresAt);
+          if (auth && totalAvailable >= topUpMinor) {
+            // Balance topped up or friend chipped in during grace!
+            reserveTopUp(nowMs);
+            delete alloc.graceStartedAt;
+            delete alloc.graceExpiresAt;
+            delete alloc.graceWarningsSent;
+            enqueueSystemCommand(
+              `grace:${alloc.allocationId}:recovered:${nowMs}`,
+              "say [XMCL] Balance topped up! Server runtime has been extended.",
+            );
+          } else if (!Number.isFinite(graceEndMs) || nowMs >= graceEndMs) {
+            enqueueSystemCommand(
+              `grace:${alloc.allocationId}:expired`,
+              "say [XMCL] Grace period ended. Saving world and shutting down server...",
+            );
+            alloc.desiredState = "stop";
+            alloc.lastError = "insufficient_balance_grace_expired";
+            alloc.stopReason = "insufficient_balance_grace_expired";
+            alloc.stoppedAt ??= nowIso;
+            if (alloc.stage === "ready") {
+              alloc.stage = "stopping";
+            }
+          } else {
+            const remainingMs = graceEndMs - nowMs;
+            alloc.graceWarningsSent ??= [];
+            const milestones: Array<{ id: string; thresholdMs: number; label: string }> = [
+              { id: "10m", thresholdMs: 10 * 60_000, label: "10 minutes" },
+              { id: "5m", thresholdMs: 5 * 60_000, label: "5 minutes" },
+              { id: "1m", thresholdMs: 1 * 60_000, label: "1 minute" },
+            ];
+            for (const m of milestones) {
+              if (
+                remainingMs <= m.thresholdMs &&
+                !alloc.graceWarningsSent.includes(m.id)
+              ) {
+                alloc.graceWarningsSent.push(m.id);
+                enqueueSystemCommand(
+                  `grace:${alloc.allocationId}:${m.id}`,
+                  `say [XMCL] Low balance warning: ${m.label} left in grace period before automatic save and shutdown.`,
+                );
+              }
+            }
+          }
+        } else if (leaseMs - nowMs <= LEASE_RENEWAL_THRESHOLD_MS) {
+          if (auth && totalAvailable >= topUpMinor) {
+            reserveTopUp(leaseMs);
+          } else if (auth && this.gracePeriodMs > 0) {
+            const capMs = alloc.offer.hourlyMinor > 0
+              ? Math.floor(
+                (this.graceMaxDebtMinor * 3600_000) / alloc.offer.hourlyMinor,
+              )
+              : this.gracePeriodMs;
+            const effectiveGraceMs = Math.min(this.gracePeriodMs, capMs);
+            if (effectiveGraceMs > 0) {
+              const graceEndMs = Math.max(leaseMs, nowMs) + effectiveGraceMs;
+              const graceEndIso = new Date(graceEndMs).toISOString();
+              alloc.graceStartedAt = nowIso;
+              alloc.graceExpiresAt = graceEndIso;
+              alloc.graceWarningsSent = ["start"];
+              // Extend leaseExpiresAt so Go agent watchdog & sweeper do not kill before grace ends
+              alloc.leaseExpiresAt = graceEndIso;
+              auth.expiresAt = graceEndIso;
+              const mins = Math.max(1, Math.round(effectiveGraceMs / 60_000));
+              enqueueSystemCommand(
+                `grace:${alloc.allocationId}:start`,
+                `say [XMCL] Low balance! Entering ${mins}-minute grace period. Top up or use the server chip-in link to keep playing.`,
+              );
+            } else {
+              alloc.desiredState = "stop";
+              alloc.lastError = "insufficient_balance_lease_expired";
+              alloc.stopReason = "insufficient_balance_lease_expired";
+              alloc.stoppedAt ??= nowIso;
+              if (alloc.stage === "ready") {
+                alloc.stage = "stopping";
+              }
+            }
+          } else {
+            // Graceful stop on insufficient balance: never throw 500 or corrupt billing
+            alloc.desiredState = "stop";
+            alloc.lastError = "insufficient_balance_lease_expired";
+            alloc.stopReason = "insufficient_balance_lease_expired";
+            alloc.stoppedAt ??= nowIso;
+            if (alloc.stage === "ready") {
+              alloc.stage = "stopping";
+            }
           }
         }
       }
@@ -1535,8 +1855,18 @@ export class DedicatedRentalV1Service {
         if (state.idempotencies.has(periodKey)) continue;
 
         const balance = balanceOf(state, service.accountId);
-        if (balance.availableMinor >= service.offer.monthlyBaseMinor) {
-          balance.availableMinor -= service.offer.monthlyBaseMinor;
+        const pool = poolBalanceOf(state, service.serviceId);
+        if (
+          pool.availableMinor + balance.availableMinor >=
+            service.offer.monthlyBaseMinor
+        ) {
+          const poolTake = Math.min(
+            pool.availableMinor,
+            service.offer.monthlyBaseMinor,
+          );
+          const walletTake = service.offer.monthlyBaseMinor - poolTake;
+          if (poolTake > 0) pool.availableMinor -= poolTake;
+          if (walletTake > 0) balance.availableMinor -= walletTake;
           const nextStart = new Date(periodEndMs);
           const nextEnd = addCalendarMonth(nextStart);
           service.currentPeriodStartedAt = nextStart.toISOString();
@@ -1544,17 +1874,32 @@ export class DedicatedRentalV1Service {
           service.status = "active";
           service.updatedAt = nowIso;
 
-          appendLedger(state, {
-            ledgerEntryId: this.createId("ledger"),
-            accountId: service.accountId,
-            kind: "dedicated_base_fee",
-            amount: {
-              currency: service.offer.currency,
-              amountMinor: service.offer.monthlyBaseMinor,
-            },
-            occurredAt: nowIso,
-            referenceId: service.serviceId,
-          });
+          if (poolTake > 0) {
+            appendPoolLedger(state, {
+              ledgerEntryId: this.createId("pledger"),
+              serviceId: service.serviceId,
+              kind: "dedicated_pool_base_fee",
+              amount: {
+                currency: service.offer.currency,
+                amountMinor: poolTake,
+              },
+              occurredAt: nowIso,
+              referenceId: service.serviceId,
+            });
+          }
+          if (walletTake > 0) {
+            appendLedger(state, {
+              ledgerEntryId: this.createId("ledger"),
+              accountId: service.accountId,
+              kind: "dedicated_base_fee",
+              amount: {
+                currency: service.offer.currency,
+                amountMinor: walletTake,
+              },
+              occurredAt: nowIso,
+              referenceId: service.serviceId,
+            });
+          }
           state.idempotencies.set(periodKey, {
             fingerprint: service.currentPeriodEndsAt,
             response: { renewed: true, periodEndsAt: service.currentPeriodEndsAt },
@@ -1770,6 +2115,10 @@ export class DedicatedRentalV1Service {
         throw new AccountError(409, "reservation_state_conflict");
       }
       const balance = balanceOf(state, allocation.accountId);
+      const pool = poolBalanceOf(state, allocation.serviceId);
+      const poolReserved = auth.poolReservedMinor ?? 0;
+      const walletReserved = auth.walletReservedMinor ??
+        Math.max(0, auth.reservedMinor - poolReserved);
 
       const reached = input.reachedReadiness;
       const actualSeconds = reached ? input.actualSeconds : 0;
@@ -1799,36 +2148,84 @@ export class DedicatedRentalV1Service {
           BigInt(allocation.usage.chargedMinor),
       );
 
-      let extraFromAvailableMinor = 0;
-      let settledChargeMinor = chargeMinor;
-      let unusedMinor = 0;
+      // Pool-first settlement: consume poolReserved, then walletReserved, then
+      // excess from pool.availableMinor, then balance.availableMinor.
+      let remainingToCharge = chargeMinor;
+      const chargeFromPoolReserved = Math.min(poolReserved, remainingToCharge);
+      remainingToCharge -= chargeFromPoolReserved;
+      const chargeFromWalletReserved = Math.min(
+        walletReserved,
+        remainingToCharge,
+      );
+      remainingToCharge -= chargeFromWalletReserved;
+      const extraFromPoolAvailable = Math.min(
+        pool.availableMinor,
+        remainingToCharge,
+      );
+      remainingToCharge -= extraFromPoolAvailable;
+      const extraFromWalletAvailable = Math.min(
+        balance.availableMinor,
+        remainingToCharge,
+      );
+      remainingToCharge -= extraFromWalletAvailable;
 
-      if (chargeMinor > auth.reservedMinor) {
-        // Graceful shutdown/saving may slightly exceed reservedMinor (e.g. 2h + 2 min).
-        // Settle the excess from available balance (capped at available) so VM release
-        // is never blocked by 409 reservation_exhausted, while preserving strict ledger invariants.
-        const deficitMinor = chargeMinor - auth.reservedMinor;
-        extraFromAvailableMinor = Math.min(balance.availableMinor, deficitMinor);
-        balance.availableMinor -= extraFromAvailableMinor;
-        settledChargeMinor = auth.reservedMinor + extraFromAvailableMinor;
-        unusedMinor = 0;
-      } else {
-        unusedMinor = auth.reservedMinor - chargeMinor;
+      const poolChargeMinor = chargeFromPoolReserved + extraFromPoolAvailable;
+      const walletChargeMinor = chargeFromWalletReserved +
+        extraFromWalletAvailable;
+      const settledChargeMinor = poolChargeMinor + walletChargeMinor;
+      const poolUnusedMinor = poolReserved - chargeFromPoolReserved;
+      const walletUnusedMinor = walletReserved - chargeFromWalletReserved;
+      const unusedMinor = poolUnusedMinor + walletUnusedMinor;
+
+      if (extraFromPoolAvailable > 0) {
+        pool.availableMinor -= extraFromPoolAvailable;
+      }
+      if (extraFromWalletAvailable > 0) {
+        balance.availableMinor -= extraFromWalletAvailable;
+      }
+      if (poolReserved > 0) {
+        pool.reservedMinor = checkedMoneyInteger(
+          BigInt(pool.reservedMinor) - BigInt(poolReserved),
+        );
+        pool.availableMinor += poolUnusedMinor;
+      }
+      if (walletReserved > 0) {
+        balance.reservedMinor = checkedMoneyInteger(
+          BigInt(balance.reservedMinor) - BigInt(walletReserved),
+        );
+        balance.availableMinor += walletUnusedMinor;
       }
 
-      balance.reservedMinor = checkedMoneyInteger(
-        BigInt(balance.reservedMinor) - BigInt(auth.reservedMinor),
-      );
-      balance.availableMinor += unusedMinor;
+      if (remainingToCharge > 0) {
+        allocation.graceDebtMinor = (allocation.graceDebtMinor ?? 0) +
+          remainingToCharge;
+        const svc = state.dedicatedV1Services.get(allocation.serviceId);
+        if (svc) {
+          svc.graceDebtMinor = (svc.graceDebtMinor ?? 0) + remainingToCharge;
+        }
+      }
 
-      if (settledChargeMinor > 0) {
+      if (poolChargeMinor > 0) {
+        appendPoolLedger(state, {
+          ledgerEntryId: this.createId("pledger"),
+          serviceId: allocation.serviceId,
+          kind: "dedicated_pool_runtime_fee",
+          amount: {
+            currency: allocation.offer.currency,
+            amountMinor: poolChargeMinor,
+          },
+          occurredAt: nowIso,
+          referenceId: allocation.allocationId,
+        });
+      }
+      if (walletChargeMinor > 0) {
         appendLedger(state, {
           ledgerEntryId: this.createId("ledger"),
           accountId: allocation.accountId,
           kind: "dedicated_runtime_fee",
           amount: {
             currency: allocation.offer.currency,
-            amountMinor: settledChargeMinor,
+            amountMinor: walletChargeMinor,
           },
           occurredAt: nowIso,
           referenceId: allocation.allocationId,
@@ -1842,14 +2239,27 @@ export class DedicatedRentalV1Service {
         });
       }
 
-      if (unusedMinor > 0) {
+      if (poolUnusedMinor > 0) {
+        appendPoolLedger(state, {
+          ledgerEntryId: this.createId("pledger"),
+          serviceId: allocation.serviceId,
+          kind: "dedicated_pool_reservation_release",
+          amount: {
+            currency: allocation.offer.currency,
+            amountMinor: poolUnusedMinor,
+          },
+          occurredAt: nowIso,
+          referenceId: auth.authorizationId,
+        });
+      }
+      if (walletUnusedMinor > 0) {
         appendLedger(state, {
           ledgerEntryId: this.createId("ledger"),
           accountId: allocation.accountId,
           kind: "reservation_release",
           amount: {
             currency: allocation.offer.currency,
-            amountMinor: unusedMinor,
+            amountMinor: walletUnusedMinor,
           },
           occurredAt: nowIso,
           referenceId: auth.authorizationId,
@@ -1857,6 +2267,8 @@ export class DedicatedRentalV1Service {
       }
 
       auth.reservedMinor = 0;
+      auth.poolReservedMinor = 0;
+      auth.walletReservedMinor = 0;
       auth.status = "released";
       auth.settledAt = nowIso;
 
@@ -1909,6 +2321,445 @@ export class DedicatedRentalV1Service {
           currency: allocation.offer.currency,
           amountMinor: unusedMinor,
         },
+      };
+    });
+  }
+
+  /**
+   * Recovers any `past_due` services and any running allocations currently in
+   * low-balance grace period when either the owner's wallet or a server's
+   * friend pool receives new funds.
+   */
+  async recoverGraceOrPastDue(
+    accountId: string,
+    at: Date = this.now(),
+    specificServiceId?: string,
+  ): Promise<{ renewedServices: string[]; recoveredAllocations: string[] }> {
+    const nowIso = at.toISOString();
+    const nowMs = at.getTime();
+    return await this.store.transaction((state) => {
+      const renewedServices: string[] = [];
+      const recoveredAllocations: string[] = [];
+      const balance = balanceOf(state, accountId);
+
+      for (const service of state.dedicatedV1Services.values()) {
+        if (service.accountId !== accountId || service.status === "cancelled") {
+          continue;
+        }
+        if (specificServiceId && service.serviceId !== specificServiceId) {
+          continue;
+        }
+        const pool = poolBalanceOf(state, service.serviceId);
+
+        // 1. Renew past_due service if pool + wallet >= monthlyBaseMinor
+        if (
+          service.status === "past_due" &&
+          pool.availableMinor + balance.availableMinor >=
+            service.offer.monthlyBaseMinor
+        ) {
+          const poolTake = Math.min(
+            pool.availableMinor,
+            service.offer.monthlyBaseMinor,
+          );
+          const walletTake = service.offer.monthlyBaseMinor - poolTake;
+          if (poolTake > 0) pool.availableMinor -= poolTake;
+          if (walletTake > 0) balance.availableMinor -= walletTake;
+          service.currentPeriodStartedAt = nowIso;
+          service.currentPeriodEndsAt = addCalendarMonth(at).toISOString();
+          service.status = "active";
+          service.updatedAt = nowIso;
+          if (poolTake > 0) {
+            appendPoolLedger(state, {
+              ledgerEntryId: this.createId("pledger"),
+              serviceId: service.serviceId,
+              kind: "dedicated_pool_base_fee",
+              amount: {
+                currency: service.offer.currency,
+                amountMinor: poolTake,
+              },
+              occurredAt: nowIso,
+              referenceId: service.serviceId,
+            });
+          }
+          if (walletTake > 0) {
+            appendLedger(state, {
+              ledgerEntryId: this.createId("ledger"),
+              accountId: service.accountId,
+              kind: "dedicated_base_fee",
+              amount: {
+                currency: service.offer.currency,
+                amountMinor: walletTake,
+              },
+              occurredAt: nowIso,
+              referenceId: service.serviceId,
+            });
+          }
+          renewedServices.push(service.serviceId);
+        }
+
+        // 2. Recover any running allocation currently in low-balance grace period
+        if (service.activeAllocationId) {
+          const alloc = state.dedicatedV1Allocations.get(
+            service.activeAllocationId,
+          );
+          if (
+            alloc &&
+            alloc.graceExpiresAt &&
+            alloc.desiredState === "running" &&
+            (alloc.stage === "ready" || alloc.stage === "enrolled")
+          ) {
+            const topUpMinor = checkedMoneyInteger(
+              (exactNumerator(
+                alloc.offer.hourlyMinor,
+                LEASE_RENEWAL_INCREMENT_SECONDS,
+              ) + 3599n) / 3600n,
+            );
+            const auth = state.authorizations.get(alloc.authorizationId);
+            if (auth && pool.availableMinor + balance.availableMinor >= topUpMinor) {
+              const poolTake = Math.min(pool.availableMinor, topUpMinor);
+              const walletTake = topUpMinor - poolTake;
+              if (poolTake > 0) {
+                pool.availableMinor -= poolTake;
+                pool.reservedMinor = checkedMoneyInteger(
+                  BigInt(pool.reservedMinor) + BigInt(poolTake),
+                );
+                auth.poolReservedMinor = checkedMoneyInteger(
+                  BigInt(auth.poolReservedMinor ?? 0) + BigInt(poolTake),
+                );
+                appendPoolLedger(state, {
+                  ledgerEntryId: this.createId("pledger"),
+                  serviceId: service.serviceId,
+                  kind: "dedicated_pool_reservation",
+                  amount: {
+                    currency: alloc.offer.currency,
+                    amountMinor: poolTake,
+                  },
+                  occurredAt: nowIso,
+                  referenceId: auth.authorizationId,
+                });
+              }
+              if (walletTake > 0) {
+                balance.availableMinor -= walletTake;
+                balance.reservedMinor = checkedMoneyInteger(
+                  BigInt(balance.reservedMinor) + BigInt(walletTake),
+                );
+                auth.walletReservedMinor = checkedMoneyInteger(
+                  BigInt(auth.walletReservedMinor ?? auth.reservedMinor) +
+                    BigInt(walletTake),
+                );
+                appendLedger(state, {
+                  ledgerEntryId: this.createId("ledger"),
+                  accountId: alloc.accountId,
+                  kind: "reservation",
+                  amount: {
+                    currency: alloc.offer.currency,
+                    amountMinor: walletTake,
+                  },
+                  occurredAt: nowIso,
+                  referenceId: auth.authorizationId,
+                });
+              }
+              auth.reservedMinor = checkedMoneyInteger(
+                BigInt(auth.reservedMinor) + BigInt(topUpMinor),
+              );
+              alloc.reservedMinor = checkedMoneyInteger(
+                BigInt(alloc.reservedMinor) + BigInt(topUpMinor),
+              );
+              const nextLeaseIso = new Date(
+                nowMs + LEASE_RENEWAL_INCREMENT_SECONDS * 1000,
+              ).toISOString();
+              alloc.leaseExpiresAt = nextLeaseIso;
+              auth.expiresAt = nextLeaseIso;
+              delete alloc.graceStartedAt;
+              delete alloc.graceExpiresAt;
+              delete alloc.graceWarningsSent;
+              alloc.pendingCommands ??= [];
+              const cmdId = `grace:${alloc.allocationId}:recovered:${nowMs}`;
+              if (!alloc.pendingCommands.some((c) => c.commandId === cmdId)) {
+                if (alloc.pendingCommands.length >= MAX_PENDING_COMMANDS) {
+                  alloc.pendingCommands.shift();
+                }
+                alloc.pendingCommands.push({
+                  commandId: cmdId,
+                  command:
+                    "say [XMCL] Balance topped up! Server runtime has been extended.",
+                  createdAt: nowIso,
+                });
+              }
+              alloc.updatedAt = nowIso;
+              recoveredAllocations.push(alloc.allocationId);
+            }
+          }
+        }
+      }
+
+      return { renewedServices, recoveredAllocations };
+    });
+  }
+
+  private generateShareCode(): string {
+    const raw = `${this.createId("fnd")}${this.createId("aa")}`
+      .replace(/[^A-Za-z0-9]/g, "");
+    return raw.slice(0, 28);
+  }
+
+  async getFundingLink(accountId: string, serviceId: string): Promise<{
+    enabled: boolean;
+    shareCode?: string;
+    poolAvailableMinor: number;
+    poolReservedMinor: number;
+    currency: string;
+    estimatedHoursFromPool: number;
+    totalContributedMinor: number;
+    contributionCount: number;
+    recentContributions: Array<{
+      ledgerEntryId: string;
+      amount: Money;
+      occurredAt: string;
+      contributorLabel?: string;
+    }>;
+  }> {
+    return await this.store.read((state) => {
+      const service = state.dedicatedV1Services.get(serviceId);
+      if (!service || service.accountId !== accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      const summary = this.buildFundingSummary(state, service);
+      const recentContributions = state.dedicatedPoolLedger
+        .filter((e) =>
+          e.serviceId === serviceId && e.kind === "dedicated_pool_credit"
+        )
+        .slice(-20)
+        .reverse()
+        .map((e) => ({
+          ledgerEntryId: e.ledgerEntryId,
+          amount: e.amount,
+          occurredAt: e.occurredAt,
+          ...(e.contributorLabel ? { contributorLabel: e.contributorLabel } : {}),
+        }));
+      return {
+        enabled: summary.shareEnabled,
+        ...(summary.shareCode ? { shareCode: summary.shareCode } : {}),
+        poolAvailableMinor: summary.poolAvailableMinor,
+        poolReservedMinor: summary.poolReservedMinor,
+        currency: summary.currency,
+        estimatedHoursFromPool: summary.estimatedHoursFromPool,
+        totalContributedMinor: summary.totalContributedMinor,
+        contributionCount: summary.contributionCount,
+        recentContributions,
+      };
+    });
+  }
+
+  async enableFundingLink(input: {
+    accountId: string;
+    serviceId: string;
+    idempotencyKey: string;
+    rotate?: boolean;
+  }): Promise<{
+    enabled: true;
+    shareCode: string;
+    poolAvailableMinor: number;
+    poolReservedMinor: number;
+    totalContributedMinor: number;
+    contributionCount: number;
+  }> {
+    const idempKey = scopeKey(
+      input.accountId,
+      `funding_link_enable:${input.serviceId}`,
+      input.idempotencyKey,
+    );
+    const fingerprint = stableFingerprint({
+      serviceId: input.serviceId,
+      rotate: Boolean(input.rotate),
+    });
+    return await this.store.transaction((state) => {
+      const replay = state.idempotencies.get(idempKey);
+      if (replay) {
+        if (replay.fingerprint !== fingerprint) {
+          throw new AccountError(409, "idempotency_conflict");
+        }
+        return structuredClone(
+          replay.response as {
+            enabled: true;
+            shareCode: string;
+            poolAvailableMinor: number;
+            poolReservedMinor: number;
+            totalContributedMinor: number;
+            contributionCount: number;
+          },
+        );
+      }
+      const service = state.dedicatedV1Services.get(input.serviceId);
+      if (!service || service.accountId !== input.accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      if (service.status === "cancelled") {
+        throw new AccountError(409, "dedicated_service_not_active");
+      }
+      const nowIso = this.now().toISOString();
+      let link = state.dedicatedFundingLinks.get(service.serviceId);
+      if (!link) {
+        const shareCode = this.generateShareCode();
+        link = {
+          serviceId: service.serviceId,
+          accountId: service.accountId,
+          shareCode,
+          enabled: true,
+          totalContributedMinor: 0,
+          contributionCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        state.dedicatedFundingLinks.set(service.serviceId, link);
+        state.dedicatedFundingLinksByCode.set(shareCode, service.serviceId);
+      } else {
+        if (input.rotate || !link.enabled) {
+          state.dedicatedFundingLinksByCode.delete(link.shareCode);
+          if (input.rotate || !link.shareCode) {
+            link.shareCode = this.generateShareCode();
+          }
+          link.enabled = true;
+          link.updatedAt = nowIso;
+          state.dedicatedFundingLinksByCode.set(
+            link.shareCode,
+            service.serviceId,
+          );
+        }
+      }
+      const pool = poolBalanceOf(state, service.serviceId);
+      const result = {
+        enabled: true as const,
+        shareCode: link.shareCode,
+        poolAvailableMinor: pool.availableMinor,
+        poolReservedMinor: pool.reservedMinor,
+        totalContributedMinor: link.totalContributedMinor,
+        contributionCount: link.contributionCount,
+      };
+      state.idempotencies.set(idempKey, { fingerprint, response: result });
+      return result;
+    });
+  }
+
+  async disableFundingLink(input: {
+    accountId: string;
+    serviceId: string;
+    idempotencyKey: string;
+  }): Promise<{ enabled: false }> {
+    const idempKey = scopeKey(
+      input.accountId,
+      `funding_link_disable:${input.serviceId}`,
+      input.idempotencyKey,
+    );
+    const fingerprint = stableFingerprint({
+      serviceId: input.serviceId,
+      action: "disable",
+    });
+    return await this.store.transaction((state) => {
+      const replay = state.idempotencies.get(idempKey);
+      if (replay) {
+        if (replay.fingerprint !== fingerprint) {
+          throw new AccountError(409, "idempotency_conflict");
+        }
+        return replay.response as { enabled: false };
+      }
+      const service = state.dedicatedV1Services.get(input.serviceId);
+      if (!service || service.accountId !== input.accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      const link = state.dedicatedFundingLinks.get(service.serviceId);
+      if (link) {
+        state.dedicatedFundingLinksByCode.delete(link.shareCode);
+        link.enabled = false;
+        link.updatedAt = this.now().toISOString();
+      }
+      const result = { enabled: false as const };
+      state.idempotencies.set(idempKey, { fingerprint, response: result });
+      return result;
+    });
+  }
+
+  /**
+   * Public (unauthenticated) preview for a Friend AA share link.
+   * Strictly sanitized: ZERO owner email, ZERO accountId, ZERO IP/SSH/tokens.
+   */
+  async getPublicFundingPreview(shareCode: string): Promise<{
+    shareCode: string;
+    serviceName: string;
+    hostname?: string;
+    region: string;
+    regionLabel: string;
+    tier: string;
+    tierLabel: string;
+    hourlyMinor: number;
+    monthlyBaseMinor: number;
+    currency: string;
+    poolAvailableMinor: number;
+    estimatedHoursFromPool: number;
+    totalContributedMinor: number;
+    contributionCount: number;
+    minAmountMinor: number;
+    presetAmountsMinor: number[];
+  }> {
+    return await this.store.read((state) => {
+      const serviceId = state.dedicatedFundingLinksByCode.get(shareCode);
+      if (!serviceId) {
+        throw new AccountError(404, "funding_link_not_found");
+      }
+      const link = state.dedicatedFundingLinks.get(serviceId);
+      const service = state.dedicatedV1Services.get(serviceId);
+      if (!link || !link.enabled || !service || service.status === "cancelled") {
+        throw new AccountError(404, "funding_link_not_found");
+      }
+      const hydrated = this.hydrateServiceRecord(service, state);
+      const funding = hydrated.funding!;
+      const tier = service.offer.tier ?? "camp";
+      const tierLabel = tier === "village"
+        ? "Together Village"
+        : tier === "lodge"
+        ? "Together Lodge"
+        : "Together Camp";
+      return {
+        shareCode: link.shareCode,
+        serviceName: service.name,
+        ...(hydrated.hostname ? { hostname: hydrated.hostname } : {}),
+        region: service.offer.regionCode,
+        regionLabel: service.offer.regionName ?? service.offer.regionCode,
+        tier,
+        tierLabel,
+        hourlyMinor: service.offer.hourlyMinor,
+        monthlyBaseMinor: service.offer.monthlyBaseMinor,
+        currency: service.offer.currency,
+        poolAvailableMinor: funding.poolAvailableMinor,
+        estimatedHoursFromPool: funding.estimatedHoursFromPool,
+        totalContributedMinor: funding.totalContributedMinor,
+        contributionCount: funding.contributionCount,
+        minAmountMinor: 500,
+        presetAmountsMinor: [500, 1000, 2000],
+      };
+    });
+  }
+
+  /** Resolves an active shareCode to `{ serviceId, accountId }` for public order creation. */
+  async resolveActiveFundingLink(shareCode: string): Promise<{
+    serviceId: string;
+    accountId: string;
+    shareCode: string;
+  }> {
+    return await this.store.read((state) => {
+      const serviceId = state.dedicatedFundingLinksByCode.get(shareCode);
+      if (!serviceId) {
+        throw new AccountError(404, "funding_link_not_found");
+      }
+      const link = state.dedicatedFundingLinks.get(serviceId);
+      const service = state.dedicatedV1Services.get(serviceId);
+      if (!link || !link.enabled || !service || service.status === "cancelled") {
+        throw new AccountError(404, "funding_link_not_found");
+      }
+      return {
+        serviceId: service.serviceId,
+        accountId: service.accountId,
+        shareCode: link.shareCode,
       };
     });
   }

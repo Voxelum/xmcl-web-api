@@ -95,6 +95,16 @@ export interface AppConfig {
    * unique active XMCL cash-top-up product in WAFFO_STORE_ID.
    */
   WAFFO_PRODUCT_ID?: string;
+  /**
+   * Optional Waffo Pancake subscription product ID for XMCL Together Home.
+   * When omitted, the provider discovers the active subscription product
+   * tagged with `xmclProductType: "together_home_subscription"`.
+   */
+  WAFFO_PLUS_SUBSCRIPTION_PRODUCT_ID?: string;
+  /** Dedicated Rental v1 low-balance grace period in minutes (default: 20, clamped 0..30). */
+  DEDICATED_GRACE_PERIOD_MINUTES?: string;
+  /** Maximum unpaid grace debt in minor units (default: 50 = $0.50). */
+  DEDICATED_GRACE_MAX_DEBT_MINOR?: string;
   /** Expected webhook mode. Required to keep test and production credits isolated. */
   WAFFO_ENVIRONMENT?: "test" | "prod";
   /** Optional redirect after the hosted Waffo checkout succeeds. */

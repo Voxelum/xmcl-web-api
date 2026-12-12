@@ -16,6 +16,31 @@ export const MAX_LEAN_BUNDLE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 export const DEFAULT_IDLE_AUTO_STOP_MINUTES = 20;
 export const LEASE_RENEWAL_THRESHOLD_MS = 30 * 60 * 1000; // 30 minutes
 export const LEASE_RENEWAL_INCREMENT_SECONDS = 3600; // +1 hour
+export const DEFAULT_GRACE_PERIOD_MINUTES = 20;
+export const MAX_GRACE_PERIOD_MINUTES = 30;
+export const DEFAULT_GRACE_MAX_DEBT_MINOR = 50; // $0.50
+
+export function resolveGracePeriodMs(raw?: string): number {
+  const trimmed = raw?.trim();
+  if (!trimmed) return DEFAULT_GRACE_PERIOD_MINUTES * 60 * 1000;
+  if (!/^[0-9]+$/.test(trimmed)) return DEFAULT_GRACE_PERIOD_MINUTES * 60 * 1000;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    return DEFAULT_GRACE_PERIOD_MINUTES * 60 * 1000;
+  }
+  return Math.min(parsed, MAX_GRACE_PERIOD_MINUTES) * 60 * 1000;
+}
+
+export function resolveGraceMaxDebtMinor(raw?: string): number {
+  const trimmed = raw?.trim();
+  if (!trimmed) return DEFAULT_GRACE_MAX_DEBT_MINOR;
+  if (!/^[0-9]+$/.test(trimmed)) return DEFAULT_GRACE_MAX_DEBT_MINOR;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    return DEFAULT_GRACE_MAX_DEBT_MINOR;
+  }
+  return parsed;
+}
 
 export function sanitizeConsoleLine(raw: string): string {
   // deno-lint-ignore no-control-regex

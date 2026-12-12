@@ -1,4 +1,6 @@
 import {
+  type CashierLanguage,
+  type PaymentMethod,
   TaxCategory,
   WaffoPancake,
   WaffoPancakeError,
@@ -13,13 +15,107 @@ import type {
   ProviderReconciliationResult,
   PublicOrder,
 } from "./billing.ts";
-import type { Money } from "./ledger.ts";
+import type { BillingOrderIntent, Money } from "./ledger.ts";
+import type { DedicatedRentalV1Service } from "./dedicatedRentalV1.ts";
+import {
+  plusPassAmountMinor,
+  XMCL_PLUS_OFFER,
+  type XmclPlusPassMonths,
+  type XmclPlusService,
+} from "./xmclPlus.ts";
+
+const VALID_CASHIER_LANGUAGES = new Set<string>([
+  "en",
+  "zh-CN",
+  "zh-TW",
+  "ja",
+  "ko",
+  "es",
+  "fr",
+  "de",
+  "pt",
+  "ru",
+  "th",
+  "vi",
+  "id",
+  "ms",
+  "ar",
+]);
+
+export function sanitizeCashierLanguage(
+  raw: unknown,
+): CashierLanguage | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (VALID_CASHIER_LANGUAGES.has(trimmed)) {
+    return trimmed as CashierLanguage;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("zh")) {
+    return (lower.includes("tw") || lower.includes("hk") || lower.includes("hant")
+      ? "zh-TW"
+      : "zh-CN") as CashierLanguage;
+  }
+  if (lower.startsWith("ja")) return "ja" as CashierLanguage;
+  if (lower.startsWith("ko")) return "ko" as CashierLanguage;
+  if (lower.startsWith("en")) return "en" as CashierLanguage;
+  return undefined;
+}
+
+export function sanitizeSuccessUrl(
+  raw: unknown,
+  fallback?: string,
+): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return fallback;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "https:") return fallback;
+    const host = parsed.hostname.toLowerCase();
+    const allowed = host === "xmcl.app" ||
+      host.endsWith(".xmcl.app") ||
+      host.endsWith(".xmcl-page.pages.dev");
+    if (!allowed) return fallback;
+    return parsed.toString();
+  } catch {
+    return fallback;
+  }
+}
+
+export function sanitizeContributorLabel(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  // deno-lint-ignore no-control-regex
+  const cleaned = raw.replace(/[\r\n\x00-\x1f\x7f]/g, " ").trim();
+  if (!cleaned) return undefined;
+  return cleaned.slice(0, 32);
+}
+
+export interface WaffoCheckoutInput {
+  orderId: string;
+  amount: Money;
+  productKind?: "onetime" | "subscription";
+  buyerIdentity?: string;
+  buyerEmail?: string;
+  language?: string;
+  successUrl?: string;
+  metadata?: Record<string, string>;
+  includePaymentMethods?: PaymentMethod[];
+}
 
 export interface WaffoCheckoutProvider {
-  createCheckout(input: {
+  createCheckout(input: WaffoCheckoutInput): Promise<{
+    providerOrderId: string;
+    approvalUrl: string;
+  }>;
+  cancelSubscription?(providerOrderId: string): Promise<{
     orderId: string;
-    amount: Money;
-  }): Promise<{ providerOrderId: string; approvalUrl: string }>;
+    status: string;
+  }>;
+  reactivateSubscription?(input: {
+    buyerIdentity: string;
+    providerOrderId: string;
+  }): Promise<{ orderId: string; status: string }>;
+  isSubscriptionConfigured?(): Promise<boolean>;
 }
 
 export interface WaffoWebhookVerifier {
@@ -34,6 +130,7 @@ export interface WaffoSdkOptions {
   privateKey: string;
   storeId: string;
   productId?: string;
+  plusSubscriptionProductId?: string;
   environment: "test" | "prod";
   successUrl?: string;
   apiBaseUrl?: string;
@@ -114,6 +211,7 @@ export class WaffoSdkProvider
   implements WaffoCheckoutProvider, WaffoWebhookVerifier {
   private readonly client: WaffoPancake;
   private discoveredProductId?: Promise<string>;
+  private discoveredPlusSubProductId?: Promise<string | null>;
 
   constructor(private readonly options: WaffoSdkOptions) {
     if (
@@ -139,6 +237,85 @@ export class WaffoSdkProvider
       throw error;
     });
     return await this.discoveredProductId;
+  }
+
+  private async resolvePlusSubscriptionProductId(): Promise<string> {
+    if (this.options.plusSubscriptionProductId) {
+      return this.options.plusSubscriptionProductId;
+    }
+    this.discoveredPlusSubProductId ??= this.discoverPlusSubscriptionProductId()
+      .catch(() => {
+        this.discoveredPlusSubProductId = undefined;
+        return null;
+      });
+    const resolved = await this.discoveredPlusSubProductId;
+    if (!resolved) {
+      throw new AccountError(503, "waffo_subscription_not_configured");
+    }
+    return resolved;
+  }
+
+  async isSubscriptionConfigured(): Promise<boolean> {
+    if (this.options.plusSubscriptionProductId) return true;
+    try {
+      this.discoveredPlusSubProductId ??= this
+        .discoverPlusSubscriptionProductId().catch(() => {
+          this.discoveredPlusSubProductId = undefined;
+          return null;
+        });
+      return Boolean(await this.discoveredPlusSubProductId);
+    } catch {
+      return false;
+    }
+  }
+
+  private async discoverPlusSubscriptionProductId(): Promise<string | null> {
+    const result = await this.client.graphql.query<{
+      subscriptionProducts?: Array<{
+        id?: unknown;
+        metadata?: unknown;
+      }>;
+    }>({
+      query: `query XmclPlusSubscriptionProducts($storeId: String!) {
+        subscriptionProducts(
+          storeId: $storeId
+          filter: { status: { eq: "active" } }
+        ) {
+          id
+          metadata
+        }
+      }`,
+      variables: { storeId: this.options.storeId },
+    });
+    const matches = (result.data?.subscriptionProducts ?? []).filter(
+      (product) => {
+        if (
+          typeof product.id !== "string" ||
+          !/^PROD_[A-Za-z0-9]{22}$/.test(product.id)
+        ) {
+          return false;
+        }
+        let metadata = product.metadata;
+        if (typeof metadata === "string") {
+          try {
+            metadata = JSON.parse(metadata);
+          } catch {
+            return false;
+          }
+        }
+        if (
+          !metadata || typeof metadata !== "object" || Array.isArray(metadata)
+        ) {
+          return false;
+        }
+        const values = metadata as Record<string, unknown>;
+        return values.xmclProductType === "together_home_subscription";
+      },
+    );
+    if (result.errors?.length || matches.length !== 1) {
+      return null;
+    }
+    return matches[0].id as string;
   }
 
   private async discoverProductId() {
@@ -191,67 +368,164 @@ export class WaffoSdkProvider
     return matches[0].id as string;
   }
 
-  async createCheckout(input: { orderId: string; amount: Money }) {
+  private async postSignedAction<T>(
+    path: string,
+    params: Record<string, unknown>,
+  ): Promise<T> {
+    const body = JSON.stringify(params);
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const bodyHash = createHash("sha256").update(body).digest("base64");
+    const signer = createSign("sha256");
+    signer.update(`POST\n${path}\n${timestamp}\n${bodyHash}`);
+    const signature = signer.sign(
+      normalizePrivateKey(this.options.privateKey),
+      "base64",
+    );
+    const idempotencyKey = createHash("sha256").update(
+      `${this.options.merchantId}:${path}:${body}`,
+    ).digest("hex");
+    const response = await (this.options.fetchImpl ?? fetch)(
+      `${
+        (this.options.apiBaseUrl ?? "https://api.waffo.ai").replace(
+          /\/+$/,
+          "",
+        )
+      }${path}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Merchant-Id": this.options.merchantId,
+          "X-Timestamp": timestamp,
+          "X-Signature": signature,
+          "X-Idempotency-Key": idempotencyKey,
+        },
+        body,
+      },
+    );
+    const envelope = await response.json() as {
+      data?: T;
+      errors?: unknown[];
+    };
+    if (!response.ok || envelope.errors?.length || !envelope.data) {
+      throw new AccountError(503, "waffo_provider_unavailable");
+    }
+    return envelope.data;
+  }
+
+  async createCheckout(input: WaffoCheckoutInput) {
     try {
-      const params = {
-        productId: await this.resolveProductId(),
+      const productId = input.productKind === "subscription"
+        ? await this.resolvePlusSubscriptionProductId()
+        : await this.resolveProductId();
+      const language = sanitizeCashierLanguage(input.language);
+      const successUrl = sanitizeSuccessUrl(
+        input.successUrl,
+        this.options.successUrl,
+      );
+      const params: Record<string, unknown> = {
+        productId,
         currency: input.amount.currency,
         priceSnapshot: {
           amount: displayAmount(input.amount.amountMinor),
           taxCategory: TaxCategory.SaaS,
         },
         orderMerchantExternalId: input.orderId,
-        metadata: { xmclOrderId: input.orderId },
-        ...(this.options.successUrl
-          ? { successUrl: this.options.successUrl }
+        metadata: {
+          xmclOrderId: input.orderId,
+          ...(input.metadata ?? {}),
+        },
+        ...(successUrl ? { successUrl } : {}),
+        ...(language ? { language } : {}),
+        ...(input.buyerEmail ? { buyerEmail: input.buyerEmail } : {}),
+        ...(input.includePaymentMethods?.length
+          ? { includePaymentMethods: input.includePaymentMethods }
           : {}),
       };
-      const path = "/v1/actions/checkout/create-session";
-      const body = JSON.stringify(params);
-      const timestamp = Math.floor(Date.now() / 1000).toString();
-      const bodyHash = createHash("sha256").update(body).digest("base64");
-      const signer = createSign("sha256");
-      signer.update(`POST\n${path}\n${timestamp}\n${bodyHash}`);
-      const signature = signer.sign(
-        normalizePrivateKey(this.options.privateKey),
-        "base64",
-      );
-      const idempotencyKey = createHash("sha256").update(
-        `${this.options.merchantId}:${path}:${body}`,
-      ).digest("hex");
-      const response = await (this.options.fetchImpl ?? fetch)(
-        `${
-          (this.options.apiBaseUrl ?? "https://api.waffo.ai").replace(
-            /\/+$/,
-            "",
-          )
-        }${path}`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Merchant-Id": this.options.merchantId,
-            "X-Timestamp": timestamp,
-            "X-Signature": signature,
-            "X-Idempotency-Key": idempotencyKey,
+
+      const sessionPromise = this.postSignedAction<{
+        sessionId?: unknown;
+        checkoutUrl?: unknown;
+      }>("/v1/actions/checkout/create-session", params);
+
+      const tokenPromise = input.buyerIdentity
+        ? this.postSignedAction<{ token?: unknown }>(
+          "/v1/actions/auth/issue-session-token",
+          {
+            storeId: this.options.storeId,
+            buyerIdentity: input.buyerIdentity,
           },
-          body,
-        },
-      );
-      const envelope = await response.json() as {
-        data?: { sessionId?: unknown; checkoutUrl?: unknown };
-        errors?: unknown[];
-      };
+        ).then((res) => (typeof res.token === "string" ? res.token : undefined))
+          .catch(() => undefined)
+        : Promise.resolve(undefined);
+
+      const [sessionData, sessionToken] = await Promise.all([
+        sessionPromise,
+        tokenPromise,
+      ]);
+
       if (
-        !response.ok || envelope.errors?.length ||
-        typeof envelope.data?.sessionId !== "string" ||
-        typeof envelope.data.checkoutUrl !== "string"
+        typeof sessionData?.sessionId !== "string" ||
+        typeof sessionData.checkoutUrl !== "string"
       ) {
         throw new AccountError(503, "waffo_provider_unavailable");
       }
+      const approvalUrl = sessionToken
+        ? `${sessionData.checkoutUrl}#token=${encodeURIComponent(sessionToken)}`
+        : sessionData.checkoutUrl;
       return {
-        providerOrderId: envelope.data.sessionId,
-        approvalUrl: envelope.data.checkoutUrl,
+        providerOrderId: sessionData.sessionId,
+        approvalUrl,
+      };
+    } catch (error) {
+      if (
+        error instanceof WaffoPancakeError || error instanceof TypeError ||
+        error instanceof SyntaxError
+      ) {
+        throw new AccountError(503, "waffo_provider_unavailable");
+      }
+      throw error;
+    }
+  }
+
+  async cancelSubscription(
+    providerOrderId: string,
+  ): Promise<{ orderId: string; status: string }> {
+    try {
+      const result = await this.client.orders.cancelSubscription({
+        orderId: providerOrderId,
+      });
+      return {
+        orderId: result.orderId,
+        status: String(result.status),
+      };
+    } catch (error) {
+      if (
+        error instanceof WaffoPancakeError || error instanceof TypeError ||
+        error instanceof SyntaxError
+      ) {
+        throw new AccountError(503, "waffo_provider_unavailable");
+      }
+      throw error;
+    }
+  }
+
+  async reactivateSubscription(input: {
+    buyerIdentity: string;
+    providerOrderId: string;
+  }): Promise<{ orderId: string; status: string }> {
+    try {
+      const issued = await this.client.auth.issueSessionToken({
+        storeId: this.options.storeId,
+        buyerIdentity: input.buyerIdentity,
+      });
+      const result = await this.client.customer(issued.token)
+        .reactivateSubscription({
+          orderId: input.providerOrderId,
+        });
+      return {
+        orderId: result.orderId,
+        status: String(result.status),
       };
     } catch (error) {
       if (
@@ -279,6 +553,8 @@ export interface WaffoWebhookResult {
 }
 
 export const DEFAULT_MIN_TOP_UP_MINOR = 500;
+export const MAX_PUBLIC_FUNDING_MINOR = 50_000;
+export const MAX_STARTER_PACK_TOP_UP_MINOR = 50_000;
 
 export class WaffoService {
   private readonly minTopUpMinor: number;
@@ -290,7 +566,13 @@ export class WaffoService {
     private readonly expected: {
       storeId: string;
       environment: "test" | "prod";
-      recoverPaymentDue?: (accountId: string, at: Date) => Promise<unknown>;
+      recoverPaymentDue?: (
+        accountId: string,
+        at: Date,
+        specificServiceId?: string,
+      ) => Promise<unknown>;
+      plus?: XmclPlusService;
+      dedicated?: DedicatedRentalV1Service;
       now?: () => Date;
       minTopUpMinor?: number;
     },
@@ -298,10 +580,34 @@ export class WaffoService {
     this.minTopUpMinor = expected.minTopUpMinor ?? DEFAULT_MIN_TOP_UP_MINOR;
   }
 
+  async isSubscriptionConfigured(): Promise<boolean> {
+    if (!this.provider.isSubscriptionConfigured) return false;
+    return await this.provider.isSubscriptionConfigured();
+  }
+
+  async cancelProviderSubscription(providerOrderId: string) {
+    if (!this.provider.cancelSubscription) {
+      throw new AccountError(503, "waffo_provider_unavailable");
+    }
+    return await this.provider.cancelSubscription(providerOrderId);
+  }
+
+  async reactivateProviderSubscription(input: {
+    buyerIdentity: string;
+    providerOrderId: string;
+  }) {
+    if (!this.provider.reactivateSubscription) {
+      throw new AccountError(503, "waffo_provider_unavailable");
+    }
+    return await this.provider.reactivateSubscription(input);
+  }
+
   async createOrder(input: {
     accountId: string;
     idempotencyKey: string;
     amountMinor: number;
+    language?: string;
+    successUrl?: string;
   }): Promise<PublicOrder> {
     if (
       typeof input.amountMinor !== "number" ||
@@ -311,11 +617,248 @@ export class WaffoService {
       throw new AccountError(422, "top_up_below_minimum");
     }
     return await this.billing.createOrder({
-      ...input,
+      accountId: input.accountId,
+      idempotencyKey: input.idempotencyKey,
+      amountMinor: input.amountMinor,
       provider: "waffo",
+      intent: { kind: "wallet_top_up" },
+      productKind: "onetime",
       createProviderOrder: (orderId, amount) =>
-        this.provider.createCheckout({ orderId, amount }),
+        this.provider.createCheckout({
+          orderId,
+          amount,
+          productKind: "onetime",
+          buyerIdentity: input.accountId,
+          language: input.language,
+          successUrl: input.successUrl,
+          metadata: { xmclIntentKind: "wallet_top_up" },
+        }),
     });
+  }
+
+  async createTogetherHomeCheckout(input: {
+    accountId: string;
+    idempotencyKey: string;
+    mode: "subscription" | "pass";
+    months?: XmclPlusPassMonths;
+    language?: string;
+    successUrl?: string;
+  }): Promise<PublicOrder> {
+    if (input.mode !== "subscription" && input.mode !== "pass") {
+      throw new AccountError(422, "invalid_checkout_mode");
+    }
+    if (input.mode === "subscription") {
+      if (this.expected.plus) {
+        const existing = await this.expected.plus.status(input.accountId);
+        if (
+          existing &&
+          (existing.status === "active" || existing.status === "payment_due")
+        ) {
+          throw new AccountError(409, "plus_subscription_exists");
+        }
+      }
+      const intent: BillingOrderIntent = { kind: "plus_subscription" };
+      return await this.billing.createOrder({
+        accountId: input.accountId,
+        idempotencyKey: input.idempotencyKey,
+        amountMinor: XMCL_PLUS_OFFER.monthlyPriceMinor,
+        provider: "waffo",
+        intent,
+        productKind: "subscription",
+        createProviderOrder: (orderId, amount) =>
+          this.provider.createCheckout({
+            orderId,
+            amount,
+            productKind: "subscription",
+            buyerIdentity: input.accountId,
+            language: input.language,
+            successUrl: input.successUrl,
+            metadata: {
+              xmclIntentKind: "plus_subscription",
+              xmclAccountId: input.accountId,
+            },
+          }),
+      });
+    }
+
+    const months: XmclPlusPassMonths = input.months ?? 1;
+    if (months !== 1 && months !== 3 && months !== 12) {
+      throw new AccountError(422, "invalid_plus_pass_months");
+    }
+    const amountMinor = plusPassAmountMinor(months);
+    const intent: BillingOrderIntent = { kind: "plus_pass", months };
+    return await this.billing.createOrder({
+      accountId: input.accountId,
+      idempotencyKey: input.idempotencyKey,
+      amountMinor,
+      provider: "waffo",
+      intent,
+      productKind: "onetime",
+      createProviderOrder: (orderId, amount) =>
+        this.provider.createCheckout({
+          orderId,
+          amount,
+          productKind: "onetime",
+          buyerIdentity: input.accountId,
+          language: input.language,
+          successUrl: input.successUrl,
+          metadata: {
+            xmclIntentKind: "plus_pass",
+            xmclMonths: String(months),
+          },
+        }),
+    });
+  }
+
+  async createDedicatedStarterPackCheckout(input: {
+    accountId: string;
+    idempotencyKey: string;
+    offerId: string;
+    offerVersion: number;
+    name?: string;
+    subdomain?: string;
+    runtimeTopUpMinor?: number;
+    language?: string;
+    successUrl?: string;
+  }): Promise<PublicOrder> {
+    if (!this.expected.dedicated) {
+      throw new AccountError(503, "dedicated_unavailable");
+    }
+    const runtimeTopUpMinor = input.runtimeTopUpMinor ?? 500;
+    if (
+      typeof runtimeTopUpMinor !== "number" ||
+      !Number.isSafeInteger(runtimeTopUpMinor) ||
+      (runtimeTopUpMinor !== 0 &&
+        (runtimeTopUpMinor < 500 ||
+          runtimeTopUpMinor > MAX_STARTER_PACK_TOP_UP_MINOR))
+    ) {
+      throw new AccountError(422, "invalid_starter_pack_top_up");
+    }
+    const validated = await this.expected.dedicated.validateCreateInput({
+      offerId: input.offerId,
+      offerVersion: input.offerVersion,
+      name: input.name,
+      subdomain: input.subdomain,
+    });
+    const totalAmountMinor = validated.offer.monthlyBaseMinor +
+      runtimeTopUpMinor;
+    const intent: BillingOrderIntent = {
+      kind: "dedicated_starter_pack",
+      offerId: validated.offer.offerId,
+      offerVersion: validated.offer.version,
+      name: validated.name,
+      ...(validated.subdomain ? { subdomain: validated.subdomain } : {}),
+      runtimeTopUpMinor,
+    };
+    return await this.billing.createOrder({
+      accountId: input.accountId,
+      idempotencyKey: input.idempotencyKey,
+      amountMinor: totalAmountMinor,
+      provider: "waffo",
+      intent,
+      productKind: "onetime",
+      createProviderOrder: (orderId, amount) =>
+        this.provider.createCheckout({
+          orderId,
+          amount,
+          productKind: "onetime",
+          buyerIdentity: input.accountId,
+          language: input.language,
+          successUrl: input.successUrl,
+          metadata: {
+            xmclIntentKind: "dedicated_starter_pack",
+            xmclOfferId: validated.offer.offerId,
+          },
+        }),
+    });
+  }
+
+  async createPublicDedicatedFundingOrder(input: {
+    shareCode: string;
+    idempotencyKey: string;
+    amountMinor: number;
+    contributorLabel?: string;
+    language?: string;
+    successUrl?: string;
+  }): Promise<PublicOrder> {
+    if (!this.expected.dedicated) {
+      throw new AccountError(503, "dedicated_unavailable");
+    }
+    if (
+      typeof input.amountMinor !== "number" ||
+      !Number.isSafeInteger(input.amountMinor) ||
+      input.amountMinor < this.minTopUpMinor ||
+      input.amountMinor > MAX_PUBLIC_FUNDING_MINOR
+    ) {
+      throw new AccountError(422, "invalid_funding_amount");
+    }
+    const resolved = await this.expected.dedicated.resolveActiveFundingLink(
+      input.shareCode,
+    );
+    const contributorLabel = sanitizeContributorLabel(input.contributorLabel);
+    const intent: BillingOrderIntent = {
+      kind: "dedicated_service_funding",
+      serviceId: resolved.serviceId,
+      shareCode: resolved.shareCode,
+      ...(contributorLabel ? { contributorLabel } : {}),
+    };
+    return await this.billing.createOrder({
+      accountId: resolved.accountId,
+      idempotencyKey: input.idempotencyKey,
+      idempotencyScopePrefix: `public_funding:${resolved.shareCode}`,
+      amountMinor: input.amountMinor,
+      provider: "waffo",
+      intent,
+      productKind: "onetime",
+      createProviderOrder: (orderId, amount) =>
+        this.provider.createCheckout({
+          orderId,
+          amount,
+          productKind: "onetime",
+          // Anonymous friend checkout: omit buyerIdentity
+          language: input.language,
+          successUrl: input.successUrl,
+          metadata: {
+            xmclIntentKind: "dedicated_service_funding",
+            xmclServiceId: resolved.serviceId,
+          },
+        }),
+    });
+  }
+
+  async getPublicDedicatedFundingOrderStatus(
+    shareCode: string,
+    orderId: string,
+  ): Promise<{
+    orderId: string;
+    status: PublicOrder["status"];
+    cashAmount: Money;
+    fulfillment?: PublicOrder["fulfillment"];
+    poolAvailableMinor: number;
+    estimatedHoursFromPool: number;
+  }> {
+    if (!this.expected.dedicated) {
+      throw new AccountError(503, "dedicated_unavailable");
+    }
+    const order = await this.billing.getOrderInternal(orderId);
+    if (
+      !order ||
+      order.intent?.kind !== "dedicated_service_funding" ||
+      order.intent.shareCode !== shareCode
+    ) {
+      throw new AccountError(404, "order_not_found");
+    }
+    const preview = await this.expected.dedicated.getPublicFundingPreview(
+      shareCode,
+    );
+    return {
+      orderId: order.orderId,
+      status: order.status,
+      cashAmount: order.amount,
+      ...(order.fulfillment ? { fulfillment: order.fulfillment } : {}),
+      poolAvailableMinor: preview.poolAvailableMinor,
+      estimatedHoursFromPool: preview.estimatedHoursFromPool,
+    };
   }
 
   async reconcilePendingOrders(at: Date, limit?: number) {
@@ -381,6 +924,19 @@ export class WaffoService {
         throw new AccountError(422, "invalid_webhook_payload");
       }
       const refund = refundAmounts(event.data);
+      const existingOrder = await this.billing.getOrderInternal(
+        event.data.orderMerchantExternalId,
+      );
+      if (existingOrder?.intent?.kind === "dedicated_service_funding") {
+        const result = await this.billing.recordWaffoPoolRefund(
+          event.data.orderMerchantExternalId,
+          event.id,
+          rawBody,
+          refund.providerRefunded,
+          refund.cashRefunded,
+        );
+        return { accepted: true, duplicate: result.duplicate };
+      }
       const result = await this.billing.recordWaffoRefund(
         event.data.orderMerchantExternalId,
         event.id,
@@ -390,6 +946,116 @@ export class WaffoService {
       );
       return { accepted: true, duplicate: result.duplicate };
     }
+
+    const now = this.expected.now?.() ?? new Date();
+
+    if (event.eventType === WebhookEventType.SubscriptionActivated) {
+      if (!event.data?.orderId) {
+        throw new AccountError(422, "invalid_webhook_payload");
+      }
+      if (!this.expected.plus) {
+        return {
+          accepted: true,
+          duplicate: await this.billing.markWebhookDuplicate(event.id, rawBody),
+        };
+      }
+      const localOrder = event.data.orderMerchantExternalId
+        ? await this.billing.getOrderInternal(
+          event.data.orderMerchantExternalId,
+        )
+        : undefined;
+      const accountId = localOrder?.accountId ??
+        (typeof event.data.merchantProvidedBuyerIdentity === "string"
+          ? event.data.merchantProvidedBuyerIdentity
+          : undefined);
+      if (!accountId) {
+        throw new AccountError(422, "invalid_webhook_payload");
+      }
+      const activated = await this.expected.plus.activateFromWaffoSubscription({
+        accountId,
+        providerOrderId: event.data.orderId,
+        providerExternalId: event.data.orderMerchantExternalId,
+        webhookEventId: event.id,
+        rawBody,
+        currentPeriodStart: event.data.currentPeriodStart,
+        currentPeriodEnd: event.data.currentPeriodEnd,
+        paymentMethod: event.data.paymentMethod,
+        paymentLast4: event.data.paymentLast4,
+        at: now,
+      });
+      if (localOrder && activated.subscription) {
+        await this.billing.markSubscriptionOrderCompleted(
+          localOrder.orderId,
+          activated.subscription.subscriptionId,
+        );
+      }
+      return { accepted: true, duplicate: activated.duplicate };
+    }
+
+    if (event.eventType === WebhookEventType.SubscriptionPaymentSucceeded) {
+      if (!event.data?.orderId) {
+        throw new AccountError(422, "invalid_webhook_payload");
+      }
+      if (!this.expected.plus) {
+        return {
+          accepted: true,
+          duplicate: await this.billing.markWebhookDuplicate(event.id, rawBody),
+        };
+      }
+      const renewed = await this.expected.plus.renewFromWaffoSubscription({
+        providerOrderId: event.data.orderId,
+        providerExternalId: event.data.orderMerchantExternalId,
+        accountId: typeof event.data.merchantProvidedBuyerIdentity === "string"
+          ? event.data.merchantProvidedBuyerIdentity
+          : undefined,
+        webhookEventId: event.id,
+        rawBody,
+        currentPeriodStart: event.data.currentPeriodStart,
+        currentPeriodEnd: event.data.currentPeriodEnd,
+        paymentMethod: event.data.paymentMethod,
+        paymentLast4: event.data.paymentLast4,
+        at: now,
+      });
+      return { accepted: true, duplicate: renewed.duplicate };
+    }
+
+    if (
+      event.eventType === WebhookEventType.SubscriptionCanceling ||
+      event.eventType === WebhookEventType.SubscriptionUncanceled ||
+      event.eventType === WebhookEventType.SubscriptionPastDue ||
+      event.eventType === WebhookEventType.SubscriptionCanceled
+    ) {
+      if (!event.data?.orderId) {
+        throw new AccountError(422, "invalid_webhook_payload");
+      }
+      if (!this.expected.plus) {
+        return {
+          accepted: true,
+          duplicate: await this.billing.markWebhookDuplicate(event.id, rawBody),
+        };
+      }
+      const action =
+        event.eventType === WebhookEventType.SubscriptionCanceling
+          ? "canceling"
+          : event.eventType === WebhookEventType.SubscriptionUncanceled
+          ? "uncanceled"
+          : event.eventType === WebhookEventType.SubscriptionPastDue
+          ? "past_due"
+          : "canceled";
+      const updated = await this.expected.plus.applyWaffoSubscriptionLifecycle({
+        providerOrderId: event.data.orderId,
+        providerExternalId: event.data.orderMerchantExternalId,
+        accountId: typeof event.data.merchantProvidedBuyerIdentity === "string"
+          ? event.data.merchantProvidedBuyerIdentity
+          : undefined,
+        webhookEventId: event.id,
+        rawBody,
+        action,
+        at: now,
+      });
+      return { accepted: true, duplicate: updated.duplicate };
+    }
+
     if (event.eventType !== WebhookEventType.OrderCompleted) {
       return {
         accepted: true,
@@ -402,38 +1068,124 @@ export class WaffoService {
     ) {
       throw new AccountError(422, "invalid_webhook_payload");
     }
+
+    const orderId = event.data.orderMerchantExternalId;
+    const paidCash = paymentAmount(
+      event.data.currency,
+      event.data.subtotal ?? event.data.amount,
+    );
+    const paidTotal = paymentAmount(event.data.currency, event.data.amount);
+    const localOrder = await this.billing.getOrderInternal(orderId);
+
+    if (localOrder?.intent?.kind === "dedicated_service_funding") {
+      const poolResult = await this.billing.recordWaffoPoolCredit(
+        orderId,
+        event.id,
+        rawBody,
+        paidCash,
+        paidTotal,
+      );
+      if (!poolResult.duplicate && poolResult.accountId) {
+        if (this.expected.dedicated && poolResult.serviceId) {
+          await this.expected.dedicated.recoverGraceOrPastDue(
+            poolResult.accountId,
+            now,
+            poolResult.serviceId,
+          );
+        }
+        if (this.expected.recoverPaymentDue) {
+          await this.expected.recoverPaymentDue(
+            poolResult.accountId,
+            now,
+            poolResult.serviceId,
+          );
+        }
+      }
+      return { accepted: true, duplicate: poolResult.duplicate };
+    }
+
     const result = await this.billing.recordWaffoCredit(
-      event.data.orderMerchantExternalId,
+      orderId,
       event.id,
       rawBody,
-      paymentAmount(
-        event.data.currency,
-        event.data.subtotal ?? event.data.amount,
-      ),
-      paymentAmount(event.data.currency, event.data.amount),
+      paidCash,
+      paidTotal,
     );
-    if (result.accountId && this.expected.recoverPaymentDue) {
-      await this.expected.recoverPaymentDue(
-        result.accountId,
-        this.expected.now?.() ?? new Date(),
-      );
+
+    if (!result.duplicate && result.accountId && localOrder?.intent) {
+      if (localOrder.intent.kind === "plus_pass" && this.expected.plus) {
+        await this.expected.plus.fulfillDirectPass({
+          orderId,
+          accountId: result.accountId,
+          months: localOrder.intent.months,
+          at: now,
+        });
+      } else if (
+        localOrder.intent.kind === "dedicated_starter_pack" &&
+        this.expected.dedicated
+      ) {
+        const fulfilled = await this.expected.dedicated.fulfillStarterPack({
+          orderId,
+          accountId: result.accountId,
+          offerId: localOrder.intent.offerId,
+          offerVersion: localOrder.intent.offerVersion,
+          name: localOrder.intent.name,
+          subdomain: localOrder.intent.subdomain,
+        });
+        await this.billing.setOrderFulfillment(
+          orderId,
+          fulfilled.status === "fulfilled"
+            ? {
+              status: "fulfilled",
+              fulfilledAt: now.toISOString(),
+              serviceId: fulfilled.serviceId,
+            }
+            : {
+              status: "failed",
+              fulfilledAt: now.toISOString(),
+              errorCode: fulfilled.errorCode,
+            },
+        );
+      }
+    }
+
+    if (result.accountId) {
+      if (this.expected.dedicated) {
+        await this.expected.dedicated.recoverGraceOrPastDue(
+          result.accountId,
+          now,
+        );
+      }
+      if (this.expected.recoverPaymentDue) {
+        await this.expected.recoverPaymentDue(result.accountId, now);
+      }
     }
     return { accepted: true, duplicate: result.duplicate };
   }
 }
 
 export class FakeWaffoProvider implements WaffoCheckoutProvider {
-  readonly createCalls: Array<{ orderId: string; amount: Money }> = [];
+  readonly createCalls: Array<WaffoCheckoutInput> = [];
+  readonly cancelCalls: string[] = [];
+  readonly reactivateCalls: Array<{
+    buyerIdentity: string;
+    providerOrderId: string;
+  }> = [];
   private failedOnce = false;
 
   constructor(
     private readonly options: {
       failCreate?: boolean;
       failCreateOnce?: boolean;
+      subscriptionConfigured?: boolean;
     } = {},
   ) {}
 
-  async createCheckout(input: { orderId: string; amount: Money }) {
+  async isSubscriptionConfigured() {
+    return this.options.subscriptionConfigured ?? true;
+  }
+
+  async createCheckout(input: WaffoCheckoutInput) {
     this.createCalls.push(structuredClone(input));
     if (
       this.options.failCreate ||
@@ -446,6 +1198,19 @@ export class FakeWaffoProvider implements WaffoCheckoutProvider {
       providerOrderId: `cs_${input.orderId}`,
       approvalUrl: `https://checkout.waffo.invalid/${input.orderId}`,
     };
+  }
+
+  async cancelSubscription(providerOrderId: string) {
+    this.cancelCalls.push(providerOrderId);
+    return { orderId: providerOrderId, status: "canceling" };
+  }
+
+  async reactivateSubscription(input: {
+    buyerIdentity: string;
+    providerOrderId: string;
+  }) {
+    this.reactivateCalls.push(structuredClone(input));
+    return { orderId: input.providerOrderId, status: "active" };
   }
 }
 
