@@ -1306,6 +1306,7 @@ export class DedicatedV1Orchestrator {
 export function computeDedicatedV1JvmXmx(memoryGiB: number): string {
   if (memoryGiB >= 16) return "12G";
   if (memoryGiB >= 8) return "6G";
+  if (memoryGiB >= 6) return "4608M";
   return "2560M";
 }
 
