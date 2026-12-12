@@ -1,0 +1,73 @@
+name: Publish Dedicated Agent
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/dedicated-agent/**"
+      - ".github/workflows/publish-dedicated-agent.yml"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Additional image tag to publish"
+        required: false
+        default: "latest"
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/dedicated-agent/go.mod
+          cache-dependency-path: apps/dedicated-agent/go.mod
+
+      - name: Run Go tests
+        working-directory: apps/dedicated-agent
+        run: go test -v ./...
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve image tags
+        id: tags
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/voxelum/xmcl-dedicated-agent:latest"
+            echo "ghcr.io/voxelum/xmcl-dedicated-agent:sha-${GITHUB_SHA}"
+            if [ -n "${INPUT_TAG}" ] && [ "${INPUT_TAG}" != "latest" ]; then
+              echo "ghcr.io/voxelum/xmcl-dedicated-agent:${INPUT_TAG}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: apps/dedicated-agent
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
