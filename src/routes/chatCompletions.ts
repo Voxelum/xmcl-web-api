@@ -22,7 +22,13 @@ import {
   aiModelUnitMultiplier,
   AllowanceMeter,
   type OpenAiTokenUsage,
+  resolveAiEscalationMaxTurns,
+  resolveDeepSeekOverageMinorPer100kUnits,
 } from "../allowanceMetering.ts";
+import {
+  resolveDedicatedAiEscalationsPerPeriod,
+  resolvePlusAiEscalationsPerPeriod,
+} from "../xmclPlus.ts";
 import { isAccountInAllowlist } from "../accountAllowlist.ts";
 import {
   buildLauncherAgentSystemPrompt,
@@ -45,10 +51,17 @@ type AiEntitlementResolver = (
   c: Context<AppEnv>,
   accountId: string,
 ) => Promise<boolean>;
-type AiAllowanceMeter = Pick<
-  AllowanceMeter,
-  "reserveAi" | "releaseAi" | "settleAi"
->;
+type AiAllowanceMeter =
+  & Pick<
+    AllowanceMeter,
+    "reserveAi" | "releaseAi" | "settleAi"
+  >
+  & Partial<
+    Pick<
+      AllowanceMeter,
+      "reserveEscalationOrPayg" | "releaseAiCash" | "settleAiCash"
+    >
+  >;
 type AiAllowanceMeterResolver = (
   c: Context<AppEnv>,
 ) => Promise<AiAllowanceMeter>;
@@ -173,6 +186,7 @@ function parseChatRequest(bytes: Uint8Array, defaultModel: string) {
     body: serialized,
     stream: body.stream === true,
     providerOverride: launcherContext.provider,
+    escalationId: launcherContext.escalationId,
     maximumUnits: new TextEncoder().encode(serialized).byteLength +
       maxTokens * 4,
   };
@@ -281,6 +295,15 @@ function parseProviderHeader(
   return { valid: false };
 }
 
+function parseEscalationHeader(
+  value: string | undefined,
+): { valid: true; escalationId?: string } | { valid: false } {
+  if (!value) return { valid: true };
+  const trimmed = value.trim();
+  if (!/^[A-Za-z0-9._:-]{1,128}$/.test(trimmed)) return { valid: false };
+  return { valid: true, escalationId: trimmed };
+}
+
 export function createChatCompletionsRoutes(
   resolveAccount: AccountRuntimeResolver = getAccountRuntime,
   fetcher: AgnesFetch = defaultAgnesFetch,
@@ -289,8 +312,19 @@ export function createChatCompletionsRoutes(
     (await new BillingEntitlementReader(
       new MongoBillingStore(await c.get("getDb")()),
     ).read(accountId)).ai,
-  resolveMeter: AiAllowanceMeterResolver = async (c) =>
-    new AllowanceMeter(new MongoBillingStore(await c.get("getDb")())),
+  resolveMeter: AiAllowanceMeterResolver = async (c) => {
+    const config = resolveConfig(c);
+    return new AllowanceMeter(new MongoBillingStore(await c.get("getDb")()), {
+      currency: config.BILLING_CURRENCY ?? "USD",
+      dedicatedAiEscalationsPerPeriod: resolveDedicatedAiEscalationsPerPeriod(
+        config,
+      ),
+      plusAiEscalationsPerPeriod: resolvePlusAiEscalationsPerPeriod(config),
+      escalationMaxTurns: resolveAiEscalationMaxTurns(config),
+      deepSeekOverageMinorPer100kUnits:
+        resolveDeepSeekOverageMinorPer100kUnits(config),
+    });
+  },
   resolveAudit: AiAuditResolver = async (c) =>
     new MongoAiAuditRepository(await c.get("getDb")()),
 ) {
@@ -366,7 +400,10 @@ export function createChatCompletionsRoutes(
     const headerOverride = parseProviderHeader(
       c.req.header("x-xmcl-ai-provider"),
     );
-    if (!parsed || !headerOverride.valid) {
+    const escalationHeader = parseEscalationHeader(
+      c.req.header("x-xmcl-ai-escalation-id"),
+    );
+    if (!parsed || !headerOverride.valid || !escalationHeader.valid) {
       return openAiError(
         c,
         400,
@@ -375,6 +412,8 @@ export function createChatCompletionsRoutes(
       );
     }
     const providerOverride = parsed.providerOverride ?? headerOverride.provider;
+    const explicitEscalationId = parsed.escalationId ??
+      escalationHeader.escalationId;
 
     const accountId = c.get("xmclPrincipal")!.accountId;
     const unlimited = await isAccountInAllowlist(
@@ -420,30 +459,128 @@ export function createChatCompletionsRoutes(
       }
     };
     const meter = unlimited ? undefined : await resolveMeter(c);
+    type BillingMode =
+      | "unlimited"
+      | "units"
+      | "escalation_included"
+      | "escalation_continuation"
+      | "payg"
+      | "fallback";
+    let billingMode: BillingMode = unlimited ? "unlimited" : "units";
     let reserved = false;
+    let cashReserved = false;
     let allowedProviders: readonly AiProviderName[] | undefined;
+    const hasDeepSeek = parseDeepSeekApiKeys(config.DEEPSEEK_API_KEYS).length >
+      0;
 
     if (!unlimited && meter) {
-      reserved = await meter.reserveAi(
-        accountId,
-        authorizationId,
-        parsed.maximumUnits,
-      );
-      if (!reserved) {
-        const hasAgnes = parseOptionalAgnesApiKeys(config.AGNES_API_KEYS)
-          .length > 0;
-        if (hasAgnes) {
-          allowedProviders = ["agnes"];
-        } else {
+      const tryEscalationOrPayg = async () => {
+        if (!meter.reserveEscalationOrPayg) return undefined;
+        const escalationId = explicitEscalationId ?? authorizationId;
+        return await meter.reserveEscalationOrPayg(
+          accountId,
+          authorizationId,
+          escalationId,
+          parsed.maximumUnits,
+        );
+      };
+
+      const applyEscalationResult = (
+        result: Awaited<ReturnType<typeof tryEscalationOrPayg>>,
+      ): Response | "handled" | "unhandled" => {
+        if (!result) return "unhandled";
+        if (result.ok) {
+          billingMode = result.mode;
+          if (result.mode === "payg") cashReserved = true;
+          if (hasDeepSeek) allowedProviders = ["deepseek"];
+          return "handled";
+        }
+        if (result.reason === "no_escalation_entitlement") {
+          return "unhandled";
+        }
+        if (result.reason === "escalation_turn_limit_exceeded") {
           return openAiError(
             c,
-            402,
-            "The AI allowance for this billing period is exhausted",
-            "ai_allowance_exhausted",
+            429,
+            "This AI escalation session has reached the maximum number of turns. Start a new escalation.",
+            "ai_escalation_turn_limit_exceeded",
           );
+        }
+        return openAiError(
+          c,
+          402,
+          "Your free monthly AI escalations are exhausted. Top up your balance to continue with pay-as-you-go DeepSeek usage.",
+          "ai_balance_insufficient",
+        );
+      };
+
+      if (explicitEscalationId && meter.reserveEscalationOrPayg) {
+        const escalationOutcome = applyEscalationResult(
+          await tryEscalationOrPayg(),
+        );
+        if (escalationOutcome instanceof Response) return escalationOutcome;
+        if (escalationOutcome === "unhandled") {
+          reserved = await meter.reserveAi(
+            accountId,
+            authorizationId,
+            parsed.maximumUnits,
+          );
+          if (reserved) {
+            billingMode = "units";
+          } else {
+            const hasAgnes = parseOptionalAgnesApiKeys(config.AGNES_API_KEYS)
+              .length > 0;
+            if (hasAgnes) {
+              billingMode = "fallback";
+              allowedProviders = ["agnes"];
+            } else {
+              return openAiError(
+                c,
+                402,
+                "The AI allowance for this billing period is exhausted",
+                "ai_allowance_exhausted",
+              );
+            }
+          }
+        }
+      } else {
+        reserved = await meter.reserveAi(
+          accountId,
+          authorizationId,
+          parsed.maximumUnits,
+        );
+        if (reserved) {
+          billingMode = "units";
+        } else {
+          const escalationOutcome = applyEscalationResult(
+            await tryEscalationOrPayg(),
+          );
+          if (escalationOutcome instanceof Response) return escalationOutcome;
+          if (escalationOutcome === "unhandled") {
+            const hasAgnes = parseOptionalAgnesApiKeys(config.AGNES_API_KEYS)
+              .length > 0;
+            if (hasAgnes) {
+              billingMode = "fallback";
+              allowedProviders = ["agnes"];
+            } else {
+              return openAiError(
+                c,
+                402,
+                "The AI allowance for this billing period is exhausted",
+                "ai_allowance_exhausted",
+              );
+            }
+          }
         }
       }
     }
+
+    const releaseAnyReservation = async () => {
+      if (reserved && meter) await meter.releaseAi(authorizationId);
+      if (cashReserved && meter?.releaseAiCash) {
+        await meter.releaseAiCash(authorizationId);
+      }
+    };
 
     try {
       const cfBinding = c.env?.AI;
@@ -488,7 +625,7 @@ export function createChatCompletionsRoutes(
       );
       const upstream = dispatched.response;
       if (!upstream.ok) {
-        if (reserved && meter) await meter.releaseAi(authorizationId);
+        await releaseAnyReservation();
         await recordSettledAudit({
           provider: dispatched.provider,
           model: dispatched.model,
@@ -496,7 +633,7 @@ export function createChatCompletionsRoutes(
           statusClass: upstream.status >= 500 ? "5xx" : "4xx",
           failureCode: "upstream_rejected",
         });
-      } else if (reserved && meter) {
+      } else if ((reserved || cashReserved) && meter) {
         const multiplier = aiModelUnitMultiplier(
           dispatched.provider,
           dispatched.model,
@@ -508,10 +645,21 @@ export function createChatCompletionsRoutes(
             await usageResponse.text(),
           );
           if (!measured) {
-            await meter.releaseAi(authorizationId);
+            await releaseAnyReservation();
             throw new Error(
               `AI provider (${dispatched.provider}) response did not include token usage`,
             );
+          }
+          if (cashReserved && meter.settleAiCash) {
+            const settlement = await meter.settleAiCash(
+              authorizationId,
+              measured.usageId ?? authorizationId,
+              measured.usage,
+            );
+            return {
+              usage: measured.usage,
+              billedUnits: settlement.weightedUnits,
+            };
           }
           const settlement = await meter.settleAi(
             authorizationId,
@@ -571,10 +719,11 @@ export function createChatCompletionsRoutes(
       response.headers.set("cache-control", "no-store");
       response.headers.set("x-xmcl-ai-provider", dispatched.provider);
       response.headers.set("x-xmcl-ai-model", dispatched.model);
+      response.headers.set("x-xmcl-ai-billing-mode", billingMode);
       return response;
     } catch (error) {
       if (error instanceof AgnesConfigurationError) {
-        if (reserved && meter) await meter.releaseAi(authorizationId);
+        await releaseAnyReservation();
         await recordSettledAudit({
           outcome: "failed",
           statusClass: "5xx",
@@ -588,7 +737,7 @@ export function createChatCompletionsRoutes(
         );
       }
       if (error instanceof AgnesUpstreamError) {
-        if (reserved && meter) await meter.releaseAi(authorizationId);
+        await releaseAnyReservation();
         await recordSettledAudit({
           provider: error.provider,
           outcome: "failed",

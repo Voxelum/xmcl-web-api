@@ -32,7 +32,9 @@ const headers = { authorization: ["Bear", "er session"].join("") };
 Deno.test("Plus routes expose offer, subscription, and allowance projection", async () => {
   const offer = await app.request("/v1/xmcl-plus/offer", { headers });
   assert.equal(offer.status, 200);
-  assert.equal((await offer.json()).aiUnitsPerPeriod, 2_000_000);
+  const offerBody = await offer.json();
+  assert.equal(offerBody.aiUnitsPerPeriod, 0);
+  assert.equal(offerBody.aiEscalationsPerPeriod, 10);
 
   const created = await app.request("/v1/xmcl-plus/subscribe", {
     method: "POST",
@@ -45,5 +47,7 @@ Deno.test("Plus routes expose offer, subscription, and allowance projection", as
   assert.equal((await status.json()).status, "active");
 
   const allowances = await app.request("/v1/xmcl-plus/allowances", { headers });
-  assert.equal((await allowances.json()).aiUnits.included, 2_000_000);
+  const allowancesBody = await allowances.json();
+  assert.equal(allowancesBody.aiUnits.included, 0);
+  assert.equal(allowancesBody.aiEscalations.included, 10);
 });

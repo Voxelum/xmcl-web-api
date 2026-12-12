@@ -380,7 +380,7 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
   assert.equal(rel.confirmedAbsent, true);
   assert.equal(rel.charged.amountMinor, 26);
   assert.equal(rel.releasedReservation.amountMinor, 26);
-  assert.equal((await billing.balance("acc-s2")).available.amountMinor, 475);
+  assert.equal((await billing.balance("acc-s2")).available.amountMinor, 575);
 
   // 10. Start Gen2 -> reconcile -> bootstrap -> enroll receives Gen1 restoreUrl + restoreSha256!
   const g2Res = await app.request(

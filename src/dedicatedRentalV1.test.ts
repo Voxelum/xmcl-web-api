@@ -56,7 +56,7 @@ Deno.test("DedicatedRentalV1Service: subscribe -> reserve on start -> stop -> 1h
     reason: "staging test credit",
   });
 
-  // Subscribe ($4.99 base fee)
+  // Subscribe ($3.99 base fee)
   const svc = await dedicated.createService({
     accountId: "acc-1",
     offerId: "dedicated-tpe-4g",
@@ -65,7 +65,7 @@ Deno.test("DedicatedRentalV1Service: subscribe -> reserve on start -> stop -> 1h
     idempotencyKey: "sub-1",
   });
   assert.equal(svc.status, "active");
-  assert.equal((await billing.balance("acc-1")).available.amountMinor, 501);
+  assert.equal((await billing.balance("acc-1")).available.amountMinor, 601);
 
   // Idempotent replay returns exact same service without charging again
   const svcReplay = await dedicated.createService({
@@ -76,7 +76,7 @@ Deno.test("DedicatedRentalV1Service: subscribe -> reserve on start -> stop -> 1h
     idempotencyKey: "sub-1",
   });
   assert.equal(svcReplay.serviceId, svc.serviceId);
-  assert.equal((await billing.balance("acc-1")).available.amountMinor, 501);
+  assert.equal((await billing.balance("acc-1")).available.amountMinor, 601);
 
   // Start reserves 2 hours = $0.52 (52 minor at 26 minor/hr)
   const alloc = await dedicated.startService({
@@ -88,7 +88,7 @@ Deno.test("DedicatedRentalV1Service: subscribe -> reserve on start -> stop -> 1h
   assert.equal(alloc.stage, "creating");
   assert.equal(alloc.reservedMinor, 52);
   const afterStart = await billing.balance("acc-1");
-  assert.equal(afterStart.available.amountMinor, 449);
+  assert.equal(afterStart.available.amountMinor, 549);
   assert.equal(afterStart.reserved.amountMinor, 52);
 
   // Duplicate concurrent start while active is refused
@@ -124,7 +124,7 @@ Deno.test("DedicatedRentalV1Service: subscribe -> reserve on start -> stop -> 1h
   assert.equal(fin.allocation.usage.finalized, true);
 
   const afterRelease = await billing.balance("acc-1");
-  assert.equal(afterRelease.available.amountMinor, 475); // 1000 - 499 - 26
+  assert.equal(afterRelease.available.amountMinor, 575); // 1000 - 399 - 26
   assert.equal(afterRelease.reserved.amountMinor, 0);
 
   // Finalizing again is idempotent
@@ -135,7 +135,7 @@ Deno.test("DedicatedRentalV1Service: subscribe -> reserve on start -> stop -> 1h
     terminalStage: "released",
   });
   assert.equal(finAgain.releasedReservation.amountMinor, 0);
-  assert.equal((await billing.balance("acc-1")).available.amountMinor, 475);
+  assert.equal((await billing.balance("acc-1")).available.amountMinor, 575);
 });
 
 Deno.test("DedicatedRentalV1Service: failed start before readiness charges $0 and refunds 100% of reservation", async () => {
@@ -167,7 +167,7 @@ Deno.test("DedicatedRentalV1Service: failed start before readiness charges $0 an
   assert.equal(fin.charged.amountMinor, 0);
   assert.equal(fin.releasedReservation.amountMinor, 52);
   const bal = await billing.balance("acc-2");
-  assert.equal(bal.available.amountMinor, 101); // 600 - 499
+  assert.equal(bal.available.amountMinor, 201); // 600 - 399
   assert.equal(bal.reserved.amountMinor, 0);
 });
 

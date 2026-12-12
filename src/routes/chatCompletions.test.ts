@@ -535,3 +535,122 @@ Deno.test("chat completions hides Agnes keys on network failure", async () => {
   assert.equal(response.status, 502);
   assert.equal((await response.text()).includes("key-a"), false);
 });
+
+Deno.test("chat completions routes Dedicated/Plus escalations to DeepSeek, continues multi-turn free, then bills PAYG or returns 402 ai_balance_insufficient", async () => {
+  const { AllowanceMeter } = await import("../allowanceMetering.ts");
+  const { MemoryBillingStore } = await import("../ledger.ts");
+  const { DEFAULT_DEDICATED_V1_OFFERS } = await import(
+    "../dedicatedRentalV1.ts"
+  );
+  const store = new MemoryBillingStore();
+  const now = new Date("2026-08-12T00:00:00.000Z");
+  await store.transaction((state) => {
+    state.dedicatedV1Services.set("d1svc_chat", {
+      serviceId: "d1svc_chat",
+      accountId: "account",
+      name: "Camp",
+      offer: DEFAULT_DEDICATED_V1_OFFERS[0],
+      status: "active",
+      generation: 1,
+      currentPeriodStartedAt: "2026-08-01T00:00:00.000Z",
+      currentPeriodEndsAt: "2026-09-01T00:00:00.000Z",
+      createdAt: "2026-08-01T00:00:00.000Z",
+      updatedAt: "2026-08-01T00:00:00.000Z",
+    });
+    state.balances.set("account", { availableMinor: 10, reservedMinor: 0 });
+  });
+  const realMeter = new AllowanceMeter(store, {
+    now: () => now,
+    dedicatedAiEscalationsPerPeriod: 1,
+    plusAiEscalationsPerPeriod: 1,
+  });
+  const runtime = {
+    sessions: {
+      verify: async () => ({
+        sessionId: "session",
+        familyId: "family",
+        accountId: "account",
+        scopes: ["ai:invoke"],
+        issuedAt: "2026-07-22T10:00:00.000Z",
+        expiresAt: "2026-07-23T10:00:00.000Z",
+      }),
+    },
+  } as unknown as AccountRuntime;
+  const urls: string[] = [];
+  const app = new Hono<AppEnv>();
+  app.route(
+    "/",
+    createChatCompletionsRoutes(
+      () => Promise.resolve(runtime),
+      async (input) => {
+        urls.push(String(input));
+        return Response.json({
+          id: `chatcmpl_${urls.length}`,
+          choices: [{ message: { role: "assistant", content: "ok" } }],
+          usage: { prompt_tokens: 100, completion_tokens: 50 },
+        });
+      },
+      () => ({
+        AGNES_API_KEYS: JSON.stringify(["agnes-key"]),
+        DEEPSEEK_API_KEYS: JSON.stringify(["ds-key"]),
+      }),
+      async () => true,
+      async () => realMeter,
+      async () => ({ record: async () => "recorded" as const }),
+    ),
+  );
+  const request = (body: Record<string, unknown>) =>
+    app.fetch(
+      new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer session-token",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      }),
+    );
+
+  // Turn 1 of esc-1: included escalation routed to DeepSeek
+  const r1 = await request({
+    xmcl: { ...xmclContext(), escalationId: "esc-1" },
+    messages: [{ role: "user", content: "my server crashed" }],
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-xmcl-ai-provider"), "deepseek");
+  assert.equal(r1.headers.get("x-xmcl-ai-billing-mode"), "escalation_included");
+
+  // Turn 2 of esc-1: free continuation
+  const r2 = await request({
+    xmcl: { ...xmclContext(), escalationId: "esc-1" },
+    messages: [{ role: "user", content: "here is the log" }],
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(
+    r2.headers.get("x-xmcl-ai-billing-mode"),
+    "escalation_continuation",
+  );
+
+  // New esc-2: free quota exhausted -> PAYG from cash balance
+  const r3 = await request({
+    xmcl: { ...xmclContext(), escalationId: "esc-2" },
+    messages: [{ role: "user", content: "another issue" }],
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.headers.get("x-xmcl-ai-provider"), "deepseek");
+  assert.equal(r3.headers.get("x-xmcl-ai-billing-mode"), "payg");
+  const balAfterPayg = await store.read((s) => s.balances.get("account"));
+  assert.equal(balAfterPayg?.availableMinor, 9);
+  assert.equal(balAfterPayg?.reservedMinor, 0);
+
+  // Drain balance to 0 -> 402 ai_balance_insufficient
+  await store.transaction((state) => {
+    state.balances.set("account", { availableMinor: 0, reservedMinor: 0 });
+  });
+  const r4 = await request({
+    xmcl: { ...xmclContext(), escalationId: "esc-3" },
+    messages: [{ role: "user", content: "broke issue" }],
+  });
+  assert.equal(r4.status, 402);
+  assert.equal((await r4.json()).error.code, "ai_balance_insufficient");
+});

@@ -7,7 +7,11 @@ import type { Db } from "./db.ts";
 import { BillingService } from "./billing.ts";
 import { type CashRate, MongoBillingStore } from "./ledger.ts";
 import { WaffoSdkProvider, WaffoService } from "./waffo.ts";
-import { XmclPlusService } from "./xmclPlus.ts";
+import {
+  resolveDedicatedAiEscalationsPerPeriod,
+  resolvePlusAiEscalationsPerPeriod,
+  XmclPlusService,
+} from "./xmclPlus.ts";
 
 export interface BillingRuntime {
   billing: BillingService;
@@ -73,7 +77,13 @@ function parseRates(value: string | undefined): CashRate[] {
  */
 export function createBillingRuntime(
   db: Db,
-  config: Pick<AppConfig, "BILLING_CURRENCY" | "BILLING_RATES_JSON">,
+  config: Pick<
+    AppConfig,
+    | "BILLING_CURRENCY"
+    | "BILLING_RATES_JSON"
+    | "AI_DEDICATED_FREE_ESCALATIONS_PER_PERIOD"
+    | "AI_PLUS_FREE_ESCALATIONS_PER_PERIOD"
+  >,
 ): BillingRuntime {
   const rates = parseRates(config.BILLING_RATES_JSON);
   const store = new MongoBillingStore(db);
@@ -85,6 +95,10 @@ export function createBillingRuntime(
     billing,
     plus: new XmclPlusService(store, {
       currency: config.BILLING_CURRENCY ?? "USD",
+      dedicatedAiEscalationsPerPeriod: resolveDedicatedAiEscalationsPerPeriod(
+        config,
+      ),
+      plusAiEscalationsPerPeriod: resolvePlusAiEscalationsPerPeriod(config),
     }),
   };
 }
