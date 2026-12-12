@@ -910,6 +910,80 @@ export class DedicatedV1Orchestrator {
     };
   }
 
+  /** Issues a scoped Azure Blob PUT SAS URL for uploading a manual `.tar.gz` world archive. */
+  async prepareWorldUpload(input: {
+    accountId: string;
+    serviceId: string;
+    sha256: string;
+    sizeBytes: number;
+    expiresInSeconds?: number;
+  }) {
+    const { service } = await this.service.getService(
+      input.accountId,
+      input.serviceId,
+    );
+    const blobRegion = this.resolveConfiguredBlobRegion(
+      service.offer.regionCode,
+    );
+    const prepared = await this.service.prepareServiceWorldUpload({
+      accountId: input.accountId,
+      serviceId: input.serviceId,
+      sha256: input.sha256,
+      sizeBytes: input.sizeBytes,
+      blobPrefix: this.blobPrefix(),
+      ...(blobRegion ? { blobRegion } : {}),
+    });
+    const ttl = input.expiresInSeconds ?? 900;
+    const signer = await this.getBlobSigner(prepared.blobRegion);
+    const signed = await signer.presign(prepared.blobKey, "PUT", ttl);
+    const expiresAt = new Date(this.now().getTime() + ttl * 1000).toISOString();
+    return {
+      uploadId: prepared.uploadId,
+      uploadUrl: signed.url,
+      headers: {
+        "x-ms-blob-type": "BlockBlob",
+        ...(signed.headers ?? {}),
+      },
+      expiresAt,
+    };
+  }
+
+  /**
+   * Verifies that a previously prepared world archive blob exists in Azure Blob Storage
+   * with the exact expected `contentLength`, then atomically commits it as `service.canonical`.
+   */
+  async commitWorldUpload(input: {
+    accountId: string;
+    serviceId: string;
+    uploadId: string;
+  }) {
+    const pending = await this.service.getPendingWorldUploadForCommit({
+      accountId: input.accountId,
+      serviceId: input.serviceId,
+      uploadId: input.uploadId,
+    });
+    const signer = await this.getBlobSigner(pending.blobRegion);
+    let verified = false;
+    if (typeof signer.headObject === "function") {
+      const head = await signer.headObject(pending.blobKey);
+      verified = head.exists && head.contentLength === pending.sizeBytes;
+    } else {
+      verified = await signer.verifyExact({
+        key: pending.blobKey,
+        sha256: pending.sha256,
+        sizeBytes: pending.sizeBytes,
+      });
+    }
+    if (!verified) {
+      throw new AccountError(422, "world_upload_missing_or_size_mismatch");
+    }
+    return await this.service.commitServiceWorldUpload({
+      accountId: input.accountId,
+      serviceId: input.serviceId,
+      uploadId: input.uploadId,
+    });
+  }
+
   /**
    * Releases a broken bootstrapping VM and provisions a replacement VM (max 1 retry per allocation).
    */

@@ -71,6 +71,8 @@ export const MAX_RECENT_PRE_READY_FAILURES = 10;
 export const PRE_READY_FAILURE_RETENTION_MS = 24 * 60 * 60_000;
 export const WORLD_DOWNLOAD_WINDOW_MS = 24 * 60 * 60_000;
 export const MAX_WORLD_DOWNLOADS_PER_DAY = 3;
+export const WORLD_UPLOAD_WINDOW_MS = 60 * 60_000;
+export const MAX_WORLD_UPLOADS_PER_WINDOW = 10;
 
 export const DEDICATED_V1_TIER_LIMITS: Record<
   "camp" | "lodge" | "village",
