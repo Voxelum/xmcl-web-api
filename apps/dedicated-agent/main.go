@@ -33,15 +33,18 @@ import (
 )
 
 type Config struct {
-	ControlPlaneURL string `json:"controlPlaneUrl"`
-	AllocationID    string `json:"allocationId"`
-	InstanceID      string `json:"instanceId"`
-	EnrollmentToken string `json:"enrollmentToken"`
-	WorkDir         string `json:"workDir"`
-	JavaPath        string `json:"javaPath"`
-	Xmx             string `json:"xmx"`
-	ServerPort      int    `json:"serverPort"`
+	ControlPlaneURL  string `json:"controlPlaneUrl"`
+	AllocationID     string `json:"allocationId"`
+	InstanceID       string `json:"instanceId"`
+	EnrollmentToken  string `json:"enrollmentToken"`
+	WorkDir          string `json:"workDir"`
+	JavaPath         string `json:"javaPath"`
+	Xmx              string `json:"xmx"`
+	ServerPort       int    `json:"serverPort"`
+	MaxUptimeSeconds int    `json:"maxUptimeSeconds,omitempty"`
 }
+
+const defaultMaxUptime = 24 * time.Hour
 
 type LoaderSpec struct {
 	Kind      string `json:"kind"` // "vanilla" | "fabric" | "forge" | "neoforge" | "paper" | "quilt"
@@ -386,7 +389,21 @@ func (a *Agent) jvmTmpDir() (string, error) {
 
 func (a *Agent) jvmBaseArgs() []string {
 	tmpDir, err := a.jvmTmpDir()
-	args := []string{"-Xms512M", "-Xmx" + a.cfg.Xmx}
+	args := []string{
+		"-Xms512M",
+		"-Xmx" + a.cfg.Xmx,
+		// G1GC / Aikar-aligned flags for low-pause Minecraft server GC
+		"-XX:+UseG1GC",
+		"-XX:+ParallelRefProcEnabled",
+		"-XX:MaxGCPauseMillis=200",
+		"-XX:+UnlockExperimentalVMOptions",
+		"-XX:+DisableExplicitGC",
+		"-XX:G1NewSizePercent=30",
+		"-XX:G1MaxNewSizePercent=40",
+		"-XX:G1HeapRegionSize=8M",
+		"-XX:G1ReservePercent=20",
+		"-XX:InitiatingHeapOccupancyPercent=15",
+	}
 	if err == nil && tmpDir != "" {
 		// Systemd runs the agent with ProtectSystem=strict, making /tmp read-only
 		// unless explicitly allowed; point JVM & sqlite-jdbc (e.g. DistantHorizons)
@@ -703,7 +720,16 @@ func extractLeanBundleZip(zipPath, destDir string) error {
 	return nil
 }
 
+func (a *Agent) maxUptime() time.Duration {
+	if a.cfg.MaxUptimeSeconds > 0 {
+		return time.Duration(a.cfg.MaxUptimeSeconds) * time.Second
+	}
+	return defaultMaxUptime
+}
+
 func (a *Agent) runWatchdogLoop(ctx context.Context, interval time.Duration) string {
+	startedAt := time.Now()
+	maxUptime := a.maxUptime()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -712,6 +738,11 @@ func (a *Agent) runWatchdogLoop(ctx context.Context, interval time.Duration) str
 		case <-ctx.Done():
 			return "signal"
 		case <-ticker.C:
+			if time.Since(startedAt) >= maxUptime {
+				log.Printf("[agent] hard max uptime (%s) reached; initiating autonomous save-and-exit", maxUptime)
+				_, _ = a.heartbeatWithStopReason(ctx, "max_uptime_reached")
+				return "max_uptime_reached"
+			}
 			if time.Now().UnixMilli() >= a.getLeaseExpiresAt() {
 				log.Printf("[agent] funded lease expired locally; initiating autonomous stop")
 				return "lease_expired"

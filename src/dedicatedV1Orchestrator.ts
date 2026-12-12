@@ -1079,6 +1079,7 @@ export class DedicatedV1Orchestrator {
     if (!service.canonical) {
       throw new AccountError(404, "dedicated_world_snapshot_not_found");
     }
+    await this.service.recordWorldDownload(input.accountId, input.serviceId);
     const ttl = input.expiresInSeconds ?? 900;
     const signer = await this.getBlobSigner(service.canonical.blobRegion);
     const signed = await signer.presign(service.canonical.blobKey, "GET", ttl);

@@ -278,7 +278,11 @@ export interface WaffoWebhookResult {
   duplicate: boolean;
 }
 
+export const DEFAULT_MIN_TOP_UP_MINOR = 500;
+
 export class WaffoService {
+  private readonly minTopUpMinor: number;
+
   constructor(
     private readonly billing: BillingService,
     private readonly provider: WaffoCheckoutProvider,
@@ -288,14 +292,24 @@ export class WaffoService {
       environment: "test" | "prod";
       recoverPaymentDue?: (accountId: string, at: Date) => Promise<unknown>;
       now?: () => Date;
+      minTopUpMinor?: number;
     },
-  ) {}
+  ) {
+    this.minTopUpMinor = expected.minTopUpMinor ?? DEFAULT_MIN_TOP_UP_MINOR;
+  }
 
   async createOrder(input: {
     accountId: string;
     idempotencyKey: string;
     amountMinor: number;
   }): Promise<PublicOrder> {
+    if (
+      typeof input.amountMinor !== "number" ||
+      !Number.isSafeInteger(input.amountMinor) ||
+      input.amountMinor < this.minTopUpMinor
+    ) {
+      throw new AccountError(422, "top_up_below_minimum");
+    }
     return await this.billing.createOrder({
       ...input,
       provider: "waffo",

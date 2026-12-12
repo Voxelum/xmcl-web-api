@@ -101,7 +101,7 @@ function fixture() {
     billing,
     provider,
     new FakeWaffoWebhookVerifier(),
-    { storeId: "STO_xmcl", environment: "test" },
+    { storeId: "STO_xmcl", environment: "test", minTopUpMinor: 1 },
   );
   return {
     billing,

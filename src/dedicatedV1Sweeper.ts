@@ -14,6 +14,10 @@ import type { DedicatedComputeProvider } from "./dedicatedComputeProvider.ts";
 export interface DedicatedV1SweepOptions {
   /** Max time an allocation may stay in creating/bootstrapping/enrolled without reaching ready before forced cleanup (default: 15 min). */
   startupTimeoutMs?: number;
+  /** Max time an allocation may stay stuck in `stopping` before emergency force-release (default: 30 min). */
+  stoppingTimeoutMs?: number;
+  /** Hard maximum lifetime for any `ready` allocation before system stop is requested (default: 24 hours). */
+  maxAllocationTtlMs?: number;
   /** Grace period after leaseExpiresAt before marking allocation stop (default: 0 ms). */
   leaseExpiryGraceMs?: number;
   /** Minimum age before an untracked `xmcl-d1-*` LightNode VM is reaped as an orphan (default: 0 = reap immediately when absent from DB). */
@@ -39,6 +43,8 @@ export interface DedicatedV1SweepResult {
   cleanedStuckStartups: string[];
   reapedOrphanInstances: string[];
   quarantinedUnsaved: string[];
+  forceReleasedStuckStopping: string[];
+  maxTtlStops: string[];
   errors: Array<{ target: string; error: string }>;
 }
 
@@ -68,6 +74,8 @@ export async function runDedicatedV1ScheduledSweep(
   const now = options.now ?? (() => new Date());
   const nowMs = now().getTime();
   const startupTimeoutMs = options.startupTimeoutMs ?? 15 * 60_000;
+  const stoppingTimeoutMs = options.stoppingTimeoutMs ?? 30 * 60_000;
+  const maxAllocationTtlMs = options.maxAllocationTtlMs ?? 24 * 60 * 60_000;
   const leaseGraceMs = options.leaseExpiryGraceMs ?? 0;
   const orphanPrefix = options.orphanNamePrefix ?? "xmcl-d1-";
   const maxStartupAdvances = options.maxStartupAdvancesPerTick ?? 4;
@@ -85,6 +93,8 @@ export async function runDedicatedV1ScheduledSweep(
     cleanedStuckStartups: [],
     reapedOrphanInstances: [],
     quarantinedUnsaved: [],
+    forceReleasedStuckStopping: [],
+    maxTtlStops: [],
     errors: [],
   };
 
@@ -98,6 +108,8 @@ export async function runDedicatedV1ScheduledSweep(
         alloc,
         nowMs,
         startupTimeoutMs,
+        stoppingTimeoutMs,
+        maxAllocationTtlMs,
         leaseGraceMs,
         sshUnreachableReplaceMs,
         controlPlaneOrigin,
@@ -215,6 +227,8 @@ async function sweepSingleAllocation(
   alloc: DedicatedV1AllocationRecord,
   nowMs: number,
   startupTimeoutMs: number,
+  stoppingTimeoutMs: number,
+  maxAllocationTtlMs: number,
   leaseGraceMs: number,
   sshUnreachableReplaceMs: number,
   controlPlaneOrigin: string,
@@ -327,6 +341,34 @@ async function sweepSingleAllocation(
     }
   }
 
+  if (alloc.stage === "stopping") {
+    const stopAnchorMs = Date.parse(alloc.stoppedAt || alloc.updatedAt);
+    if (
+      Number.isFinite(stopAnchorMs) &&
+      nowMs - stopAnchorMs >= stoppingTimeoutMs
+    ) {
+      await orchestrator.releaseAllocation(alloc.allocationId, {
+        forceEmergency: true,
+      });
+      result.quarantinedUnsaved.push(alloc.allocationId);
+      result.forceReleasedStuckStopping.push(alloc.allocationId);
+      return false;
+    }
+  }
+
+  if (alloc.stage === "ready" && alloc.desiredState !== "stop") {
+    const createdMs = Date.parse(alloc.createdAt);
+    if (
+      Number.isFinite(createdMs) &&
+      nowMs - createdMs >= maxAllocationTtlMs
+    ) {
+      await service.requestStopBySystem(alloc.allocationId, "max_ttl_reached");
+      await orchestrator.syncDnsDeleteForService(alloc.serviceId);
+      result.maxTtlStops.push(alloc.allocationId);
+      return false;
+    }
+  }
+
   const leaseMs = Date.parse(alloc.leaseExpiresAt);
   if (Number.isFinite(leaseMs) && nowMs >= leaseMs + leaseGraceMs) {
     if (alloc.stage === "ready" && alloc.desiredState !== "stop") {
@@ -339,7 +381,7 @@ async function sweepSingleAllocation(
       return false;
     }
     if (alloc.stage === "stopping") {
-      // Never force-delete an unsaved running/stopping world; flag for operator/agent recovery
+      // Within stoppingTimeoutMs: do not force-delete unsaved world yet; flag for recovery
       result.quarantinedUnsaved.push(alloc.allocationId);
     }
   }
