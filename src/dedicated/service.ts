@@ -31,6 +31,7 @@ import {
   DEFAULT_GRACE_MAX_DEBT_MINOR,
   DEFAULT_GRACE_PERIOD_MINUTES,
   DEFAULT_IDLE_AUTO_STOP_MINUTES,
+  DEFAULT_PAST_DUE_RECLAIM_MS,
   FAILED_START_WINDOW_MS,
   LEASE_RENEWAL_INCREMENT_SECONDS,
   LEASE_RENEWAL_THRESHOLD_MS,
@@ -136,6 +137,8 @@ export interface DedicatedV1ServiceRecord {
   recentWorldUploads?: string[];
   /** Bounded unpaid grace debt in minor units (settled on next top-up/start). */
   graceDebtMinor?: number;
+  /** ISO timestamp when this service first entered `past_due` status (cleared on renewal). */
+  pastDueSince?: string;
   /** Hydrated server-exclusive friend funding pool summary (not persisted on record). */
   funding?: DedicatedV1ServiceFundingSummary;
   currentPeriodStartedAt: string;
@@ -259,10 +262,12 @@ export interface DedicatedV1ServiceOptions {
   initialReservationSeconds?: number;
   /** Optional DNS suffix for dynamic subdomains (e.g. "play-staging.xmcl.app" or "play.xmcl.app"). */
   dnsBaseDomain?: string;
-  /** Low-balance grace period duration in milliseconds (default: 20 minutes; 0 disables). */
+  /** Grace period duration in milliseconds (default: 20 minutes; 0 disables). */
   gracePeriodMs?: number;
   /** Max bounded unpaid grace debt in minor units (default: 50 = $0.50). */
   graceMaxDebtMinor?: number;
+  /** How long a `past_due` service may remain unpaid before automatic cancellation & subdomain release (default: 14 days; 0 disables). */
+  pastDueReclaimMs?: number;
 }
 
 
@@ -275,6 +280,7 @@ export class DedicatedRentalV1Service {
   private readonly dnsBaseDomain?: string;
   private readonly gracePeriodMs: number;
   private readonly graceMaxDebtMinor: number;
+  private readonly pastDueReclaimMs: number;
 
   constructor(
     private readonly store: BillingStore,
@@ -290,6 +296,8 @@ export class DedicatedRentalV1Service {
       DEFAULT_GRACE_PERIOD_MINUTES * 60 * 1000;
     this.graceMaxDebtMinor = options.graceMaxDebtMinor ??
       DEFAULT_GRACE_MAX_DEBT_MINOR;
+    this.pastDueReclaimMs = options.pastDueReclaimMs ??
+      DEFAULT_PAST_DUE_RECLAIM_MS;
   }
 
   private buildFundingSummary(
@@ -2011,6 +2019,7 @@ export class DedicatedRentalV1Service {
     examined: number;
     renewed: string[];
     markedPastDue: string[];
+    reclaimedPastDue: Array<{ serviceId: string; hostname?: string }>;
   }> {
     const nowMs = now.getTime();
     const nowIso = now.toISOString();
@@ -2018,6 +2027,7 @@ export class DedicatedRentalV1Service {
       let examined = 0;
       const renewed: string[] = [];
       const markedPastDue: string[] = [];
+      const reclaimedPastDue: Array<{ serviceId: string; hostname?: string }> = [];
 
       for (const service of state.dedicatedV1Services.values()) {
         if (service.status === "cancelled") continue;
@@ -2050,6 +2060,7 @@ export class DedicatedRentalV1Service {
           service.currentPeriodStartedAt = nextStart.toISOString();
           service.currentPeriodEndsAt = nextEnd.toISOString();
           service.status = "active";
+          delete service.pastDueSince;
           service.updatedAt = nowIso;
 
           if (poolTake > 0) {
@@ -2086,13 +2097,47 @@ export class DedicatedRentalV1Service {
         } else {
           if (service.status !== "past_due") {
             service.status = "past_due";
+            service.pastDueSince = nowIso;
             service.updatedAt = nowIso;
+          } else if (!service.pastDueSince) {
+            service.pastDueSince = service.currentPeriodEndsAt;
           }
-          markedPastDue.push(service.serviceId);
+
+          const pastDueAnchorMs = Date.parse(
+            service.pastDueSince ?? service.currentPeriodEndsAt,
+          );
+          const hasNonTerminalAllocation = (() => {
+            if (!service.activeAllocationId) return false;
+            const current = state.dedicatedV1Allocations.get(
+              service.activeAllocationId,
+            );
+            return Boolean(
+              current && current.stage !== "released" &&
+                current.stage !== "failed",
+            );
+          })();
+
+          if (
+            this.pastDueReclaimMs > 0 &&
+            !hasNonTerminalAllocation &&
+            Number.isFinite(pastDueAnchorMs) &&
+            nowMs - pastDueAnchorMs >= this.pastDueReclaimMs
+          ) {
+            const hostname = service.hostname ??
+              buildServiceHostname(service.subdomain, this.dnsBaseDomain);
+            service.status = "cancelled";
+            service.updatedAt = nowIso;
+            reclaimedPastDue.push({
+              serviceId: service.serviceId,
+              ...(hostname ? { hostname } : {}),
+            });
+          } else {
+            markedPastDue.push(service.serviceId);
+          }
         }
       }
 
-      return { examined, renewed, markedPastDue };
+      return { examined, renewed, markedPastDue, reclaimedPastDue };
     });
   }
 
@@ -2545,6 +2590,7 @@ export class DedicatedRentalV1Service {
           service.currentPeriodStartedAt = nowIso;
           service.currentPeriodEndsAt = addCalendarMonth(at).toISOString();
           service.status = "active";
+          delete service.pastDueSince;
           service.updatedAt = nowIso;
           if (poolTake > 0) {
             appendPoolLedger(state, {

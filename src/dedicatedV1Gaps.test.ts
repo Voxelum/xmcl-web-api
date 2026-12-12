@@ -482,3 +482,138 @@ Deno.test("P1: console logs/commands, failure reporting, settings, world downloa
     "https://meta.quiltmc.org/v3/versions/loader/1.20.1/0.26.4/server/jar",
   );
 });
+
+Deno.test("past_due auto-reclaim: holds subdomain during 14d window, clears on recovery, reclaims after 14d, skips when allocation active", async () => {
+  const store = new MemoryBillingStore();
+  let nowMs = Date.parse("2026-04-01T00:00:00.000Z");
+  const now = () => new Date(nowMs);
+  const billing = new BillingService(store, { currency: "USD", rates: [], now });
+  const svc = new DedicatedRentalV1Service(store, {
+    currency: "USD",
+    now,
+    dnsBaseDomain: "play-staging.xmcl.app",
+    gracePeriodMs: 0,
+  });
+
+  const offer = DEFAULT_DEDICATED_V1_OFFERS.find((o) => o.offerId === "together-camp-tpe")!;
+
+  // 1) Service A: enters past_due on missed monthly renewal, holds subdomain during 14-day window,
+  //    then recovers before 14 days (clears pastDueSince and returns to active).
+  await fundAccount(billing, "acc_a", offer.monthlyBaseMinor, "fund_a_1");
+  const svcA = await svc.createService({
+    accountId: "acc_a",
+    offerId: offer.offerId,
+    offerVersion: 1,
+    subdomain: "alpha-camp",
+    idempotencyKey: "create_a",
+  });
+
+  // Advance past 1st month (May 2) with 0 balance -> enters past_due & records pastDueSince
+  nowMs = Date.parse("2026-05-02T00:00:00.000Z");
+  const r1 = await svc.renewDueServices(now());
+  assert.deepEqual(r1.markedPastDue, [svcA.serviceId]);
+  assert.deepEqual(r1.reclaimedPastDue, []);
+  const aPastDue = await svc.getService("acc_a", svcA.serviceId);
+  assert.equal(aPastDue.service.status, "past_due");
+  assert.equal(aPastDue.service.pastDueSince, "2026-05-02T00:00:00.000Z");
+
+  // During the 14-day window (day 13), subdomain is still held and another user cannot claim it
+  nowMs = Date.parse("2026-05-15T00:00:00.000Z");
+  const r2 = await svc.renewDueServices(now());
+  assert.deepEqual(r2.reclaimedPastDue, []);
+  await fundAccount(billing, "acc_b", offer.monthlyBaseMinor, "fund_b_1");
+  await assert.rejects(
+    () =>
+      svc.createService({
+        accountId: "acc_b",
+        offerId: offer.offerId,
+        offerVersion: 1,
+        subdomain: "alpha-camp",
+        idempotencyKey: "steal_a_early",
+      }),
+    (err: unknown) => err instanceof AccountError && err.code === "subdomain_taken",
+  );
+
+  // Paying/recovering before 14 days clears pastDueSince and returns to active
+  await fundAccount(billing, "acc_a", offer.monthlyBaseMinor * 2, "fund_a_recover");
+  const recovered = await svc.recoverGraceOrPastDue("acc_a", now());
+  assert.deepEqual(recovered.renewedServices, [svcA.serviceId]);
+  const aRecovered = await svc.getService("acc_a", svcA.serviceId);
+  assert.equal(aRecovered.service.status, "active");
+  assert.equal(aRecovered.service.pastDueSince, undefined);
+
+  // 2) Service B: enters past_due and stays unpaid for 14 days (no active allocation) -> auto-reclaimed
+  //    acc_b currently has exactly 1x monthlyBaseMinor, so creating svcB leaves 0 balance for renewal.
+  const svcB = await svc.createService({
+    accountId: "acc_b",
+    offerId: offer.offerId,
+    offerVersion: 1,
+    subdomain: "beta-camp",
+    idempotencyKey: "create_b",
+  });
+
+  // Advance past svcB's period end (June 16) -> enters past_due
+  nowMs = Date.parse("2026-06-16T00:00:00.000Z");
+  const rB1 = await svc.renewDueServices(now());
+  assert.ok(rB1.markedPastDue.includes(svcB.serviceId));
+  assert.deepEqual(rB1.reclaimedPastDue, []);
+
+  // Advance 14 days (June 30) -> transitions to cancelled, returned in reclaimedPastDue, subdomain freed
+  nowMs = Date.parse("2026-06-30T00:00:00.000Z");
+  const rB2 = await svc.renewDueServices(now());
+  assert.deepEqual(rB2.reclaimedPastDue, [
+    {
+      serviceId: svcB.serviceId,
+      hostname: "beta-camp.play-staging.xmcl.app",
+    },
+  ]);
+  const bCancelled = await svc.getService("acc_b", svcB.serviceId);
+  assert.equal(bCancelled.service.status, "cancelled");
+
+  // Another user can immediately claim the same subdomain
+  await fundAccount(billing, "acc_c", offer.monthlyBaseMinor, "fund_c_1");
+  const svcC = await svc.createService({
+    accountId: "acc_c",
+    offerId: offer.offerId,
+    offerVersion: 1,
+    subdomain: "beta-camp",
+    idempotencyKey: "claim_beta_by_c",
+  });
+  assert.equal(svcC.subdomain, "beta-camp");
+  assert.equal(svcC.status, "active");
+
+  // 3) Service D: past_due >= 14 days with a non-terminal allocation active -> must NOT cancel prematurely
+  await fundAccount(
+    billing,
+    "acc_d",
+    offer.monthlyBaseMinor + offer.hourlyMinor * 2,
+    "fund_d_1",
+  );
+  const svcD = await svc.createService({
+    accountId: "acc_d",
+    offerId: offer.offerId,
+    offerVersion: 1,
+    subdomain: "delta-camp",
+    idempotencyKey: "create_d",
+  });
+  await svc.startService({
+    accountId: "acc_d",
+    serviceId: svcD.serviceId,
+    idempotencyKey: "start_d",
+  });
+
+  // Advance past svcD's period end (Aug 1) -> enters past_due
+  nowMs = Date.parse("2026-08-01T00:00:00.000Z");
+  const rD1 = await svc.renewDueServices(now());
+  assert.ok(rD1.markedPastDue.includes(svcD.serviceId));
+
+  // Advance 20 days (Aug 21) while allocation is still non-terminal -> must NOT reclaim
+  nowMs = Date.parse("2026-08-21T00:00:00.000Z");
+  const rD2 = await svc.renewDueServices(now());
+  assert.equal(
+    rD2.reclaimedPastDue.some((x) => x.serviceId === svcD.serviceId),
+    false,
+  );
+  const dStillPastDue = await svc.getService("acc_d", svcD.serviceId);
+  assert.equal(dStillPastDue.service.status, "past_due");
+});
