@@ -1,10 +1,6 @@
 import { Buffer } from "node:buffer";
-import { createAzureBlobSasSigner } from "./azureBlobSas.ts";
 import { AzureAciComputeProvider } from "./azureAci.ts";
-import {
-  CloudflareDnsClient,
-  type DedicatedV1DnsProvider,
-} from "./cloudflareDns.ts";
+import type { DedicatedV1DnsProvider } from "./cloudflareDns.ts";
 import {
   type DedicatedComputeProvider,
   type DedicatedComputeProviderKind,
@@ -14,6 +10,18 @@ import {
   parseAzureRegionMap,
   resolveDedicatedComputeProviderKind,
 } from "./dedicatedRuntime.ts";
+import {
+  readDedicatedSecret,
+  resolveBlobSigner,
+  resolveConfiguredBlobRegion as resolveConfiguredBlobRegionHelper,
+  type SecretBindingLike,
+  type SecretValue,
+} from "./dedicated/blobStore.ts";
+import {
+  syncDnsDeleteForHostname,
+  syncDnsSubdomainTransition,
+  syncDnsUpsertForHostname,
+} from "./dedicated/dnsSync.ts";
 import { LightNodeOpenApiClient } from "./lightnode.ts";
 import {
   type DedicatedV1SshBootstrapOptions,
@@ -35,20 +43,11 @@ import {
 } from "./dedicatedRentalV1.ts";
 import { AccountError } from "./account.ts";
 
-export interface SecretBindingLike {
-  get(): Promise<string>;
-}
-
-export type SecretValue = string | SecretBindingLike | undefined;
-
-export async function readDedicatedSecret(
-  binding: SecretValue,
-): Promise<string | undefined> {
-  if (!binding) return undefined;
-  if (typeof binding === "string") return binding;
-  if (typeof binding.get === "function") return await binding.get();
-  return undefined;
-}
+export {
+  readDedicatedSecret,
+  type SecretBindingLike,
+  type SecretValue,
+};
 
 export interface DedicatedV1RuntimeEnv {
   MOT_V1_ENABLED?: string;
@@ -327,132 +326,16 @@ export class DedicatedV1Orchestrator {
     });
   }
 
-  private parseBlobRegions(): Record<
-    string,
-    { accountName: string; endpoint: string; container: string }
-  > {
-    const raw = this.env.MOT_V1_AZURE_BLOB_REGIONS_JSON?.trim();
-    if (!raw) return {};
-    try {
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return {};
-      }
-      const out: Record<
-        string,
-        { accountName: string; endpoint: string; container: string }
-      > = {};
-      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-        if (!v || typeof v !== "object" || Array.isArray(v)) continue;
-        const rec = v as Record<string, unknown>;
-        const accountName = typeof rec.accountName === "string"
-          ? rec.accountName.trim()
-          : "";
-        const container = typeof rec.container === "string"
-          ? rec.container.trim()
-          : "";
-        const endpoint = typeof rec.endpoint === "string" && rec.endpoint.trim()
-          ? rec.endpoint.trim()
-          : accountName
-          ? `https://${accountName}.blob.core.windows.net`
-          : "";
-        if (k.trim() && accountName && container && endpoint) {
-          out[k.trim().toLowerCase()] = { accountName, endpoint, container };
-        }
-      }
-      return out;
-    } catch {
-      return {};
-    }
-  }
-
-  private async parseBlobRegionKeys(): Promise<Record<string, string>> {
-    const raw = await readDedicatedSecret(
-      this.env.MOT_V1_AZURE_BLOB_REGION_KEYS_JSON,
-    );
-    if (!raw?.trim()) return {};
-    try {
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return {};
-      }
-      const out: Record<string, string> = {};
-      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-        if (typeof v === "string" && v.trim() && k.trim()) {
-          out[k.trim().toLowerCase()] = v.trim();
-        }
-      }
-      return out;
-    } catch {
-      return {};
-    }
-  }
-
   /**
    * Returns the configured logical storage region key if a dedicated regional
    * Blob account is configured for `regionCode`, otherwise `undefined` (legacy default account).
    */
   resolveConfiguredBlobRegion(regionCode?: string): string | undefined {
-    const normalized = regionCode?.trim().toLowerCase();
-    if (!normalized) return undefined;
-    const regions = this.parseBlobRegions();
-    return regions[normalized] ? normalized : undefined;
+    return resolveConfiguredBlobRegionHelper(this.env, regionCode);
   }
 
   private async getBlobSigner(regionCode?: string) {
-    const normalizedRegion = regionCode?.trim().toLowerCase() || undefined;
-    if (this.deps.blobForRegion) {
-      const injected = this.deps.blobForRegion(normalizedRegion);
-      if (injected) return injected;
-    }
-    if (this.deps.blob) return this.deps.blob;
-
-    if (normalizedRegion) {
-      const regionConfig = this.parseBlobRegions()[normalizedRegion];
-      if (regionConfig) {
-        const regionKeys = await this.parseBlobRegionKeys();
-        const accountKey = regionKeys[normalizedRegion];
-        if (!accountKey) {
-          throw new AccountError(
-            503,
-            `azure_blob_region_key_not_configured:${normalizedRegion}`,
-          );
-        }
-        const signer = createAzureBlobSasSigner({
-          endpoint: regionConfig.endpoint,
-          container: regionConfig.container,
-          accountName: regionConfig.accountName,
-          accountKey,
-        });
-        if (!signer) {
-          throw new AccountError(
-            503,
-            `azure_blob_region_invalid:${normalizedRegion}`,
-          );
-        }
-        return signer;
-      }
-    }
-
-    const accountKey = await readDedicatedSecret(
-      this.env.XMCL_AZURE_STORAGE_ACCOUNT_KEY,
-    );
-    const endpoint = this.env.XMCL_AZURE_BLOB_ENDPOINT;
-    const container = this.env.XMCL_AZURE_BLOB_CONTAINER;
-    const accountName = this.env.XMCL_AZURE_STORAGE_ACCOUNT_NAME;
-    if (!accountKey || !endpoint || !container || !accountName) {
-      throw new AccountError(503, "azure_blob_not_configured");
-    }
-    const signer = createAzureBlobSasSigner({
-      endpoint,
-      container,
-      accountName,
-      accountKey,
-    });
-    if (!signer) {
-      throw new AccountError(503, "azure_blob_not_configured");
-    }
-    return signer;
+    return await resolveBlobSigner(this.env, this.deps, regionCode);
   }
 
   private async getSshPrivateKey(): Promise<string> {
@@ -463,49 +346,15 @@ export class DedicatedV1Orchestrator {
     return Buffer.from(b64.trim(), "base64").toString("utf8");
   }
 
-  private async getDnsProvider(): Promise<DedicatedV1DnsProvider | undefined> {
-    if (this.deps.dns) return this.deps.dns;
-    const apiToken = await readDedicatedSecret(
-      this.env.CLOUDFLARE_DNS_API_TOKEN,
-    );
-    const zoneId = this.env.CLOUDFLARE_DNS_ZONE_ID?.trim();
-    if (!apiToken || !zoneId) return undefined;
-    return new CloudflareDnsClient({
-      apiToken,
-      zoneId,
-      fetchImpl: this.deps.fetchImpl,
-    });
-  }
-
   async syncDnsUpsertForService(serviceId: string, ip: string): Promise<void> {
     if (!ip) return;
-    const dns = await this.getDnsProvider();
-    if (!dns) return;
     const service = await this.service.getServiceInternal(serviceId);
-    if (!service?.hostname) return;
-    try {
-      await dns.upsertARecord(service.hostname, ip);
-    } catch (err) {
-      console.warn(
-        `[dedicated-v1] best-effort DNS upsert failed for ${service.hostname} -> ${ip}:`,
-        err instanceof Error ? err.message : String(err),
-      );
-    }
+    await syncDnsUpsertForHostname(this.env, this.deps, service?.hostname, ip);
   }
 
   async syncDnsDeleteForService(serviceId: string): Promise<void> {
-    const dns = await this.getDnsProvider();
-    if (!dns) return;
     const service = await this.service.getServiceInternal(serviceId);
-    if (!service?.hostname) return;
-    try {
-      await dns.deleteARecord(service.hostname);
-    } catch (err) {
-      console.warn(
-        `[dedicated-v1] best-effort DNS delete failed for ${service.hostname}:`,
-        err instanceof Error ? err.message : String(err),
-      );
-    }
+    await syncDnsDeleteForHostname(this.env, this.deps, service?.hostname);
   }
 
   private resolveRegionProfiles() {
@@ -536,31 +385,7 @@ export class DedicatedV1Orchestrator {
     nextHostname?: string;
     ip?: string;
   }): Promise<void> {
-    const dns = await this.getDnsProvider();
-    if (!dns) return;
-    if (input.nextHostname && input.ip) {
-      try {
-        await dns.upsertARecord(input.nextHostname, input.ip);
-      } catch (err) {
-        console.warn(
-          `[dedicated-v1] best-effort DNS upsert failed for ${input.nextHostname} -> ${input.ip}:`,
-          err instanceof Error ? err.message : String(err),
-        );
-      }
-    }
-    if (
-      input.previousHostname &&
-      input.previousHostname !== input.nextHostname
-    ) {
-      try {
-        await dns.deleteARecord(input.previousHostname);
-      } catch (err) {
-        console.warn(
-          `[dedicated-v1] best-effort DNS delete failed for ${input.previousHostname}:`,
-          err instanceof Error ? err.message : String(err),
-        );
-      }
-    }
+    await syncDnsSubdomainTransition(this.env, this.deps, input);
   }
 
   /**
@@ -648,9 +473,7 @@ export class DedicatedV1Orchestrator {
       });
       throw new AccountError(
         502,
-        provider.kind === "lightnode"
-          ? "lightnode_create_uncertain_or_failed"
-          : "compute_create_uncertain_or_failed",
+        provider.createFailureErrorCode ?? "compute_create_uncertain_or_failed",
         detail,
       );
     }
