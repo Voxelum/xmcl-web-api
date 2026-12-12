@@ -7,6 +7,8 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -389,3 +391,202 @@ func TestSnapshotExcludesFabricCacheAndRuntime(t *testing.T) {
 }
 
 
+
+func TestCollectDiagnosticsAndBounds(t *testing.T) {
+	worldDir := t.TempDir()
+	crashDir := filepath.Join(worldDir, "crash-reports")
+	logsDir := filepath.Join(worldDir, "logs")
+	modsDir := filepath.Join(worldDir, "mods")
+	if err := os.MkdirAll(crashDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(modsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create 7 crash reports with distinct mtimes; expect top 5 newest-first and truncation > 24 KiB.
+	baseTime := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < 7; i++ {
+		name := fmt.Sprintf("crash-%02d.txt", i)
+		p := filepath.Join(crashDir, name)
+		content := fmt.Sprintf("report %d\n", i)
+		if i == 6 {
+			content = strings.Repeat("A", maxCrashReportBytes+512)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mt := baseTime.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Non-.txt file should be ignored
+	if err := os.WriteFile(filepath.Join(crashDir, "ignore.log"), []byte("nope"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create two hs_err_pid logs; expect newest and bounded to <= 16 KiB.
+	oldHs := filepath.Join(worldDir, "hs_err_pid100.log")
+	newHs := filepath.Join(worldDir, "hs_err_pid200.log")
+	if err := os.WriteFile(oldHs, []byte("old hs_err"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newHs, []byte(strings.Repeat("H", maxHsErrLogBytes+100)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(oldHs, baseTime, baseTime)
+	_ = os.Chtimes(newHs, baseTime.Add(5*time.Minute), baseTime.Add(5*time.Minute))
+
+	// Create latest.log with 250 lines including OutOfMemoryError, and debug.log.
+	var latestBuf strings.Builder
+	for i := 1; i <= 250; i++ {
+		if i == 240 {
+			latestBuf.WriteString("Exception in thread main java.lang.OutOfMemoryError: Java heap space\n")
+		} else {
+			latestBuf.WriteString(fmt.Sprintf("latest line %03d\n", i))
+		}
+	}
+	if err := os.WriteFile(filepath.Join(logsDir, "latest.log"), []byte(latestBuf.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logsDir, "debug.log"), []byte("dbg-1\ndbg-2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create mods/ jars and a non-jar file.
+	for _, n := range []string{"zeta.jar", "alpha.jar", "README.txt"} {
+		if err := os.WriteFile(filepath.Join(modsDir, n), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	code := 1
+	diag := collectDiagnostics(worldDir, []string{"fallback line"}, &code, "", false)
+	if diag == nil {
+		t.Fatal("expected non-nil diagnostics")
+	}
+	if diag.CapturedAt == "" {
+		t.Fatal("expected capturedAt")
+	}
+	if diag.ExitCode == nil || *diag.ExitCode != 1 {
+		t.Fatalf("unexpected exitCode: %v", diag.ExitCode)
+	}
+	if !diag.OOMKilled {
+		t.Fatal("expected OOMKilled=true from OutOfMemoryError in latest.log")
+	}
+	if len(diag.CrashReports) != 5 {
+		t.Fatalf("expected 5 crash reports, got %d", len(diag.CrashReports))
+	}
+	if diag.CrashReports[0].Name != "crash-06.txt" || !diag.CrashReports[0].Truncated || len(diag.CrashReports[0].Content) != maxCrashReportBytes {
+		t.Fatalf("unexpected newest crash report: %+v", diag.CrashReports[0])
+	}
+	if diag.CrashReports[4].Name != "crash-02.txt" {
+		t.Fatalf("expected crash-02.txt as 5th report, got %s", diag.CrashReports[4].Name)
+	}
+	if diag.HsErrLog == nil || diag.HsErrLog.Name != "hs_err_pid200.log" || !diag.HsErrLog.Truncated || len(diag.HsErrLog.Content) != maxHsErrLogBytes {
+		t.Fatalf("unexpected hsErrLog: %+v", diag.HsErrLog)
+	}
+	if len(diag.LatestLogTail) != maxDiagnosticLogLines || diag.LatestLogTail[0] != "latest line 051" || diag.LatestLogTail[len(diag.LatestLogTail)-1] != "latest line 250" {
+		t.Fatalf("unexpected latestLogTail len=%d first=%q last=%q", len(diag.LatestLogTail), diag.LatestLogTail[0], diag.LatestLogTail[len(diag.LatestLogTail)-1])
+	}
+	if len(diag.DebugLogTail) != 2 || diag.DebugLogTail[0] != "dbg-1" {
+		t.Fatalf("unexpected debugLogTail: %+v", diag.DebugLogTail)
+	}
+	if len(diag.Mods) != 2 || diag.Mods[0] != "alpha.jar" || diag.Mods[1] != "zeta.jar" {
+		t.Fatalf("unexpected mods: %+v", diag.Mods)
+	}
+
+	// Fallback to consoleLines and exitCode 137 -> OOMKilled
+	emptyDir := t.TempDir()
+	code137 := 137
+	diagFallback := collectDiagnostics(emptyDir, []string{"line-a", "line-b"}, &code137, "killed", false)
+	if !diagFallback.OOMKilled {
+		t.Fatal("expected OOMKilled=true for exitCode 137")
+	}
+	if len(diagFallback.LatestLogTail) != 2 || diagFallback.LatestLogTail[0] != "line-a" {
+		t.Fatalf("expected fallback to consoleLines, got %+v", diagFallback.LatestLogTail)
+	}
+}
+
+func TestReportFailureAndDiagnosticsHTTP(t *testing.T) {
+	worldDir := t.TempDir()
+	crashDir := filepath.Join(worldDir, "crash-reports")
+	if err := os.MkdirAll(crashDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(crashDir, "crash-test.txt"), []byte("boom"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var failedBody map[string]any
+	var diagBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok-123" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch r.URL.Path {
+		case "/internal/dedicated-v1/failed":
+			failedBody = payload
+		case "/internal/dedicated-v1/diagnostics":
+			diagBody = payload
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	code := 137
+	agent := &Agent{
+		cfg: Config{
+			ControlPlaneURL: srv.URL,
+			AllocationID:    "alloc-diag-1",
+		},
+		httpClient:   srv.Client(),
+		agentToken:   "tok-123",
+		worldDir:     worldDir,
+		consoleLines: []string{"starting", "killed"},
+		mcExitCode:   &code,
+		mcExitSignal: "killed",
+		mcOOMKilled:  true,
+		mcExitErr:    "signal: killed",
+	}
+
+	if err := agent.reportFailure(context.Background(), "minecraft exited before ready"); err != nil {
+		t.Fatalf("reportFailure failed: %v", err)
+	}
+	if failedBody == nil {
+		t.Fatal("expected /internal/dedicated-v1/failed request")
+	}
+	failedDiag, ok := failedBody["diagnostics"].(map[string]any)
+	if !ok || failedDiag["oomKilled"] != true {
+		t.Fatalf("expected diagnostics with oomKilled=true in failedBody: %+v", failedBody)
+	}
+
+	if err := agent.reportDiagnostics(context.Background(), "process_exited"); err != nil {
+		t.Fatalf("reportDiagnostics failed: %v", err)
+	}
+	if diagBody == nil || diagBody["reason"] != "process_exited" || diagBody["error"] != "signal: killed" {
+		t.Fatalf("unexpected diagBody: %+v", diagBody)
+	}
+	diagPayload, ok := diagBody["diagnostics"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected diagnostics object in diagBody: %+v", diagBody)
+	}
+	reports, ok := diagPayload["crashReports"].([]any)
+	if !ok || len(reports) != 1 {
+		t.Fatalf("expected 1 crash report in diagPayload: %+v", diagPayload)
+	}
+}

@@ -734,3 +734,210 @@ Deno.test("GET /v1/dedicated-rental/offers returns recommendedRegionCode from CF
   assert.equal(xxBody.recommendedRegionCode, "cn-taiwan-2");
   assert.equal(xxBody.clientCountry, undefined);
 });
+
+Deno.test("Dedicated V1 diagnostics: agent failed/diagnostics routes, post-release persistence, ownership & sanitization", async () => {
+  const { billing, dedicated, store } = setupService();
+
+  await billing.applyAdminOperation({
+    operationId: "op-fund-diag",
+    action: "balance_adjust",
+    accountId: "acc-owner",
+    amountMinor: 2000,
+    reason: "diagnostics test credit",
+  });
+
+  const svc = await dedicated.createService({
+    accountId: "acc-owner",
+    offerId: "dedicated-tpe-4g",
+    offerVersion: 1,
+    name: "Diag SMP",
+    idempotencyKey: "sub-diag-1",
+  });
+
+  const started = await dedicated.startService({
+    accountId: "acc-owner",
+    serviceId: svc.serviceId,
+    idempotencyKey: "start-diag-1",
+  });
+
+  // Assign an agentToken to the active allocation
+  const agentToken = "agent-tok-diag-1";
+  await store.transaction((state) => {
+    const alloc = state.dedicatedV1Allocations.get(
+      started.allocationId,
+    )!;
+    alloc.agentToken = agentToken;
+    alloc.stage = "ready";
+  });
+
+  const fakeResolve = () =>
+    Promise.resolve({
+      sessions: {
+        verify: (token: string) => {
+          if (token === "tok-owner") {
+            return Promise.resolve({
+              accountId: "acc-owner",
+              sessionId: "sess-owner",
+              scopes: ["account:read"],
+            });
+          }
+          if (token === "tok-other") {
+            return Promise.resolve({
+              accountId: "acc-other",
+              sessionId: "sess-other",
+              scopes: ["account:read"],
+            });
+          }
+          return Promise.resolve(null);
+        },
+      },
+    }) as unknown as ReturnType<
+      typeof import("./accountRuntime.ts").getAccountRuntime
+    >;
+
+  const app = createDedicatedRentalV1Routes(dedicated, fakeResolve);
+
+  // 1. POST /internal/dedicated-v1/diagnostics with oversized/unsafe fields -> sanitized & bounded
+  const hugeContent = "X".repeat(30 * 1024);
+  const diagRes = await app.request("/internal/dedicated-v1/diagnostics", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${agentToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      allocationId: started.allocationId,
+      reason: "process_exited",
+      error: "signal: killed",
+      consoleLines: ["line-1", "java.lang.OutOfMemoryError: Java heap space"],
+      diagnostics: {
+        capturedAt: "2026-12-10T10:05:00.000Z",
+        exitCode: 137,
+        signal: "killed",
+        oomKilled: true,
+        latestLogTail: Array.from({ length: 250 }, (_, i) => `log-${i}`),
+        debugLogTail: ["dbg-1"],
+        mods: ["alpha.jar", "../evil.jar", "beta.jar"],
+        crashReports: [
+          { name: "../bad.txt", content: "ignored" },
+          { name: "crash-1.txt", sizeBytes: 30720, content: hugeContent },
+          { name: "crash-2.txt", content: "c2" },
+          { name: "crash-3.txt", content: "c3" },
+          { name: "crash-4.txt", content: "c4" },
+          { name: "crash-5.txt", content: "c5" },
+          { name: "crash-6.txt", content: "c6" },
+        ],
+        hsErrLog: {
+          name: "hs_err_pid42.log",
+          sizeBytes: 20000,
+          content: "H".repeat(20 * 1024),
+        },
+      },
+    }),
+  });
+  assert.equal(diagRes.status, 200);
+
+  // 2. GET /v1/dedicated-rental/services/:serviceId/diagnostics during active allocation
+  const activeGet = await app.request(
+    `/v1/dedicated-rental/services/${svc.serviceId}/diagnostics`,
+    { headers: { Authorization: "Bearer tok-owner" } },
+  );
+  assert.equal(activeGet.status, 200);
+  const activeBody = await activeGet.json() as {
+    diagnostics: {
+      allocationId: string;
+      reason?: string;
+      lastError?: string;
+      exitCode?: number;
+      signal?: string;
+      oomKilled?: boolean;
+      consoleTail: string[];
+      latestLogTail?: string[];
+      debugLogTail?: string[];
+      mods?: string[];
+      crashReports: Array<{
+        name: string;
+        content: string;
+        truncated?: boolean;
+      }>;
+      hsErrLog?: { name: string; content: string; truncated?: boolean };
+    };
+  };
+  assert.equal(
+    activeBody.diagnostics.allocationId,
+    started.allocationId,
+  );
+  assert.equal(activeBody.diagnostics.reason, "process_exited");
+  assert.equal(activeBody.diagnostics.lastError, "signal: killed");
+  assert.equal(activeBody.diagnostics.exitCode, 137);
+  assert.equal(activeBody.diagnostics.signal, "killed");
+  assert.equal(activeBody.diagnostics.oomKilled, true);
+  assert.equal(activeBody.diagnostics.latestLogTail?.length, 200);
+  assert.equal(activeBody.diagnostics.latestLogTail?.[0], "log-50");
+  assert.deepEqual(activeBody.diagnostics.mods, ["alpha.jar", "beta.jar"]);
+  assert.equal(activeBody.diagnostics.crashReports.length, 5);
+  assert.equal(activeBody.diagnostics.crashReports[0].name, "crash-1.txt");
+  assert.equal(activeBody.diagnostics.crashReports[0].truncated, true);
+  assert.equal(
+    activeBody.diagnostics.crashReports[0].content.length,
+    24 * 1024,
+  );
+  assert.equal(activeBody.diagnostics.hsErrLog?.name, "hs_err_pid42.log");
+  assert.equal(activeBody.diagnostics.hsErrLog?.truncated, true);
+  assert.equal(activeBody.diagnostics.hsErrLog?.content.length, 16 * 1024);
+
+  // 3. Ownership enforcement: other account gets 404
+  const otherGet = await app.request(
+    `/v1/dedicated-rental/services/${svc.serviceId}/diagnostics`,
+    { headers: { Authorization: "Bearer tok-other" } },
+  );
+  assert.equal(otherGet.status, 404);
+
+  // 4. POST /internal/dedicated-v1/failed also persists diagnostics
+  const failRes = await app.request("/internal/dedicated-v1/failed", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${agentToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      error: "minecraft exited before ready",
+      consoleLines: ["fatal crash"],
+      diagnostics: {
+        exitCode: 1,
+        crashReports: [{ name: "crash-startup.txt", content: "startup boom" }],
+      },
+    }),
+  });
+  assert.equal(failRes.status, 200);
+
+  // 5. Release allocation (clears service.activeAllocationId) and verify diagnostics remain readable
+  await dedicated.finalizeAllocation({
+    allocationId: started.allocationId,
+    reachedReadiness: false,
+    actualSeconds: 0,
+    terminalStage: "failed",
+  });
+  const afterRelease = await app.request(
+    `/v1/dedicated-rental/services/${svc.serviceId}/diagnostics`,
+    { headers: { Authorization: "Bearer tok-owner" } },
+  );
+  assert.equal(afterRelease.status, 200);
+  const afterBody = await afterRelease.json() as {
+    diagnostics: {
+      allocationId: string;
+      stage?: string;
+      lastError?: string;
+      exitCode?: number;
+      crashReports: Array<{ name: string; content: string }>;
+    };
+  };
+  assert.equal(
+    afterBody.diagnostics.allocationId,
+    started.allocationId,
+  );
+  assert.equal(afterBody.diagnostics.stage, "failed");
+  assert.equal(afterBody.diagnostics.lastError, "minecraft exited before ready");
+  assert.equal(afterBody.diagnostics.exitCode, 1);
+  assert.equal(afterBody.diagnostics.crashReports[0]?.name, "crash-startup.txt");
+});

@@ -42,6 +42,10 @@ Deno.test("launcher prompt validates and reconstructs current capabilities", () 
   assert.match(prompt, /Built-in documents/);
   assert.match(prompt, /Do not change the selected instance or account/);
   assert.match(prompt, /Before `vfs_write`/);
+  assert.match(prompt, /native confirmation card/);
+  assert.match(prompt, /\*_console_command/);
+  assert.match(prompt, /server_diagnose/);
+  assert.match(prompt, /server_wait_ready/);
 });
 
 Deno.test("CSS and modpack prompts use isolated server-owned roles", () => {
