@@ -77,6 +77,8 @@ export interface DedicatedComputeProvider {
   readonly kind: DedicatedComputeProviderKind;
   readonly billingModel: DedicatedComputeBillingModel;
   readonly bootstrapMode: DedicatedComputeBootstrapMode;
+  /** Optional provider-specific error code when `createInstance` fails or is uncertain. */
+  readonly createFailureErrorCode?: string;
   /** Optional provider-specific precomputed instance ID for container-env bootstrap. */
   resolvePrecomputedInstanceId?(instanceName: string): string;
   /** Optional provider-specific preflight check before `createInstance` (throws AccountError on misconfiguration). */
@@ -189,6 +191,7 @@ export class LightNodeComputeProvider implements DedicatedComputeProvider {
   readonly kind: DedicatedComputeProviderKind = "lightnode";
   readonly billingModel: DedicatedComputeBillingModel = "monthly_fixed";
   readonly bootstrapMode: DedicatedComputeBootstrapMode = "ssh-tofu";
+  readonly createFailureErrorCode = "lightnode_create_uncertain_or_failed";
 
   private readonly client: LightNodeComputeClient;
   private readonly regionProfiles: DedicatedV1RegionProfiles;
