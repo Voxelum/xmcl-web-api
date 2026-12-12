@@ -42,6 +42,16 @@ export interface AppConfig {
   AGNES_API_KEYS?: string;
   DEEPSEEK_API_KEYS?: string;
   DEEPSEEK_DEFAULT_MODEL?: string;
+  /** Default number of free AI escalations per Dedicated billing period (default: 10). */
+  AI_DEDICATED_FREE_ESCALATIONS_PER_PERIOD?: string;
+  /** Default number of free AI escalations per Together Home (plus) billing period (default: 10, falls back to AI_DEDICATED_FREE_ESCALATIONS_PER_PERIOD). */
+  AI_PLUS_FREE_ESCALATIONS_PER_PERIOD?: string;
+  /** Maximum turns permitted inside a single AI escalation session (default: 60). */
+  AI_ESCALATION_MAX_TURNS?: string;
+  /** Pay-as-you-go DeepSeek overage rate in minor units per 100k weighted units (default: 5 = $0.05). */
+  AI_DEEPSEEK_OVERAGE_MINOR_PER_100K_UNITS?: string;
+  /** Optional flat minor-unit overage reference (default: 5). */
+  AI_ESCALATION_OVERAGE_MINOR?: string;
   /** Default model when a chat-completions request omits `model`. */
   AGNES_DEFAULT_MODEL?: string;
   /** Cloudflare Workers AI model used by the chat-completions proxy (e.g. minimax/m4). */

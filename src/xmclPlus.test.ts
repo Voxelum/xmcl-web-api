@@ -71,15 +71,24 @@ Deno.test("Plus subscription charges once and exposes provider-neutral allowance
     sources: [{
       source: "plus",
       referenceId: created.subscriptionId,
-      aiUnits: 2_000_000,
+      aiUnits: 0,
+      aiEscalations: 10,
       turnEgressBytes: 20_000_000_000,
       periodStartedAt: created.currentPeriodStartedAt,
       periodEndsAt: created.currentPeriodEndsAt,
     }],
     aiUnits: {
-      included: 2_000_000,
+      included: 0,
       consumed: 0,
-      remaining: 2_000_000,
+      remaining: 0,
+      meteringStatus: "active",
+    },
+    aiEscalations: {
+      included: 10,
+      consumed: 0,
+      remaining: 10,
+      perServicePerPeriod: 10,
+      perPlusPerPeriod: 10,
       meteringStatus: "active",
     },
     turnEgressBytes: {
@@ -149,30 +158,21 @@ Deno.test("active Dedicated v1 service grants AI allowance (source=dedicated_ren
   assert.equal(allowances.sources.length, 1);
   assert.equal(allowances.sources[0].source, "dedicated_rental");
   assert.equal(allowances.sources[0].referenceId, "d1svc_1");
-  assert.equal(allowances.aiUnits.included, XMCL_PLUS_OFFER.aiUnitsPerPeriod);
+  assert.equal(allowances.aiUnits.included, 0);
+  assert.equal(allowances.aiEscalations.included, 10);
   assert.equal(allowances.turnEgressBytes.included, 0);
 
-  const reserved = await f.metering.reserveAi(
+  const reserved = await f.metering.reserveEscalationOrPayg(
     "account_dedicated",
     "auth_dedicated_1",
+    "esc_dedicated_1",
     1_000,
   );
-  assert.equal(reserved, true);
-  await f.metering.settleAi(
-    "auth_dedicated_1",
-    "usage_dedicated_1",
-    {
-      promptTokens: 100,
-      cachedPromptTokens: 0,
-      completionTokens: 50,
-    },
-  );
+  assert.equal(reserved.ok, true);
+  if (reserved.ok) assert.equal(reserved.mode, "escalation_included");
   const after = await f.plus.allowances("account_dedicated");
-  assert.ok(after.aiUnits.consumed > 0);
-  assert.equal(
-    after.aiUnits.remaining,
-    XMCL_PLUS_OFFER.aiUnitsPerPeriod - after.aiUnits.consumed,
-  );
+  assert.equal(after.aiEscalations.consumed, 1);
+  assert.equal(after.aiEscalations.remaining, 9);
 });
 
 Deno.test("Plus cancellation and insufficient renewal preserve monthly billing state", async () => {

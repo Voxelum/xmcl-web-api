@@ -16,13 +16,52 @@ interface LegacySharedHostingSubscription {
   currentPeriodEndsAt: string;
 }
 
+export const DEFAULT_DEDICATED_AI_ESCALATIONS_PER_PERIOD = 10;
+export const DEFAULT_PLUS_AI_ESCALATIONS_PER_PERIOD = 10;
+
+function parseNonNegativeIntegerEnv(
+  raw: string | undefined,
+  fallback: number,
+): number {
+  const trimmed = raw?.trim();
+  if (!trimmed) return fallback;
+  if (!/^[0-9]+$/.test(trimmed)) return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return fallback;
+  return parsed;
+}
+
+export function resolveDedicatedAiEscalationsPerPeriod(
+  config?: { AI_DEDICATED_FREE_ESCALATIONS_PER_PERIOD?: string },
+): number {
+  return parseNonNegativeIntegerEnv(
+    config?.AI_DEDICATED_FREE_ESCALATIONS_PER_PERIOD,
+    DEFAULT_DEDICATED_AI_ESCALATIONS_PER_PERIOD,
+  );
+}
+
+export function resolvePlusAiEscalationsPerPeriod(
+  config?: {
+    AI_PLUS_FREE_ESCALATIONS_PER_PERIOD?: string;
+    AI_DEDICATED_FREE_ESCALATIONS_PER_PERIOD?: string;
+  },
+): number {
+  const fallback = resolveDedicatedAiEscalationsPerPeriod(config);
+  return parseNonNegativeIntegerEnv(
+    config?.AI_PLUS_FREE_ESCALATIONS_PER_PERIOD,
+    fallback,
+  );
+}
+
 export const XMCL_PLUS_OFFER = {
   offerId: "xmcl-plus",
   displayName: "XMCL Together Home",
   monthlyPriceMinor: 299,
-  aiUnitsPerPeriod: 2_000_000,
+  aiUnitsPerPeriod: 0,
+  aiEscalationsPerPeriod: DEFAULT_PLUS_AI_ESCALATIONS_PER_PERIOD,
   turnEgressBytesPerPeriod: 20_000_000_000,
   serverAiUnitsPerPeriod: 200_000,
+  dedicatedAiEscalationsPerPeriod: DEFAULT_DEDICATED_AI_ESCALATIONS_PER_PERIOD,
 } as const;
 
 export type XmclPlusSubscriptionStatus =
@@ -41,7 +80,12 @@ export interface XmclPlusSubscription {
   cancelAtPeriodEnd?: true;
 }
 
-export type PublicXmclPlusOffer = typeof XMCL_PLUS_OFFER & {
+export type PublicXmclPlusOffer = Omit<
+  typeof XMCL_PLUS_OFFER,
+  "aiEscalationsPerPeriod" | "dedicatedAiEscalationsPerPeriod"
+> & {
+  aiEscalationsPerPeriod: number;
+  dedicatedAiEscalationsPerPeriod: number;
   currency: string;
   monthlyPrice: Money;
 };
@@ -50,6 +94,7 @@ export interface XmclPlusAllowanceSource {
   source: "plus" | "shared_hosting" | "dedicated_rental";
   referenceId: string;
   aiUnits: number;
+  aiEscalations?: number;
   turnEgressBytes: number;
   periodStartedAt: string;
   periodEndsAt: string;
@@ -71,6 +116,14 @@ export interface XmclPlusAllowances {
     remaining: number;
     meteringStatus: "active";
   };
+  aiEscalations: {
+    included: number;
+    consumed: number;
+    remaining: number;
+    perServicePerPeriod: number;
+    perPlusPerPeriod: number;
+    meteringStatus: "active";
+  };
   turnEgressBytes: {
     included: number;
     consumed: number;
@@ -83,6 +136,8 @@ export interface XmclPlusServiceOptions {
   currency?: string;
   now?: () => Date;
   createId?: (prefix: string) => string;
+  dedicatedAiEscalationsPerPeriod?: number;
+  plusAiEscalationsPerPeriod?: number;
 }
 
 function addCalendarMonth(value: Date): Date {
@@ -105,6 +160,8 @@ export class XmclPlusService {
   private readonly currency: string;
   private readonly now: () => Date;
   private readonly createId: (prefix: string) => string;
+  private readonly dedicatedAiEscalationsPerPeriod: number;
+  private readonly plusAiEscalationsPerPeriod: number;
 
   constructor(
     private readonly store: BillingStore,
@@ -113,11 +170,18 @@ export class XmclPlusService {
     this.currency = options.currency ?? "USD";
     this.now = options.now ?? (() => new Date());
     this.createId = options.createId ?? randomId;
+    this.dedicatedAiEscalationsPerPeriod =
+      options.dedicatedAiEscalationsPerPeriod ??
+        DEFAULT_DEDICATED_AI_ESCALATIONS_PER_PERIOD;
+    this.plusAiEscalationsPerPeriod = options.plusAiEscalationsPerPeriod ??
+      DEFAULT_PLUS_AI_ESCALATIONS_PER_PERIOD;
   }
 
   offer(): PublicXmclPlusOffer {
     return {
       ...XMCL_PLUS_OFFER,
+      aiEscalationsPerPeriod: this.plusAiEscalationsPerPeriod,
+      dedicatedAiEscalationsPerPeriod: this.dedicatedAiEscalationsPerPeriod,
       currency: this.currency,
       monthlyPrice: {
         currency: this.currency,
@@ -153,7 +217,8 @@ export class XmclPlusService {
         sources.push({
           source: "plus",
           referenceId: plus.subscriptionId,
-          aiUnits: XMCL_PLUS_OFFER.aiUnitsPerPeriod,
+          aiUnits: 0,
+          aiEscalations: this.plusAiEscalationsPerPeriod,
           turnEgressBytes: XMCL_PLUS_OFFER.turnEgressBytesPerPeriod,
           periodStartedAt: plus.currentPeriodStartedAt,
           periodEndsAt: plus.currentPeriodEndsAt,
@@ -171,6 +236,7 @@ export class XmclPlusService {
           source: "shared_hosting",
           referenceId: subscription.subscriptionId,
           aiUnits: XMCL_PLUS_OFFER.serverAiUnitsPerPeriod,
+          aiEscalations: 0,
           turnEgressBytes: 0,
           periodStartedAt: subscription.currentPeriodStartedAt,
           periodEndsAt: subscription.currentPeriodEndsAt,
@@ -187,13 +253,18 @@ export class XmclPlusService {
         sources.push({
           source: "dedicated_rental",
           referenceId: service.serviceId,
-          aiUnits: XMCL_PLUS_OFFER.aiUnitsPerPeriod,
+          aiUnits: 0,
+          aiEscalations: this.dedicatedAiEscalationsPerPeriod,
           turnEgressBytes: 0,
           periodStartedAt: service.currentPeriodStartedAt,
           periodEndsAt: service.currentPeriodEndsAt,
         });
       }
       const aiIncluded = sources.reduce((sum, value) => sum + value.aiUnits, 0);
+      const aiEscalationsIncluded = sources.reduce(
+        (sum, value) => sum + (value.aiEscalations ?? 0),
+        0,
+      );
       const turnIncluded = sources.reduce(
         (sum, value) => sum + value.turnEgressBytes,
         0,
@@ -202,6 +273,13 @@ export class XmclPlusService {
         (sum, value) =>
           sum +
           (state.allowanceUsage.get(allowanceSourceKey(value))?.aiUnits ?? 0),
+        0,
+      );
+      const aiEscalationsConsumed = sources.reduce(
+        (sum, value) =>
+          sum +
+          (state.allowanceUsage.get(allowanceSourceKey(value))?.aiEscalations ??
+            0),
         0,
       );
       const turnConsumed = sources.reduce(
@@ -217,6 +295,14 @@ export class XmclPlusService {
           included: aiIncluded,
           consumed: aiConsumed,
           remaining: Math.max(0, aiIncluded - aiConsumed),
+          meteringStatus: "active",
+        },
+        aiEscalations: {
+          included: aiEscalationsIncluded,
+          consumed: aiEscalationsConsumed,
+          remaining: Math.max(0, aiEscalationsIncluded - aiEscalationsConsumed),
+          perServicePerPeriod: this.dedicatedAiEscalationsPerPeriod,
+          perPlusPerPeriod: this.plusAiEscalationsPerPeriod,
           meteringStatus: "active",
         },
         turnEgressBytes: {

@@ -124,6 +124,7 @@ export interface UsageStreamCursor {
 export interface AllowanceUsage {
   aiUnits: number;
   turnEgressBytes: number;
+  aiEscalations?: number;
 }
 
 export interface AiAllowanceReservation {
@@ -131,6 +132,25 @@ export interface AiAllowanceReservation {
   accountId: string;
   allocations: Array<{ sourceKey: string; units: number }>;
   maximumUnits: number;
+  createdAt: string;
+}
+
+export interface AiEscalationSession {
+  escalationId: string;
+  accountId: string;
+  sourceKey?: string;
+  mode: "included" | "payg";
+  turns: number;
+  createdAt: string;
+  lastUsedAt: string;
+  periodEndsAt?: string;
+}
+
+export interface AiCashReservation {
+  authorizationId: string;
+  accountId: string;
+  reservedMinor: number;
+  escalationId?: string;
   createdAt: string;
 }
 
@@ -167,6 +187,8 @@ export interface BillingState {
   plusSubscriptions: Map<string, unknown>;
   allowanceUsage: Map<string, AllowanceUsage>;
   aiAllowanceReservations: Map<string, AiAllowanceReservation>;
+  aiEscalations: Map<string, AiEscalationSession>;
+  aiCashReservations: Map<string, AiCashReservation>;
   turnCredentialIssuances: Map<string, TurnCredentialIssuance>;
   turnMeteringEnabled: boolean;
   sharedRuntimeWatermarks: Map<
@@ -198,6 +220,8 @@ function emptyState(): BillingState {
     plusSubscriptions: new Map(),
     allowanceUsage: new Map(),
     aiAllowanceReservations: new Map(),
+    aiEscalations: new Map(),
+    aiCashReservations: new Map(),
     turnCredentialIssuances: new Map(),
     turnMeteringEnabled: false,
     sharedRuntimeWatermarks: new Map(),
@@ -271,6 +295,8 @@ interface SerializedBillingState {
   plusSubscriptions?: [string, unknown][];
   allowanceUsage?: [string, AllowanceUsage][];
   aiAllowanceReservations?: [string, AiAllowanceReservation][];
+  aiEscalations?: [string, AiEscalationSession][];
+  aiCashReservations?: [string, AiCashReservation][];
   turnCredentialIssuances?: [string, TurnCredentialIssuance][];
   turnMeteringEnabled?: boolean;
   sharedRuntimeWatermarks: [
@@ -319,6 +345,8 @@ function serializeState(state: BillingState): SerializedBillingState {
     plusSubscriptions: [...state.plusSubscriptions.entries()],
     allowanceUsage: [...state.allowanceUsage.entries()],
     aiAllowanceReservations: [...state.aiAllowanceReservations.entries()],
+    aiEscalations: [...state.aiEscalations.entries()],
+    aiCashReservations: [...state.aiCashReservations.entries()],
     turnCredentialIssuances: [...state.turnCredentialIssuances.entries()],
     turnMeteringEnabled: state.turnMeteringEnabled,
     sharedRuntimeWatermarks: [...state.sharedRuntimeWatermarks.entries()],
@@ -399,6 +427,12 @@ function deserializeState(value: unknown): BillingState {
         state.aiAllowanceReservations ?? [],
         "aiAllowanceReservations",
       ),
+    ),
+    aiEscalations: new Map(
+      requireArray(state.aiEscalations ?? [], "aiEscalations"),
+    ),
+    aiCashReservations: new Map(
+      requireArray(state.aiCashReservations ?? [], "aiCashReservations"),
     ),
     turnCredentialIssuances: new Map(
       requireArray(

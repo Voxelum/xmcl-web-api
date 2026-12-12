@@ -314,8 +314,8 @@ Deno.test("DedicatedV1Sweeper: cleans stuck pre-ready startup with 100% refund a
   // Unrelated VM is untouched
   assert.equal(f.instances.has("ecs-foreign-1"), true);
   assert.equal(f.instances.has("ecs-orphan-1"), false);
-  // 100% of start reservation refunded (1000 - 499 base = 501)
+  // 100% of start reservation refunded (1000 - 399 base = 601)
   const bal = await f.billing.balance("acc-sw-2");
-  assert.equal(bal.available.amountMinor, 501);
+  assert.equal(bal.available.amountMinor, 601);
   assert.equal(bal.reserved.amountMinor, 0);
 });

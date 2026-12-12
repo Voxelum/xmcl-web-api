@@ -33,6 +33,7 @@ export interface LauncherAgentRequestContext {
   agentType: LauncherAgentType;
   locale: string;
   provider?: AiProviderName;
+  escalationId?: string;
   documents?: AgentDocumentMetadata[];
   sessionContext?: AgentSessionContext;
 }
@@ -86,6 +87,14 @@ export function parseLauncherAgentRequestContext(
     provider = value.provider;
   }
 
+  let escalationId: string | undefined;
+  if (value.escalationId !== undefined) {
+    if (typeof value.escalationId !== "string") return undefined;
+    const trimmed = value.escalationId.trim();
+    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(trimmed)) return undefined;
+    escalationId = trimmed;
+  }
+
   let sessionContext: AgentSessionContext | undefined;
   if (agentType === "launcher") {
     sessionContext = parseLauncherSessionContext(value.sessionContext);
@@ -112,6 +121,7 @@ export function parseLauncherAgentRequestContext(
     agentType,
     locale: value.locale,
     ...(provider ? { provider } : {}),
+    ...(escalationId ? { escalationId } : {}),
     documents,
     sessionContext,
   };
