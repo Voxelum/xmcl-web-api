@@ -1,0 +1,5 @@
+.git
+.gitignore
+bake-lightnode-image.sh
+*_test.go
+*.md

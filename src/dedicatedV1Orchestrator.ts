@@ -1,9 +1,18 @@
 import { Buffer } from "node:buffer";
 import { createAzureBlobSasSigner } from "./azureBlobSas.ts";
 import {
+  AzureAciComputeProvider,
+  sanitizeAciContainerGroupName,
+} from "./azureAci.ts";
+import {
   CloudflareDnsClient,
   type DedicatedV1DnsProvider,
 } from "./cloudflareDns.ts";
+import {
+  type DedicatedComputeProvider,
+  type DedicatedComputeProviderKind,
+  LightNodeComputeProvider,
+} from "./dedicatedComputeProvider.ts";
 import { LightNodeOpenApiClient } from "./lightnode.ts";
 import {
   type DedicatedV1SshBootstrapOptions,
@@ -40,6 +49,18 @@ export async function readDedicatedSecret(
 
 export interface DedicatedV1RuntimeEnv {
   MOT_V1_ENABLED?: string;
+  MOT_V1_COMPUTE_PROVIDER?: string;
+  MOT_V1_AZURE_SUBSCRIPTION_ID?: string;
+  MOT_V1_AZURE_TENANT_ID?: string;
+  MOT_V1_AZURE_RESOURCE_GROUP?: string;
+  MOT_V1_AZURE_CLIENT_ID?: SecretValue;
+  MOT_V1_AZURE_CLIENT_SECRET?: SecretValue;
+  MOT_V1_AZURE_ACCESS_TOKEN?: SecretValue;
+  MOT_V1_AZURE_CONTAINER_IMAGE?: string;
+  MOT_V1_AZURE_ACR_SERVER?: string;
+  MOT_V1_AZURE_ACR_USERNAME?: string;
+  MOT_V1_AZURE_ACR_PASSWORD?: SecretValue;
+  MOT_V1_AZURE_REGION_MAP_JSON?: string;
   LIGHTNODE_API_TOKEN?: SecretValue;
   XMCL_AZURE_BLOB_ENDPOINT?: string;
   XMCL_AZURE_BLOB_CONTAINER?: string;
@@ -68,6 +89,7 @@ export interface DedicatedV1RuntimeEnv {
 }
 
 export interface DedicatedV1RuntimeDeps {
+  computeProvider?: DedicatedComputeProvider;
   lightnode?: Pick<
     LightNodeOpenApiClient,
     | "submitCreateInstance"
@@ -122,6 +144,176 @@ export class DedicatedV1Orchestrator {
     return new LightNodeOpenApiClient({
       token,
       timeoutMs: 25_000,
+    });
+  }
+
+  private resolveComputeProviderKind(
+    offer?: { provider?: DedicatedComputeProviderKind },
+  ): DedicatedComputeProviderKind {
+    const override = this.env.MOT_V1_COMPUTE_PROVIDER?.trim().toLowerCase();
+    if (
+      override === "azure-aci" ||
+      override === "lightnode" ||
+      override === "fly" ||
+      override === "hetzner"
+    ) {
+      return override;
+    }
+    return offer?.provider ?? "lightnode";
+  }
+
+  private parseAzureRegionMap(): Record<string, string> | undefined {
+    const raw = this.env.MOT_V1_AZURE_REGION_MAP_JSON?.trim();
+    if (!raw) return undefined;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return undefined;
+      }
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === "string" && v.trim()) {
+          out[k.trim().toLowerCase()] = v.trim().toLowerCase();
+        }
+      }
+      return out;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async hasProvisioningConfigured(): Promise<boolean> {
+    if (this.deps.computeProvider || this.deps.lightnode) return true;
+    const kind = this.resolveComputeProviderKind();
+    if (kind === "azure-aci") {
+      const subscriptionId = this.env.MOT_V1_AZURE_SUBSCRIPTION_ID?.trim();
+      const resourceGroup = this.env.MOT_V1_AZURE_RESOURCE_GROUP?.trim();
+      const containerImage = this.env.MOT_V1_AZURE_CONTAINER_IMAGE?.trim();
+      if (!subscriptionId || !resourceGroup || !containerImage) return false;
+      const accessToken = await readDedicatedSecret(
+        this.env.MOT_V1_AZURE_ACCESS_TOKEN,
+      );
+      if (accessToken) return true;
+      const tenantId = this.env.MOT_V1_AZURE_TENANT_ID?.trim();
+      const clientId = await readDedicatedSecret(
+        this.env.MOT_V1_AZURE_CLIENT_ID,
+      );
+      const clientSecret = await readDedicatedSecret(
+        this.env.MOT_V1_AZURE_CLIENT_SECRET,
+      );
+      return !!(tenantId && clientId && clientSecret);
+    }
+    if (kind === "lightnode") {
+      const token = await readDedicatedSecret(this.env.LIGHTNODE_API_TOKEN);
+      if (!token) return false;
+      if (
+        this.env.MOT_V1_LIGHTNODE_IMAGE_UUID &&
+        this.env.MOT_V1_LIGHTNODE_FIREWALL_UUID &&
+        this.env.MOT_V1_LIGHTNODE_SSH_KEY_UUID
+      ) {
+        return true;
+      }
+      const profiles = this.resolveRegionProfiles();
+      return Object.values(profiles).some((profile) =>
+        !!profile &&
+        profile.enabled !== false &&
+        !!profile.imageResourceUUID &&
+        !!profile.firewallUUID &&
+        !!(profile.sshKeyUUID || this.env.MOT_V1_LIGHTNODE_SSH_KEY_UUID)
+      );
+    }
+    return false;
+  }
+
+  async getComputeProvider(
+    offer?: { provider?: DedicatedComputeProviderKind },
+  ): Promise<DedicatedComputeProvider> {
+    if (this.deps.computeProvider) return this.deps.computeProvider;
+    const kind = this.resolveComputeProviderKind(offer);
+    if (kind === "azure-aci") {
+      const subscriptionId = this.env.MOT_V1_AZURE_SUBSCRIPTION_ID?.trim();
+      const resourceGroup = this.env.MOT_V1_AZURE_RESOURCE_GROUP?.trim();
+      const containerImage = this.env.MOT_V1_AZURE_CONTAINER_IMAGE?.trim();
+      if (!subscriptionId || !resourceGroup || !containerImage) {
+        throw new AccountError(503, "azure_aci_not_configured");
+      }
+      const accessToken = await readDedicatedSecret(
+        this.env.MOT_V1_AZURE_ACCESS_TOKEN,
+      );
+      const tenantId = this.env.MOT_V1_AZURE_TENANT_ID?.trim();
+      const clientId = await readDedicatedSecret(
+        this.env.MOT_V1_AZURE_CLIENT_ID,
+      );
+      const clientSecret = await readDedicatedSecret(
+        this.env.MOT_V1_AZURE_CLIENT_SECRET,
+      );
+      if (!accessToken && (!tenantId || !clientId || !clientSecret)) {
+        throw new AccountError(503, "azure_aci_not_configured");
+      }
+      const acrServer = this.env.MOT_V1_AZURE_ACR_SERVER?.trim();
+      const acrUsername = this.env.MOT_V1_AZURE_ACR_USERNAME?.trim();
+      const acrPassword = await readDedicatedSecret(
+        this.env.MOT_V1_AZURE_ACR_PASSWORD,
+      );
+      const registryCredentials = acrServer && acrUsername && acrPassword
+        ? {
+          server: acrServer,
+          username: acrUsername,
+          password: acrPassword,
+        }
+        : undefined;
+      return new AzureAciComputeProvider({
+        subscriptionId,
+        resourceGroup,
+        containerImage,
+        tenantId,
+        clientId,
+        clientSecret,
+        accessToken,
+        registryCredentials,
+        regionMap: this.parseAzureRegionMap(),
+        fetch: this.deps.fetchImpl,
+        now: () => this.now().getTime(),
+      });
+    }
+    if (kind === "lightnode") {
+      const client = await this.getLightNode();
+      return new LightNodeComputeProvider({
+        client,
+        resolveProfile: (regionCode, tier) => {
+          const profile = this.resolveLightNodeProfile({ regionCode, tier });
+          if (!profile) return undefined;
+          return {
+            ...profile,
+            sshKeyUUID: profile.sshKeyUUID ??
+              this.env.MOT_V1_LIGHTNODE_SSH_KEY_UUID,
+          };
+        },
+      });
+    }
+    throw new AccountError(503, `compute_provider_not_supported:${kind}`);
+  }
+
+  private buildAgentConfigJson(
+    alloc: {
+      allocationId: string;
+      enrollmentToken?: string;
+      offer: { memoryGiB: number };
+      mcPort: number;
+    },
+    instanceId: string,
+    controlPlaneUrl: string,
+  ): string {
+    const xmx = computeDedicatedV1JvmXmx(alloc.offer.memoryGiB);
+    return JSON.stringify({
+      controlPlaneUrl,
+      allocationId: alloc.allocationId,
+      instanceId,
+      enrollmentToken: alloc.enrollmentToken,
+      workDir: "/var/lib/xmcl-dedicated",
+      javaPath: "java",
+      xmx,
+      serverPort: alloc.mcPort,
     });
   }
 
@@ -257,11 +449,11 @@ export class DedicatedV1Orchestrator {
   }
 
   /**
-   * Submits LightNode VM creation for an already-persisted `creating` allocation.
+   * Submits compute instance creation for an already-persisted `creating` allocation.
    * Safe to call only once per allocation; if `instanceId` is already recorded,
-   * returns the existing record without creating a second VM.
+   * returns the existing record without creating a second instance.
    */
-  async provisionAllocation(allocationId: string) {
+  async provisionAllocation(allocationId: string, requestOrigin?: string) {
     const alloc = await this.service.getAllocationInternal(allocationId);
     if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
     if (alloc.instanceId) {
@@ -272,43 +464,73 @@ export class DedicatedV1Orchestrator {
         stage: alloc.stage,
       };
     }
-    const profile = this.resolveLightNodeProfile(alloc.offer);
-    const imageResourceUUID = profile?.imageResourceUUID;
-    const firewallUUID = profile?.firewallUUID;
-    const sshKeyUUID = profile?.sshKeyUUID ??
-      this.env.MOT_V1_LIGHTNODE_SSH_KEY_UUID;
-    if (
-      !imageResourceUUID || !firewallUUID || !sshKeyUUID ||
-      profile?.enabled === false
-    ) {
-      throw new AccountError(503, "region_not_configured");
+
+    const provider = await this.getComputeProvider(alloc.offer);
+
+    let agentConfigJson: string | undefined;
+    if (provider.bootstrapMode === "container-env") {
+      if (!alloc.enrollmentToken) {
+        throw new AccountError(409, "enrollment_token_missing");
+      }
+      const controlPlaneUrl = (
+        this.env.MOT_V1_CONTROL_PLANE_URL || requestOrigin || ""
+      ).replace(/\/$/, "");
+      if (!controlPlaneUrl) {
+        throw new AccountError(503, "control_plane_url_not_configured");
+      }
+      const precomputedInstanceId = provider.kind === "azure-aci"
+        ? sanitizeAciContainerGroupName(alloc.instanceName)
+        : alloc.instanceName;
+      agentConfigJson = this.buildAgentConfigJson(
+        alloc,
+        precomputedInstanceId,
+        controlPlaneUrl,
+      );
+    } else if (provider.kind === "lightnode") {
+      const profile = this.resolveLightNodeProfile(alloc.offer);
+      const imageResourceUUID = profile?.imageResourceUUID;
+      const firewallUUID = profile?.firewallUUID;
+      const sshKeyUUID = profile?.sshKeyUUID ??
+        this.env.MOT_V1_LIGHTNODE_SSH_KEY_UUID;
+      if (
+        !imageResourceUUID || !firewallUUID || !sshKeyUUID ||
+        profile?.enabled === false
+      ) {
+        throw new AccountError(503, "region_not_configured");
+      }
     }
 
-    const packageCode =
-      (alloc.offer.tier && profile?.packageCodes?.[alloc.offer.tier])
-        ? profile.packageCodes[alloc.offer.tier]!
-        : alloc.offer.packageCode;
-
-    const ln = await this.getLightNode();
     try {
-      const receipt = await ln.submitCreateInstance({
-        packageCode,
+      const receipt = await provider.createInstance({
+        instanceName: alloc.instanceName,
         regionCode: alloc.offer.regionCode,
         zoneCode: alloc.offer.zoneCode,
-        instanceName: alloc.instanceName,
-        imageResourceUUID,
-        firewallUUID,
-        sshKeyUUID,
+        vcpu: alloc.offer.vcpu,
+        memoryGiB: alloc.offer.memoryGiB,
+        mcPort: alloc.mcPort,
+        packageCode: alloc.offer.packageCode,
+        tier: alloc.offer.tier,
+        agentConfigJson,
       });
       await this.service.recordCreateReceipt({
         allocationId: alloc.allocationId,
         instanceId: receipt.instanceId,
-        createTaskUUID: receipt.asyncTaskUUID,
+        createTaskUUID: receipt.createTaskUUID,
       });
+      if (receipt.ip) {
+        await this.service.recordReconciledProviderState({
+          allocationId: alloc.allocationId,
+          providerFound: true,
+          instanceId: receipt.instanceId,
+          status: receipt.status ?? "CREATING",
+          ip: receipt.ip,
+        });
+        await this.syncDnsUpsertForService(alloc.serviceId, receipt.ip);
+      }
       return {
         allocationId: alloc.allocationId,
         instanceId: receipt.instanceId,
-        createTaskUUID: receipt.asyncTaskUUID,
+        createTaskUUID: receipt.createTaskUUID,
         stage: alloc.stage,
       };
     } catch (err) {
@@ -319,15 +541,17 @@ export class DedicatedV1Orchestrator {
       });
       throw new AccountError(
         502,
-        "lightnode_create_uncertain_or_failed",
+        provider.kind === "lightnode"
+          ? "lightnode_create_uncertain_or_failed"
+          : "compute_create_uncertain_or_failed",
         detail,
       );
     }
   }
 
   /**
-   * Reconciles live LightNode status/IP into Mongo state.
-   * When a releasing allocation is confirmed absent from LightNode, automatically
+   * Reconciles live compute provider status/IP into Mongo state.
+   * When a releasing allocation is confirmed absent from the provider, automatically
    * finalizes billing settlement (actual seconds + 1h min or $0 if never ready)
    * and refunds any unused reservation.
    */
@@ -335,12 +559,12 @@ export class DedicatedV1Orchestrator {
     const alloc = await this.service.getAllocationInternal(allocationId);
     if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
 
-    const ln = await this.getLightNode();
+    const provider = await this.getComputeProvider(alloc.offer);
     let found = alloc.instanceId
-      ? await ln.getInstance(alloc.instanceId)
+      ? await provider.getInstance(alloc.instanceId, alloc.offer.regionCode)
       : undefined;
     if (!found) {
-      const instances = await ln.listInstances(
+      const instances = await provider.listInstances(
         alloc.offer.regionCode,
         alloc.offer.zoneCode,
       );
@@ -411,6 +635,19 @@ export class DedicatedV1Orchestrator {
   ) {
     const alloc = await this.service.getAllocationInternal(allocationId);
     if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
+
+    const provider = await this.getComputeProvider(alloc.offer);
+    if (provider.bootstrapMode === "container-env") {
+      return {
+        ok: true,
+        allocationId: alloc.allocationId,
+        ip: alloc.ip,
+        skipped: true,
+        bootstrapMode: "container-env" as const,
+        stdout: "CONTAINER_ENV_BOOTSTRAP_SKIPPED",
+      };
+    }
+
     if (!alloc.ip || !alloc.instanceId) {
       throw new AccountError(409, "instance_ip_not_ready");
     }
@@ -439,19 +676,11 @@ export class DedicatedV1Orchestrator {
       this.env.MOT_V1_CONTROL_PLANE_URL || requestOrigin
     ).replace(/\/$/, "");
 
-    // Scale JVM heap to the offer's memory footprint (leave headroom for OS + native memory)
-    const xmx = computeDedicatedV1JvmXmx(alloc.offer.memoryGiB);
-
-    const agentConfigJson = JSON.stringify({
+    const agentConfigJson = this.buildAgentConfigJson(
+      alloc,
+      alloc.instanceId,
       controlPlaneUrl,
-      allocationId: alloc.allocationId,
-      instanceId: alloc.instanceId,
-      enrollmentToken: alloc.enrollmentToken,
-      workDir: "/var/lib/xmcl-dedicated",
-      javaPath: "java",
-      xmx,
-      serverPort: alloc.mcPort,
-    });
+    );
 
     const runner = this.deps.sshBootstrap ?? runDedicatedV1TofuSshBootstrap;
     const result = await runner({
@@ -513,11 +742,17 @@ export class DedicatedV1Orchestrator {
       };
     }
 
-    const ln = await this.getLightNode();
+    const provider = await this.getComputeProvider(alloc.offer);
     let deleteTaskUUID = alloc.deleteTaskUUID;
-    const existing = await ln.getInstance(alloc.instanceId);
+    const existing = await provider.getInstance(
+      alloc.instanceId,
+      alloc.offer.regionCode,
+    );
     if (existing) {
-      const receipt = await ln.submitReleaseInstance(alloc.instanceId);
+      const receipt = await provider.deleteInstance(
+        alloc.instanceId,
+        alloc.offer.regionCode,
+      );
       deleteTaskUUID = receipt.asyncTaskUUID;
     }
     await this.service.beginRelease({
@@ -526,7 +761,7 @@ export class DedicatedV1Orchestrator {
       forceEmergency: options.forceEmergency,
     });
 
-    const remaining = await ln.listInstances(
+    const remaining = await provider.listInstances(
       alloc.offer.regionCode,
       alloc.offer.zoneCode,
     );
@@ -711,8 +946,8 @@ export class DedicatedV1Orchestrator {
     await this.syncDnsDeleteForService(alloc.serviceId);
     if (oldInstanceId) {
       try {
-        const ln = await this.getLightNode();
-        await ln.submitReleaseInstance(oldInstanceId);
+        const provider = await this.getComputeProvider(alloc.offer);
+        await provider.deleteInstance(oldInstanceId, alloc.offer.regionCode);
       } catch (err) {
         console.warn(
           `[dedicated-v1] best-effort release of broken VM ${oldInstanceId} failed:`,

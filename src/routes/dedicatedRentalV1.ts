@@ -4,6 +4,9 @@ import { handleAccountError, jsonBody } from "../accountHttp.ts";
 import { getAccountRuntime } from "../accountRuntime.ts";
 import { getConfig } from "../config.ts";
 import {
+  DEFAULT_AZURE_ACI_REGION_MAP,
+} from "../azureAci.ts";
+import {
   DedicatedRentalV1Service,
   DEFAULT_DEDICATED_V1_OFFERS,
   parseDedicatedV1OffersOverride,
@@ -64,6 +67,30 @@ function resolveRuntimeEnv(c: Context<AppEnv>): DedicatedV1RuntimeEnv {
   };
   return {
     MOT_V1_ENABLED: pick("MOT_V1_ENABLED"),
+    MOT_V1_COMPUTE_PROVIDER: pick("MOT_V1_COMPUTE_PROVIDER"),
+    MOT_V1_AZURE_SUBSCRIPTION_ID: pick("MOT_V1_AZURE_SUBSCRIPTION_ID"),
+    MOT_V1_AZURE_TENANT_ID: pick("MOT_V1_AZURE_TENANT_ID"),
+    MOT_V1_AZURE_RESOURCE_GROUP: pick("MOT_V1_AZURE_RESOURCE_GROUP"),
+    MOT_V1_AZURE_CLIENT_ID: (rawEnv.MOT_V1_AZURE_CLIENT_ID ??
+      cfg.MOT_V1_AZURE_CLIENT_ID) as DedicatedV1RuntimeEnv[
+        "MOT_V1_AZURE_CLIENT_ID"
+      ],
+    MOT_V1_AZURE_CLIENT_SECRET: (rawEnv.MOT_V1_AZURE_CLIENT_SECRET ??
+      cfg.MOT_V1_AZURE_CLIENT_SECRET) as DedicatedV1RuntimeEnv[
+        "MOT_V1_AZURE_CLIENT_SECRET"
+      ],
+    MOT_V1_AZURE_ACCESS_TOKEN: (rawEnv.MOT_V1_AZURE_ACCESS_TOKEN ??
+      cfg.MOT_V1_AZURE_ACCESS_TOKEN) as DedicatedV1RuntimeEnv[
+        "MOT_V1_AZURE_ACCESS_TOKEN"
+      ],
+    MOT_V1_AZURE_CONTAINER_IMAGE: pick("MOT_V1_AZURE_CONTAINER_IMAGE"),
+    MOT_V1_AZURE_ACR_SERVER: pick("MOT_V1_AZURE_ACR_SERVER"),
+    MOT_V1_AZURE_ACR_USERNAME: pick("MOT_V1_AZURE_ACR_USERNAME"),
+    MOT_V1_AZURE_ACR_PASSWORD: (rawEnv.MOT_V1_AZURE_ACR_PASSWORD ??
+      cfg.MOT_V1_AZURE_ACR_PASSWORD) as DedicatedV1RuntimeEnv[
+        "MOT_V1_AZURE_ACR_PASSWORD"
+      ],
+    MOT_V1_AZURE_REGION_MAP_JSON: pick("MOT_V1_AZURE_REGION_MAP_JSON"),
     LIGHTNODE_API_TOKEN: (rawEnv.LIGHTNODE_API_TOKEN ??
       cfg.LIGHTNODE_API_TOKEN) as DedicatedV1RuntimeEnv["LIGHTNODE_API_TOKEN"],
     XMCL_AZURE_BLOB_ENDPOINT: pick("XMCL_AZURE_BLOB_ENDPOINT"),
@@ -435,14 +462,14 @@ export function createDedicatedRentalV1Routes(
       idempotencyKey: requireIdempotencyKey(c),
     });
 
-    // If LightNode profile is configured (or injected in tests), submit VM create immediately.
-    const runtimeEnv = resolveRuntimeEnv(c);
-    if (
-      orchestratorDeps?.lightnode ||
-      (runtimeEnv.LIGHTNODE_API_TOKEN && hasAnyProvisioningProfile(runtimeEnv))
-    ) {
-      const orch = orchestratorFor(c, svc, orchestratorDeps);
-      const receipt = await orch.provisionAllocation(allocation.allocationId);
+    // If compute provisioning is configured (Azure ACI, LightNode, or injected in tests), submit create immediately.
+    const orch = orchestratorFor(c, svc, orchestratorDeps);
+    if (await orch.hasProvisioningConfigured()) {
+      const origin = new URL(c.req.url).origin;
+      const receipt = await orch.provisionAllocation(
+        allocation.allocationId,
+        origin,
+      );
       return c.json(
         {
           ...allocation,
@@ -680,32 +707,33 @@ export function createDedicatedRentalV1Routes(
   return app;
 }
 
-function hasAnyProvisioningProfile(env: DedicatedV1RuntimeEnv): boolean {
-  if (
-    env.MOT_V1_LIGHTNODE_IMAGE_UUID &&
-    env.MOT_V1_LIGHTNODE_FIREWALL_UUID &&
-    env.MOT_V1_LIGHTNODE_SSH_KEY_UUID
-  ) {
-    return true;
-  }
-  const profiles = parseDedicatedV1RegionProfiles(
-    env.MOT_V1_LIGHTNODE_REGION_PROFILES_JSON,
-  );
-  return Object.values(profiles).some((profile) =>
-    !!profile &&
-    profile.enabled !== false &&
-    !!profile.imageResourceUUID &&
-    !!profile.firewallUUID &&
-    !!(profile.sshKeyUUID || env.MOT_V1_LIGHTNODE_SSH_KEY_UUID)
-  );
-}
-
 function orchestratorFor(
   c: Context<AppEnv>,
   service: DedicatedRentalV1Service,
   deps?: DedicatedV1RuntimeDeps,
 ): DedicatedV1Orchestrator {
   return new DedicatedV1Orchestrator(service, resolveRuntimeEnv(c), deps);
+}
+
+function parseAzureRegionMap(
+  rawJson?: string,
+): Record<string, string> {
+  const merged: Record<string, string> = { ...DEFAULT_AZURE_ACI_REGION_MAP };
+  const raw = rawJson?.trim();
+  if (!raw) return merged;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === "string" && v.trim()) {
+          merged[k.trim().toLowerCase()] = v.trim().toLowerCase();
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed JSON; fall back to defaults
+  }
+  return merged;
 }
 
 async function serviceFor(
@@ -724,18 +752,31 @@ async function serviceFor(
     runtimeEnv.MOT_V1_OFFERS_OVERRIDE_JSON,
   );
   const catalogBase = overrideOffers ?? DEFAULT_DEDICATED_V1_OFFERS;
-  const regionProfiles = parseDedicatedV1RegionProfiles(
-    runtimeEnv.MOT_V1_LIGHTNODE_REGION_PROFILES_JSON,
-  );
-  const offers = resolveDedicatedV1RegionAvailability(catalogBase, {
-    regionProfiles,
-    defaultSshKeyUUID: runtimeEnv.MOT_V1_LIGHTNODE_SSH_KEY_UUID,
-    legacyTaipeiProfileConfigured: !!(
-      runtimeEnv.MOT_V1_LIGHTNODE_IMAGE_UUID &&
-      runtimeEnv.MOT_V1_LIGHTNODE_FIREWALL_UUID &&
-      runtimeEnv.MOT_V1_LIGHTNODE_SSH_KEY_UUID
-    ),
-  });
+  const isAzureAci =
+    runtimeEnv.MOT_V1_COMPUTE_PROVIDER?.trim().toLowerCase() === "azure-aci";
+  const offers = isAzureAci
+    ? (() => {
+      const azureRegions = parseAzureRegionMap(
+        runtimeEnv.MOT_V1_AZURE_REGION_MAP_JSON,
+      );
+      return catalogBase.map((offer) => ({
+        ...offer,
+        availabilityStatus: (offer.regionCode.toLowerCase() in azureRegions
+          ? "available"
+          : "coming_soon") as "available" | "coming_soon",
+      }));
+    })()
+    : resolveDedicatedV1RegionAvailability(catalogBase, {
+      regionProfiles: parseDedicatedV1RegionProfiles(
+        runtimeEnv.MOT_V1_LIGHTNODE_REGION_PROFILES_JSON,
+      ),
+      defaultSshKeyUUID: runtimeEnv.MOT_V1_LIGHTNODE_SSH_KEY_UUID,
+      legacyTaipeiProfileConfigured: !!(
+        runtimeEnv.MOT_V1_LIGHTNODE_IMAGE_UUID &&
+        runtimeEnv.MOT_V1_LIGHTNODE_FIREWALL_UUID &&
+        runtimeEnv.MOT_V1_LIGHTNODE_SSH_KEY_UUID
+      ),
+    });
   const service = new DedicatedRentalV1Service(new MongoBillingStore(db), {
     currency: config.BILLING_CURRENCY ?? "USD",
     dnsBaseDomain: runtimeEnv.MOT_V1_DNS_BASE_DOMAIN,

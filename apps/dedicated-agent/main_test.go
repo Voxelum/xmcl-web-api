@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
@@ -262,6 +263,10 @@ func TestSetupRuntimePaperAndQuilt(t *testing.T) {
 	if err != nil || !strings.Contains(strings.Join(paperSpec.Args, " "), "paper-server.jar") {
 		t.Fatalf("unexpected paper launch spec: %+v err=%v", paperSpec, err)
 	}
+	if !strings.Contains(strings.Join(paperSpec.Args, " "), "-Djava.io.tmpdir="+filepath.Join(workDir, "tmp")) ||
+		!strings.Contains(strings.Join(paperSpec.Args, " "), "-Dorg.sqlite.tmpdir="+filepath.Join(workDir, "tmp")) {
+		t.Fatalf("expected writable tmpdir JVM flags, got: %+v", paperSpec.Args)
+	}
 
 	quiltSpec, err := agent.setupRuntime(context.Background(), &EnrollResponse{
 		Modpack: &ModpackSpec{
@@ -273,3 +278,67 @@ func TestSetupRuntimePaperAndQuilt(t *testing.T) {
 		t.Fatalf("unexpected quilt launch spec: %+v err=%v", quiltSpec, err)
 	}
 }
+
+func TestLoadAgentConfigEnvJSON(t *testing.T) {
+	t.Setenv("XMCL_AGENT_CONFIG_JSON", `{"controlPlaneUrl":"https://api.example.com","allocationId":"alloc-json","instanceId":"inst-1","enrollmentToken":"tok-1","workDir":"/custom/work","javaPath":"/opt/java/bin/java","xmx":"4G","serverPort":25570}`)
+	t.Setenv("XMCL_AGENT_CONFIG_B64", base64.StdEncoding.EncodeToString([]byte(`{"allocationId":"alloc-b64"}`)))
+
+	cfg, err := loadAgentConfig("/nonexistent/agent.json")
+	if err != nil {
+		t.Fatalf("loadAgentConfig failed: %v", err)
+	}
+	if cfg.AllocationID != "alloc-json" || cfg.ControlPlaneURL != "https://api.example.com" || cfg.InstanceID != "inst-1" || cfg.EnrollmentToken != "tok-1" {
+		t.Fatalf("unexpected cfg: %+v", cfg)
+	}
+	if cfg.WorkDir != "/custom/work" || cfg.JavaPath != "/opt/java/bin/java" || cfg.Xmx != "4G" || cfg.ServerPort != 25570 {
+		t.Fatalf("unexpected explicit values: %+v", cfg)
+	}
+}
+
+func TestLoadAgentConfigEnvB64AndDefaults(t *testing.T) {
+	t.Setenv("XMCL_AGENT_CONFIG_JSON", "")
+	payload := `{"controlPlaneUrl":"https://api.example.com","allocationId":"alloc-b64","instanceId":"inst-2","enrollmentToken":"tok-2"}`
+	t.Setenv("XMCL_AGENT_CONFIG_B64", base64.StdEncoding.EncodeToString([]byte(payload)))
+
+	cfg, err := loadAgentConfig("/nonexistent/agent.json")
+	if err != nil {
+		t.Fatalf("loadAgentConfig failed: %v", err)
+	}
+	if cfg.AllocationID != "alloc-b64" || cfg.ControlPlaneURL != "https://api.example.com" {
+		t.Fatalf("unexpected cfg: %+v", cfg)
+	}
+	if cfg.WorkDir != "/var/lib/xmcl-dedicated" {
+		t.Fatalf("expected default WorkDir, got %q", cfg.WorkDir)
+	}
+	if cfg.JavaPath != "java" {
+		t.Fatalf("expected default JavaPath, got %q", cfg.JavaPath)
+	}
+	if cfg.Xmx != "2G" {
+		t.Fatalf("expected default Xmx, got %q", cfg.Xmx)
+	}
+	if cfg.ServerPort != 25565 {
+		t.Fatalf("expected default ServerPort, got %d", cfg.ServerPort)
+	}
+}
+
+func TestLoadAgentConfigFileFallbackAndDefaults(t *testing.T) {
+	t.Setenv("XMCL_AGENT_CONFIG_JSON", "")
+	t.Setenv("XMCL_AGENT_CONFIG_B64", "")
+
+	cfgFile := filepath.Join(t.TempDir(), "agent.json")
+	if err := os.WriteFile(cfgFile, []byte(`{"controlPlaneUrl":"https://cp.example.com","allocationId":"alloc-file","instanceId":"inst-3","enrollmentToken":"tok-3"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := loadAgentConfig(cfgFile)
+	if err != nil {
+		t.Fatalf("loadAgentConfig failed: %v", err)
+	}
+	if cfg.AllocationID != "alloc-file" || cfg.ControlPlaneURL != "https://cp.example.com" {
+		t.Fatalf("unexpected cfg: %+v", cfg)
+	}
+	if cfg.WorkDir != "/var/lib/xmcl-dedicated" || cfg.JavaPath != "java" || cfg.Xmx != "2G" || cfg.ServerPort != 25565 {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+}
+

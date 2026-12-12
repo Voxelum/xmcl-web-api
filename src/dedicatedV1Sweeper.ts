@@ -9,8 +9,7 @@ import type {
   DedicatedV1RuntimeDeps,
   DedicatedV1RuntimeEnv,
 } from "./dedicatedV1Orchestrator.ts";
-import { readDedicatedSecret } from "./dedicatedV1Orchestrator.ts";
-import { LightNodeOpenApiClient } from "./lightnode.ts";
+import type { DedicatedComputeProvider } from "./dedicatedComputeProvider.ts";
 
 export interface DedicatedV1SweepOptions {
   /** Max time an allocation may stay in creating/bootstrapping/enrolled without reaching ready before forced cleanup (default: 15 min). */
@@ -116,62 +115,94 @@ export async function runDedicatedV1ScheduledSweep(
     }
   }
 
-  // Reap untracked orphan LightNode VMs strictly matching our Dedicated v1 prefix
+  // Reap untracked orphan compute instances strictly matching our Dedicated v1 prefix
   if (options.reapUntrackedOrphans !== false) {
-    const ln = await resolveLightNode(env, deps);
-    if (ln) {
+    let provider: DedicatedComputeProvider | undefined;
+    try {
+      if (await orchestrator.hasProvisioningConfigured()) {
+        provider = await orchestrator.getComputeProvider();
+      }
+    } catch {
+      provider = undefined;
+    }
+
+    if (provider) {
       const remainingActive = await service.listNonTerminalAllocations();
       const knownIds = new Set(
         remainingActive.map((a) => a.instanceId).filter(Boolean),
       );
       const knownNames = new Set(remainingActive.map((a) => a.instanceName));
 
-      const regionZones = new Map<
-        string,
-        { regionCode: string; zoneCode: string }
-      >();
-      const profiles = parseDedicatedV1RegionProfiles(
-        env.MOT_V1_LIGHTNODE_REGION_PROFILES_JSON,
-      );
-      const hasLegacyTaipei = !!(
-        env.MOT_V1_LIGHTNODE_IMAGE_UUID &&
-        env.MOT_V1_LIGHTNODE_FIREWALL_UUID &&
-        env.MOT_V1_LIGHTNODE_SSH_KEY_UUID
-      );
-      for (const spec of DEDICATED_V1_REGION_SPECS) {
-        const profile = profiles[spec.regionCode];
-        if (profile?.enabled === false) continue;
-        const enabledByProfile = !!profile;
-        const enabledByLegacyTaipei =
-          spec.regionCode === "cn-taiwan-2" && hasLegacyTaipei;
-        if (!enabledByProfile && !enabledByLegacyTaipei) continue;
-        regionZones.set(`${spec.regionCode}/${spec.zoneCode}`, {
-          regionCode: spec.regionCode,
-          zoneCode: spec.zoneCode,
-        });
-      }
-      for (const alloc of active) {
-        regionZones.set(`${alloc.offer.regionCode}/${alloc.offer.zoneCode}`, {
-          regionCode: alloc.offer.regionCode,
-          zoneCode: alloc.offer.zoneCode,
-        });
-      }
-
-      for (const { regionCode, zoneCode } of regionZones.values()) {
+      if (provider.kind === "azure-aci") {
         try {
-          const instances = await ln.listInstances(regionCode, zoneCode);
+          const instances = await provider.listInstances("*");
           for (const inst of instances) {
             if (!inst.name.startsWith(orphanPrefix)) continue;
             if (knownIds.has(inst.id) || knownNames.has(inst.name)) continue;
-            if (inst.pendingStatus === "DELETING") continue;
-            await ln.submitReleaseInstance(inst.id);
+            if (inst.status === "DELETING" || inst.pendingStatus === "DELETING") {
+              continue;
+            }
+            await provider.deleteInstance(inst.id, inst.regionCode);
             result.reapedOrphanInstances.push(inst.id);
           }
         } catch (err) {
           result.errors.push({
-            target: `orphan:${regionCode}/${zoneCode}`,
+            target: "orphan:azure-aci/*",
             error: err instanceof Error ? err.message : String(err),
           });
+        }
+      } else {
+        const regionZones = new Map<
+          string,
+          { regionCode: string; zoneCode: string }
+        >();
+        const profiles = parseDedicatedV1RegionProfiles(
+          env.MOT_V1_LIGHTNODE_REGION_PROFILES_JSON,
+        );
+        const hasLegacyTaipei = !!(
+          env.MOT_V1_LIGHTNODE_IMAGE_UUID &&
+          env.MOT_V1_LIGHTNODE_FIREWALL_UUID &&
+          env.MOT_V1_LIGHTNODE_SSH_KEY_UUID
+        );
+        for (const spec of DEDICATED_V1_REGION_SPECS) {
+          const profile = profiles[spec.regionCode];
+          if (profile?.enabled === false) continue;
+          const enabledByProfile = !!profile;
+          const enabledByLegacyTaipei =
+            spec.regionCode === "cn-taiwan-2" && hasLegacyTaipei;
+          if (!enabledByProfile && !enabledByLegacyTaipei) continue;
+          regionZones.set(`${spec.regionCode}/${spec.zoneCode}`, {
+            regionCode: spec.regionCode,
+            zoneCode: spec.zoneCode,
+          });
+        }
+        for (const alloc of active) {
+          regionZones.set(`${alloc.offer.regionCode}/${alloc.offer.zoneCode}`, {
+            regionCode: alloc.offer.regionCode,
+            zoneCode: alloc.offer.zoneCode,
+          });
+        }
+
+        for (const { regionCode, zoneCode } of regionZones.values()) {
+          try {
+            const instances = await provider.listInstances(regionCode, zoneCode);
+            for (const inst of instances) {
+              if (!inst.name.startsWith(orphanPrefix)) continue;
+              if (knownIds.has(inst.id) || knownNames.has(inst.name)) continue;
+              if (
+                inst.status === "DELETING" || inst.pendingStatus === "DELETING"
+              ) {
+                continue;
+              }
+              await provider.deleteInstance(inst.id, regionCode);
+              result.reapedOrphanInstances.push(inst.id);
+            }
+          } catch (err) {
+            result.errors.push({
+              target: `orphan:${regionCode}/${zoneCode}`,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
       }
     }
@@ -239,12 +270,14 @@ async function sweepSingleAllocation(
 
       if (currentStage === "bootstrapping" && currentIp) {
         try {
-          await orchestrator.bootstrapAllocation(
+          const bootRes = await orchestrator.bootstrapAllocation(
             alloc.allocationId,
             controlPlaneOrigin,
           );
-          result.advancedStartups.push(alloc.allocationId);
-          return true;
+          if (!("skipped" in bootRes && bootRes.skipped)) {
+            result.advancedStartups.push(alloc.allocationId);
+            return true;
+          }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const startedMs = providerStartedAt
@@ -297,14 +330,4 @@ async function sweepSingleAllocation(
     }
   }
   return false;
-}
-
-async function resolveLightNode(
-  env: DedicatedV1RuntimeEnv,
-  deps: DedicatedV1RuntimeDeps,
-) {
-  if (deps.lightnode) return deps.lightnode;
-  const token = await readDedicatedSecret(env.LIGHTNODE_API_TOKEN);
-  if (!token) return undefined;
-  return new LightNodeOpenApiClient({ token, timeoutMs: 25_000 });
 }

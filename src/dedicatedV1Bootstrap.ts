@@ -60,6 +60,7 @@ export function buildDedicatedV1BootstrapScript(
     "RestartSec=3",
     "NoNewPrivileges=true",
     "ProtectSystem=strict",
+    "PrivateTmp=true",
     "ReadWritePaths=/var/lib/xmcl-dedicated /var/log/xmcl-dedicated",
     "StandardOutput=append:/var/log/xmcl-dedicated/agent.log",
     "StandardError=append:/var/log/xmcl-dedicated/agent.log",

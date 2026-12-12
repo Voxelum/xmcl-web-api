@@ -146,6 +146,19 @@ export interface AppConfig {
   XMCL_SHARED_RUNTIME_TERMS_VERSION?: string;
   /** Feature flag gating Dedicated Rental v1 routes (enabled on staging, off in production). */
   MOT_V1_ENABLED?: string;
+  /** Explicit default/override compute provider (`"azure-aci"` | `"lightnode"`). */
+  MOT_V1_COMPUTE_PROVIDER?: string;
+  MOT_V1_AZURE_SUBSCRIPTION_ID?: string;
+  MOT_V1_AZURE_TENANT_ID?: string;
+  MOT_V1_AZURE_RESOURCE_GROUP?: string;
+  MOT_V1_AZURE_CLIENT_ID?: string;
+  MOT_V1_AZURE_CLIENT_SECRET?: string;
+  MOT_V1_AZURE_ACCESS_TOKEN?: string;
+  MOT_V1_AZURE_CONTAINER_IMAGE?: string;
+  MOT_V1_AZURE_ACR_SERVER?: string;
+  MOT_V1_AZURE_ACR_USERNAME?: string;
+  MOT_V1_AZURE_ACR_PASSWORD?: string;
+  MOT_V1_AZURE_REGION_MAP_JSON?: string;
   LIGHTNODE_API_TOKEN?: string;
   XMCL_AZURE_BLOB_ENDPOINT?: string;
   XMCL_AZURE_BLOB_CONTAINER?: string;

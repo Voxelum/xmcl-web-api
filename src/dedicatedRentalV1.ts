@@ -26,6 +26,7 @@ import type {
   DedicatedV1ModpackConfig,
   DedicatedV1ServerSettings,
 } from "./dedicatedV1Modpack.ts";
+import type { DedicatedComputeProviderKind } from "./dedicatedComputeProvider.ts";
 export {
   DEDICATED_V1_RESERVED_SUBDOMAINS,
   DEDICATED_V1_SUBDOMAIN_RE,
@@ -58,7 +59,7 @@ export interface DedicatedV1Offer {
   displayName: string;
   description?: string;
   recommendedPlayers?: string;
-  provider: "lightnode";
+  provider: DedicatedComputeProviderKind;
   regionCode: string;
   zoneCode: string;
   packageCode: string;

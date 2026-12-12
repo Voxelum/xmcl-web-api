@@ -10,6 +10,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -116,9 +117,10 @@ type SaveUploadGrant struct {
 }
 
 type Agent struct {
-	cfg        Config
-	httpClient *http.Client
-	agentToken string
+	cfg            Config
+	httpClient     *http.Client
+	downloadClient *http.Client
+	agentToken     string
 
 	mu                  sync.Mutex
 	cmd                 *exec.Cmd
@@ -138,17 +140,28 @@ type Agent struct {
 	worldDir            string
 }
 
-func main() {
-	cfgPath := flag.String("config", "/etc/xmcl-dedicated/agent.json", "agent config path")
-	flag.Parse()
-
-	raw, err := os.ReadFile(*cfgPath)
-	if err != nil {
-		log.Fatalf("read config: %v", err)
+func loadAgentConfig(cfgPath string) (Config, error) {
+	var raw []byte
+	switch {
+	case strings.TrimSpace(os.Getenv("XMCL_AGENT_CONFIG_JSON")) != "":
+		raw = []byte(strings.TrimSpace(os.Getenv("XMCL_AGENT_CONFIG_JSON")))
+	case strings.TrimSpace(os.Getenv("XMCL_AGENT_CONFIG_B64")) != "":
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(os.Getenv("XMCL_AGENT_CONFIG_B64")))
+		if err != nil {
+			return Config{}, fmt.Errorf("decode XMCL_AGENT_CONFIG_B64: %w", err)
+		}
+		raw = decoded
+	default:
+		var err error
+		raw, err = os.ReadFile(cfgPath)
+		if err != nil {
+			return Config{}, fmt.Errorf("read config: %w", err)
+		}
 	}
+
 	var cfg Config
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		log.Fatalf("parse config: %v", err)
+		return Config{}, fmt.Errorf("parse config: %w", err)
 	}
 	if cfg.WorkDir == "" {
 		cfg.WorkDir = "/var/lib/xmcl-dedicated"
@@ -162,10 +175,30 @@ func main() {
 	if cfg.ServerPort == 0 {
 		cfg.ServerPort = 25565
 	}
+	return cfg, nil
+}
+
+func main() {
+	cfgPath := flag.String("config", "/etc/xmcl-dedicated/agent.json", "agent config path")
+	flag.Parse()
+
+	cfg, err := loadAgentConfig(*cfgPath)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
 
 	agent := &Agent{
-		cfg:           cfg,
-		httpClient:    &http.Client{Timeout: 120 * time.Second},
+		cfg:        cfg,
+		httpClient: &http.Client{Timeout: 120 * time.Second},
+		downloadClient: &http.Client{
+			Timeout: 10 * time.Minute,
+			Transport: &http.Transport{
+				ResponseHeaderTimeout: 60 * time.Second,
+				TLSHandshakeTimeout:   30 * time.Second,
+				IdleConnTimeout:       90 * time.Second,
+				MaxIdleConnsPerHost:   16,
+			},
+		},
 		saveConfirmed: make(chan struct{}, 8),
 		onlinePlayers: make(map[string]struct{}),
 		serverJarPath: filepath.Join(cfg.WorkDir, "server.jar"),
@@ -328,6 +361,26 @@ type LaunchSpec struct {
 	Args    []string
 }
 
+func (a *Agent) jvmTmpDir() (string, error) {
+	tmpDir := filepath.Join(a.cfg.WorkDir, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return "", err
+	}
+	return tmpDir, nil
+}
+
+func (a *Agent) jvmBaseArgs() []string {
+	tmpDir, err := a.jvmTmpDir()
+	args := []string{"-Xms512M", "-Xmx" + a.cfg.Xmx}
+	if err == nil && tmpDir != "" {
+		// Systemd runs the agent with ProtectSystem=strict, making /tmp read-only
+		// unless explicitly allowed; point JVM & sqlite-jdbc (e.g. DistantHorizons)
+		// to a writable directory inside WorkDir.
+		args = append(args, "-Djava.io.tmpdir="+tmpDir, "-Dorg.sqlite.tmpdir="+tmpDir)
+	}
+	return args
+}
+
 func (a *Agent) setupRuntime(ctx context.Context, enrollResp *EnrollResponse) (LaunchSpec, error) {
 	loaderKind := "vanilla"
 	var loader LoaderSpec
@@ -335,6 +388,7 @@ func (a *Agent) setupRuntime(ctx context.Context, enrollResp *EnrollResponse) (L
 		loader = enrollResp.Modpack.Loader
 		loaderKind = strings.ToLower(loader.Kind)
 	}
+	baseArgs := a.jvmBaseArgs()
 
 	switch loaderKind {
 	case "vanilla":
@@ -350,7 +404,7 @@ func (a *Agent) setupRuntime(ctx context.Context, enrollResp *EnrollResponse) (L
 		log.Printf("[agent] vanilla server.jar verified")
 		return LaunchSpec{
 			Command: a.cfg.JavaPath,
-			Args:    []string{"-Xms512M", "-Xmx" + a.cfg.Xmx, "-jar", a.serverJarPath, "nogui"},
+			Args:    append(append([]string{}, baseArgs...), "-jar", a.serverJarPath, "nogui"),
 		}, nil
 
 	case "paper":
@@ -364,7 +418,7 @@ func (a *Agent) setupRuntime(ctx context.Context, enrollResp *EnrollResponse) (L
 		log.Printf("[agent] paper server jar ready (build=%s)", loader.Version)
 		return LaunchSpec{
 			Command: a.cfg.JavaPath,
-			Args:    []string{"-Xms512M", "-Xmx" + a.cfg.Xmx, "-jar", paperJar, "nogui"},
+			Args:    append(append([]string{}, baseArgs...), "-jar", paperJar, "nogui"),
 		}, nil
 
 	case "quilt":
@@ -378,7 +432,7 @@ func (a *Agent) setupRuntime(ctx context.Context, enrollResp *EnrollResponse) (L
 		log.Printf("[agent] quilt server launcher jar ready (%s)", loader.Version)
 		return LaunchSpec{
 			Command: a.cfg.JavaPath,
-			Args:    []string{"-Xms512M", "-Xmx" + a.cfg.Xmx, "-jar", quiltJar, "nogui"},
+			Args:    append(append([]string{}, baseArgs...), "-jar", quiltJar, "nogui"),
 		}, nil
 
 	case "fabric":
@@ -392,7 +446,7 @@ func (a *Agent) setupRuntime(ctx context.Context, enrollResp *EnrollResponse) (L
 		log.Printf("[agent] fabric server launcher jar ready (%s)", loader.Version)
 		return LaunchSpec{
 			Command: a.cfg.JavaPath,
-			Args:    []string{"-Xms512M", "-Xmx" + a.cfg.Xmx, "-jar", fabricJar, "nogui"},
+			Args:    append(append([]string{}, baseArgs...), "-jar", fabricJar, "nogui"),
 		}, nil
 
 	case "forge", "neoforge":
@@ -404,7 +458,12 @@ func (a *Agent) setupRuntime(ctx context.Context, enrollResp *EnrollResponse) (L
 			return LaunchSpec{}, fmt.Errorf("download %s installer: %w", loaderKind, err)
 		}
 		log.Printf("[agent] running %s --installServer (version=%s)", loaderKind, loader.Version)
-		installCmd := exec.CommandContext(ctx, a.cfg.JavaPath, "-jar", installerJar, "--installServer")
+		installArgs := []string{}
+		if tmpDir, err := a.jvmTmpDir(); err == nil && tmpDir != "" {
+			installArgs = append(installArgs, "-Djava.io.tmpdir="+tmpDir)
+		}
+		installArgs = append(installArgs, "-jar", installerJar, "--installServer")
+		installCmd := exec.CommandContext(ctx, a.cfg.JavaPath, installArgs...)
 		installCmd.Dir = a.worldDir
 		out, err := installCmd.CombinedOutput()
 		if err != nil {
@@ -437,7 +496,7 @@ func (a *Agent) resolveForgeLaunchSpec(loaderKind string) (LaunchSpec, error) {
 			relArgs = unixArgsPath
 		}
 		jvmArgsFile := filepath.Join(a.worldDir, "user_jvm_args.txt")
-		_ = os.WriteFile(jvmArgsFile, []byte(fmt.Sprintf("-Xms512M\n-Xmx%s\n", a.cfg.Xmx)), 0o644)
+		_ = os.WriteFile(jvmArgsFile, []byte(strings.Join(a.jvmBaseArgs(), "\n")+"\n"), 0o644)
 		log.Printf("[agent] %s launch via @user_jvm_args.txt @%s", loaderKind, relArgs)
 		return LaunchSpec{
 			Command: a.cfg.JavaPath,
@@ -453,7 +512,7 @@ func (a *Agent) resolveForgeLaunchSpec(loaderKind string) (LaunchSpec, error) {
 			log.Printf("[agent] legacy forge launch via %s", filepath.Base(m))
 			return LaunchSpec{
 				Command: a.cfg.JavaPath,
-				Args:    []string{"-Xms512M", "-Xmx" + a.cfg.Xmx, "-jar", m, "nogui"},
+				Args:    append(append([]string{}, a.jvmBaseArgs()...), "-jar", m, "nogui"),
 			}, nil
 		}
 	}
@@ -825,7 +884,7 @@ func (a *Agent) saveAndCommitSnapshot(ctx context.Context, stopReason string, ex
 	if putReq.Header.Get("x-ms-blob-type") == "" && strings.Contains(grant.UploadURL, ".blob.core.windows.net") {
 		putReq.Header.Set("x-ms-blob-type", "BlockBlob")
 	}
-	resp, err := a.httpClient.Do(putReq)
+	resp, err := a.getDownloadClient().Do(putReq)
 	if err != nil {
 		return fmt.Errorf("upload snapshot: %w", err)
 	}
@@ -909,10 +968,40 @@ func (h HashExpect) matchesFile(path string) bool {
 	return hex.EncodeToString(algo.Sum(nil)) == expected
 }
 
+func (a *Agent) getDownloadClient() *http.Client {
+	if a.downloadClient != nil {
+		return a.downloadClient
+	}
+	return a.httpClient
+}
+
 func (a *Agent) downloadVerified(ctx context.Context, url, dest string, expect HashExpect) error {
 	if expect.matchesFile(dest) {
 		return nil
 	}
+	var lastErr error
+	const maxAttempts = 3
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		lastErr = a.downloadVerifiedOnce(ctx, url, dest, expect)
+		if lastErr == nil {
+			return nil
+		}
+		if attempt < maxAttempts && ctx.Err() == nil {
+			log.Printf("[agent] download %s attempt %d/%d failed: %v; retrying...", filepath.Base(dest), attempt, maxAttempts, lastErr)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt) * 2 * time.Second):
+			}
+		}
+	}
+	return lastErr
+}
+
+func (a *Agent) downloadVerifiedOnce(ctx context.Context, url, dest string, expect HashExpect) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -921,7 +1010,7 @@ func (a *Agent) downloadVerified(ctx context.Context, url, dest string, expect H
 	if a.agentToken != "" && strings.HasPrefix(url, a.cfg.ControlPlaneURL) {
 		req.Header.Set("Authorization", "Bearer "+a.agentToken)
 	}
-	resp, err := a.httpClient.Do(req)
+	resp, err := a.getDownloadClient().Do(req)
 	if err != nil {
 		return err
 	}
@@ -1172,6 +1261,9 @@ func (a *Agent) startMinecraft(spec LaunchSpec) error {
 	log.Printf("[agent] starting minecraft: %s %s", spec.Command, strings.Join(spec.Args, " "))
 	cmd := exec.Command(spec.Command, spec.Args...)
 	cmd.Dir = a.worldDir
+	if tmpDir, err := a.jvmTmpDir(); err == nil && tmpDir != "" {
+		cmd.Env = append(os.Environ(), "TMPDIR="+tmpDir)
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err

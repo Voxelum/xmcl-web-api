@@ -756,6 +756,16 @@ export class LightNodeOpenApiClient {
         }
       }
       if (!response.ok) {
+        let errorSnippet = "";
+        try {
+          const text = await bounded(() => response.text());
+          errorSnippet = text.slice(0, 300);
+        } catch {
+          // ignore body read failures
+        }
+        console.warn(
+          `[lightnode] ${path} HTTP ${response.status}: ${errorSnippet}`,
+        );
         throw new LightNodeError(
           response.status === 400
             ? "provider_rejected"
