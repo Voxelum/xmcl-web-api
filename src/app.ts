@@ -14,6 +14,7 @@ import latest from "./routes/latest.ts";
 import modrinth from "./routes/modrinth.ts";
 import worldBackups from "./routes/worldBackups.ts";
 import notifications from "./routes/notifications.ts";
+import news from "./routes/news.ts";
 import prebuilds from "./routes/prebuilds.ts";
 import releases from "./routes/releases.ts";
 import rtc from "./routes/rtc.ts";
@@ -105,6 +106,7 @@ export function createApp(
     app.route("/", latest);
     app.route("/", releases);
     app.route("/", notifications);
+    app.route("/", news);
     app.route("/", flights);
     app.route("/", translation);
     app.route("/", zulu);
