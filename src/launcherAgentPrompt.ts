@@ -12,11 +12,17 @@ export interface AgentDocumentMetadata {
   description: string;
 }
 
+export type LauncherServerTarget = "local" | "together" | "remote";
+
 export interface LauncherAgentSessionContext {
   instancePath: string;
   instanceName: string;
   runtime: Record<string, string>;
   userId?: string;
+  profileName?: string;
+  profileId?: string;
+  dedicatedServiceId?: string;
+  serverTarget?: LauncherServerTarget;
   page: string;
 }
 
@@ -355,14 +361,31 @@ function renderSessionContext(context: LauncherAgentRequestContext) {
       .shaderLangContext;
   }
   const session = context.sessionContext as LauncherAgentSessionContext;
-  return [
+  const lines = [
     `Instance path: ${session.instancePath}`,
     `Instance name: ${session.instanceName}`,
     `Instance VFS cwd: . (virtual root for ${session.instancePath}; use relative virtual paths only)`,
     formatRuntime(session.runtime),
     `Selected user id: ${session.userId || "(none)"}`,
-    `Current launcher page: ${session.page}`,
-  ].join("\n");
+  ];
+  if (session.profileName || session.profileId) {
+    const player = session.profileName && session.profileId
+      ? `${session.profileName} (UUID: ${session.profileId})`
+      : session.profileName
+      ? session.profileName
+      : `(UUID: ${session.profileId})`;
+    lines.push(`Selected Minecraft player: ${player}`);
+  }
+  if (session.dedicatedServiceId) {
+    lines.push(
+      `Bound Together dedicated server: ${session.dedicatedServiceId}`,
+    );
+  }
+  if (session.serverTarget) {
+    lines.push(`Active server tab: ${session.serverTarget}`);
+  }
+  lines.push(`Current launcher page: ${session.page}`);
+  return lines.join("\n");
 }
 
 function formatRuntime(runtime: Record<string, string>) {
@@ -385,6 +408,10 @@ function parseLauncherSessionContext(
     !boundedString(value.instanceName, 256) ||
     !runtime ||
     !optionalString(value.userId, 256) ||
+    !optionalString(value.profileName, 64) ||
+    !optionalString(value.profileId, 64) ||
+    !optionalString(value.dedicatedServiceId, 128) ||
+    !optionalServerTarget(value.serverTarget) ||
     !boundedString(value.page, 1_024)
   ) return undefined;
   return {
@@ -392,6 +419,18 @@ function parseLauncherSessionContext(
     instanceName: value.instanceName,
     runtime,
     userId: value.userId as string | undefined,
+    ...(value.profileName !== undefined
+      ? { profileName: value.profileName as string }
+      : {}),
+    ...(value.profileId !== undefined
+      ? { profileId: value.profileId as string }
+      : {}),
+    ...(value.dedicatedServiceId !== undefined
+      ? { dedicatedServiceId: value.dedicatedServiceId as string }
+      : {}),
+    ...(value.serverTarget !== undefined
+      ? { serverTarget: value.serverTarget }
+      : {}),
     page: value.page,
   };
 }
@@ -438,4 +477,13 @@ function boundedString(value: unknown, maximum: number): value is string {
 function optionalString(value: unknown, maximum: number) {
   return value === undefined ||
     typeof value === "string" && value.length <= maximum;
+}
+
+function optionalServerTarget(
+  value: unknown,
+): value is LauncherServerTarget | undefined {
+  return value === undefined ||
+    value === "local" ||
+    value === "together" ||
+    value === "remote";
 }

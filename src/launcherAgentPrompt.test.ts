@@ -169,3 +169,126 @@ Deno.test("launcher prompt renders new 4-tool capabilities, v:* resources, skill
   assert(shaderPrompt.includes("XMCL shader pack localization editor"));
   assert(shaderPrompt.includes("Shader: BSL, Target: zh_cn"));
 });
+
+Deno.test("launcher prompt parses and renders optional player and server OP session context", () => {
+  const withoutOptional = parseLauncherAgentRequestContext(launcherContext());
+  assert.ok(withoutOptional);
+  const basePrompt = buildLauncherAgentSystemPrompt(withoutOptional, [
+    "read",
+    "write",
+    "search",
+    "invoke_tool",
+  ]);
+  assert(!basePrompt.includes("Selected Minecraft player:"));
+  assert(!basePrompt.includes("Bound Together dedicated server:"));
+  assert(!basePrompt.includes("Active server tab:"));
+
+  const withAll = parseLauncherAgentRequestContext({
+    ...launcherContext(),
+    sessionContext: {
+      ...launcherContext().sessionContext,
+      profileName: "Steve",
+      profileId: "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+      dedicatedServiceId: "svc_together_123",
+      serverTarget: "together",
+    },
+  });
+  assert.ok(withAll);
+  const fullPrompt = buildLauncherAgentSystemPrompt(withAll, [
+    "read",
+    "write",
+    "search",
+    "invoke_tool",
+  ]);
+  assert(
+    fullPrompt.includes(
+      "Selected Minecraft player: Steve (UUID: 069a79f4-44e9-4726-a5be-fca90e38aaf5)",
+    ),
+  );
+  assert(
+    fullPrompt.includes("Bound Together dedicated server: svc_together_123"),
+  );
+  assert(fullPrompt.includes("Active server tab: together"));
+
+  const withNameOnly = parseLauncherAgentRequestContext({
+    ...launcherContext(),
+    sessionContext: {
+      ...launcherContext().sessionContext,
+      profileName: "Alex",
+      serverTarget: "local",
+    },
+  });
+  assert.ok(withNameOnly);
+  const nameOnlyPrompt = buildLauncherAgentSystemPrompt(withNameOnly, [
+    "read",
+    "write",
+    "search",
+    "invoke_tool",
+  ]);
+  assert(nameOnlyPrompt.includes("Selected Minecraft player: Alex\n"));
+  assert(nameOnlyPrompt.includes("Active server tab: local"));
+
+  const withIdOnly = parseLauncherAgentRequestContext({
+    ...launcherContext(),
+    sessionContext: {
+      ...launcherContext().sessionContext,
+      profileId: "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+      serverTarget: "remote",
+    },
+  });
+  assert.ok(withIdOnly);
+  const idOnlyPrompt = buildLauncherAgentSystemPrompt(withIdOnly, [
+    "read",
+    "write",
+    "search",
+    "invoke_tool",
+  ]);
+  assert(
+    idOnlyPrompt.includes(
+      "Selected Minecraft player: (UUID: 069a79f4-44e9-4726-a5be-fca90e38aaf5)",
+    ),
+  );
+  assert(idOnlyPrompt.includes("Active server tab: remote"));
+
+  // Invalid serverTarget and overlong optional strings are rejected
+  assert.equal(
+    parseLauncherAgentRequestContext({
+      ...launcherContext(),
+      sessionContext: {
+        ...launcherContext().sessionContext,
+        serverTarget: "cloud",
+      },
+    }),
+    undefined,
+  );
+  assert.equal(
+    parseLauncherAgentRequestContext({
+      ...launcherContext(),
+      sessionContext: {
+        ...launcherContext().sessionContext,
+        profileName: "a".repeat(65),
+      },
+    }),
+    undefined,
+  );
+  assert.equal(
+    parseLauncherAgentRequestContext({
+      ...launcherContext(),
+      sessionContext: {
+        ...launcherContext().sessionContext,
+        profileId: "b".repeat(65),
+      },
+    }),
+    undefined,
+  );
+  assert.equal(
+    parseLauncherAgentRequestContext({
+      ...launcherContext(),
+      sessionContext: {
+        ...launcherContext().sessionContext,
+        dedicatedServiceId: "c".repeat(129),
+      },
+    }),
+    undefined,
+  );
+});
