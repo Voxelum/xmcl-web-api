@@ -128,6 +128,7 @@ jobs:
       WAFFO_ENVIRONMENT: ${{ vars.WAFFO_ENVIRONMENT }}
       GITHUB_PAT: ${{ secrets.GITHUB_PAT || secrets.PAT }}
       CURSEFORGE_KEY: ${{ secrets.CURSEFORGE_KEY }}
+      MODRINTH_SECRET: ${{ secrets.MODRINTH_SECRET }}
 
     steps:
       - name: Checkout

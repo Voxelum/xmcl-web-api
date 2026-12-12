@@ -151,6 +151,10 @@ export function workerConfig(environment, targetEnv = "production") {
   if (curseforgeKey) {
     config.CURSEFORGE_KEY = curseforgeKey;
   }
+  const modrinthSecret = environment.MODRINTH_SECRET?.trim();
+  if (modrinthSecret) {
+    config.MODRINTH_SECRET = modrinthSecret;
+  }
   return config;
 }
 

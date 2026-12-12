@@ -81,7 +81,7 @@ export async function getAccountRuntime(
     }),
     modrinth: createModrinthOAuth({
       clientId: config.XMCL_MODRINTH_CLIENT_ID,
-      clientSecret: config.XMCL_MODRINTH_CLIENT_SECRET,
+      clientSecret: config.XMCL_MODRINTH_CLIENT_SECRET || config.MODRINTH_SECRET,
       redirectUris: redirects,
     }),
     google: createGoogleOAuth({
