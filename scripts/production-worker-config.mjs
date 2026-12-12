@@ -147,6 +147,10 @@ export function workerConfig(environment, targetEnv = "production") {
   if (githubPat) {
     config.GITHUB_PAT = githubPat;
   }
+  const curseforgeKey = environment.CURSEFORGE_KEY?.trim();
+  if (curseforgeKey) {
+    config.CURSEFORGE_KEY = curseforgeKey;
+  }
   return config;
 }
 

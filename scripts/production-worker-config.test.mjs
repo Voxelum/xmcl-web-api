@@ -72,6 +72,7 @@ test("enforces staging database and Waffo test isolation", () => {
       WAFFO_STORE_ID: "store",
       WAFFO_ENVIRONMENT: "test",
       GITHUB_PAT: " ghp_staging_token ",
+      CURSEFORGE_KEY: " cf_staging_key ",
     }),
     {
       MONGODB_NAME: "coturn_staging",
@@ -80,6 +81,7 @@ test("enforces staging database and Waffo test isolation", () => {
       WAFFO_STORE_ID: "store",
       WAFFO_ENVIRONMENT: "test",
       GITHUB_PAT: "ghp_staging_token",
+      CURSEFORGE_KEY: "cf_staging_key",
     },
   );
 });

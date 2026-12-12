@@ -90,21 +90,6 @@ MOT_V1_CONTROL_PLANE_URL = "https://api-staging.xmcl.app"
 MOT_V1_DNS_BASE_DOMAIN = "play-staging.xmcl.app"
 CLOUDFLARE_DNS_ZONE_ID = "9706bb4f2a472d77a58e01b4b684ecf8"
 
-[[env.staging.secrets_store_secrets]]
-binding = "LIGHTNODE_API_TOKEN"
-store_id = "0cad074810f64be3b6ebe45c0189f558"
-secret_name = "STAGING_LIGHTNODE_API_TOKEN"
-
-[[env.staging.secrets_store_secrets]]
-binding = "MOT_V1_SSH_PRIVATE_KEY_B64"
-store_id = "0cad074810f64be3b6ebe45c0189f558"
-secret_name = "STAGING_MOT_SSH_PRIVATE_KEY_B64"
-
-[[env.staging.secrets_store_secrets]]
-binding = "CURSEFORGE_API_KEY"
-store_id = "0cad074810f64be3b6ebe45c0189f558"
-secret_name = "STAGING_CURSEFORGE_KEY"
-
 [env.staging.triggers]
 crons = ["*/5 * * * *"]
 
