@@ -6,7 +6,15 @@ import type {
   LedgerEntry,
   Money,
 } from "./ledger.ts";
-import type { SharedHostingSubscription } from "./sharedHosting.ts";
+import type { DedicatedV1ServiceRecord } from "./dedicatedRentalV1.ts";
+
+interface LegacySharedHostingSubscription {
+  subscriptionId: string;
+  accountId: string;
+  status: string;
+  currentPeriodStartedAt: string;
+  currentPeriodEndsAt: string;
+}
 
 export const XMCL_PLUS_OFFER = {
   offerId: "xmcl-plus",
@@ -39,7 +47,7 @@ export type PublicXmclPlusOffer = typeof XMCL_PLUS_OFFER & {
 };
 
 export interface XmclPlusAllowanceSource {
-  source: "plus" | "shared_hosting";
+  source: "plus" | "shared_hosting" | "dedicated_rental";
   referenceId: string;
   aiUnits: number;
   turnEgressBytes: number;
@@ -152,7 +160,7 @@ export class XmclPlusService {
         });
       }
       const hosting = [...state.sharedHostingSubscriptions.values()]
-        .map((value) => value as SharedHostingSubscription)
+        .map((value) => value as LegacySharedHostingSubscription)
         .filter((value) =>
           value.accountId === accountId && value.status === "active" &&
           Date.parse(value.currentPeriodStartedAt) <= now &&
@@ -166,6 +174,23 @@ export class XmclPlusService {
           turnEgressBytes: 0,
           periodStartedAt: subscription.currentPeriodStartedAt,
           periodEndsAt: subscription.currentPeriodEndsAt,
+        });
+      }
+      const dedicated = [...state.dedicatedV1Services.values()]
+        .map((value) => value as DedicatedV1ServiceRecord)
+        .filter((value) =>
+          value.accountId === accountId && value.status === "active" &&
+          Date.parse(value.currentPeriodStartedAt) <= now &&
+          Date.parse(value.currentPeriodEndsAt) > now
+        );
+      for (const service of dedicated) {
+        sources.push({
+          source: "dedicated_rental",
+          referenceId: service.serviceId,
+          aiUnits: XMCL_PLUS_OFFER.aiUnitsPerPeriod,
+          turnEgressBytes: 0,
+          periodStartedAt: service.currentPeriodStartedAt,
+          periodEndsAt: service.currentPeriodEndsAt,
         });
       }
       const aiIncluded = sources.reduce((sum, value) => sum + value.aiUnits, 0);

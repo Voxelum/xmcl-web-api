@@ -1,8 +1,6 @@
-import {
-  DEDICATED_V1_REGION_SPECS,
-  type DedicatedRentalV1Service,
-  type DedicatedV1AllocationRecord,
-  parseDedicatedV1RegionProfiles,
+import type {
+  DedicatedRentalV1Service,
+  DedicatedV1AllocationRecord,
 } from "./dedicatedRentalV1.ts";
 import type {
   DedicatedV1Orchestrator,
@@ -145,77 +143,26 @@ export async function runDedicatedV1ScheduledSweep(
       );
       const knownNames = new Set(remainingActive.map((a) => a.instanceName));
 
-      if (provider.kind === "azure-aci") {
-        try {
-          const instances = await provider.listInstances("*");
-          for (const inst of instances) {
-            if (!inst.name.startsWith(orphanPrefix)) continue;
-            if (knownIds.has(inst.id) || knownNames.has(inst.name)) continue;
-            if (inst.status === "DELETING" || inst.pendingStatus === "DELETING") {
-              continue;
-            }
-            await provider.deleteInstance(inst.id, inst.regionCode);
-            result.reapedOrphanInstances.push(inst.id);
+      try {
+        const instances = provider.listOrphanCandidates
+          ? await provider.listOrphanCandidates()
+          : await provider.listInstances("*");
+        for (const inst of instances) {
+          if (!inst.name.startsWith(orphanPrefix)) continue;
+          if (knownIds.has(inst.id) || knownNames.has(inst.name)) continue;
+          if (
+            inst.status === "DELETING" || inst.pendingStatus === "DELETING"
+          ) {
+            continue;
           }
-        } catch (err) {
-          result.errors.push({
-            target: "orphan:azure-aci/*",
-            error: err instanceof Error ? err.message : String(err),
-          });
+          await provider.deleteInstance(inst.id, inst.regionCode);
+          result.reapedOrphanInstances.push(inst.id);
         }
-      } else {
-        const regionZones = new Map<
-          string,
-          { regionCode: string; zoneCode: string }
-        >();
-        const profiles = parseDedicatedV1RegionProfiles(
-          env.MOT_V1_LIGHTNODE_REGION_PROFILES_JSON,
-        );
-        const hasLegacyTaipei = !!(
-          env.MOT_V1_LIGHTNODE_IMAGE_UUID &&
-          env.MOT_V1_LIGHTNODE_FIREWALL_UUID &&
-          env.MOT_V1_LIGHTNODE_SSH_KEY_UUID
-        );
-        for (const spec of DEDICATED_V1_REGION_SPECS) {
-          const profile = profiles[spec.regionCode];
-          if (profile?.enabled === false) continue;
-          const enabledByProfile = !!profile;
-          const enabledByLegacyTaipei =
-            spec.regionCode === "cn-taiwan-2" && hasLegacyTaipei;
-          if (!enabledByProfile && !enabledByLegacyTaipei) continue;
-          regionZones.set(`${spec.regionCode}/${spec.zoneCode}`, {
-            regionCode: spec.regionCode,
-            zoneCode: spec.zoneCode,
-          });
-        }
-        for (const alloc of active) {
-          regionZones.set(`${alloc.offer.regionCode}/${alloc.offer.zoneCode}`, {
-            regionCode: alloc.offer.regionCode,
-            zoneCode: alloc.offer.zoneCode,
-          });
-        }
-
-        for (const { regionCode, zoneCode } of regionZones.values()) {
-          try {
-            const instances = await provider.listInstances(regionCode, zoneCode);
-            for (const inst of instances) {
-              if (!inst.name.startsWith(orphanPrefix)) continue;
-              if (knownIds.has(inst.id) || knownNames.has(inst.name)) continue;
-              if (
-                inst.status === "DELETING" || inst.pendingStatus === "DELETING"
-              ) {
-                continue;
-              }
-              await provider.deleteInstance(inst.id, regionCode);
-              result.reapedOrphanInstances.push(inst.id);
-            }
-          } catch (err) {
-            result.errors.push({
-              target: `orphan:${regionCode}/${zoneCode}`,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
-        }
+      } catch (err) {
+        result.errors.push({
+          target: `orphan:${provider.kind}/*`,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     }
   }

@@ -6,44 +6,12 @@ import type { AppConfig } from "./config.ts";
 import type { Db } from "./db.ts";
 import { BillingService } from "./billing.ts";
 import { type CashRate, MongoBillingStore } from "./ledger.ts";
-import { UsageSettlementService } from "./usageSettlement.ts";
-import { SHARED_HOSTING_RATES, SharedHostingService } from "./sharedHosting.ts";
 import { WaffoSdkProvider, WaffoService } from "./waffo.ts";
 import { XmclPlusService } from "./xmclPlus.ts";
 
 export interface BillingRuntime {
   billing: BillingService;
-  usage: UsageSettlementService;
-  sharedHosting: SharedHostingService;
   plus: XmclPlusService;
-}
-
-export interface SharedRuntimeSettlementScheduler {
-  enforcePaymentDue(subscriptionIds: readonly string[]): Promise<unknown>;
-  settleRunningRuntime(at: Date): Promise<{
-    settled: string[];
-    paymentDue: string[];
-  }>;
-}
-
-export interface SharedRuntimeSettlementResult {
-  renewed: string[];
-  paymentDue: string[];
-  cancelled: string[];
-  runtimeSettled: string[];
-  runtimePaymentDue: string[];
-  paymentReconciliation: BillingReconciliationResult;
-  plusRenewed: string[];
-  plusPaymentDue: string[];
-  plusCancelled: string[];
-}
-
-export interface SharedRuntimeSettlementWork {
-  renewDue(at: Date): Promise<SharedRuntimeSettlementResult>;
-  runHourly(
-    at: Date,
-    paymentLimit?: number,
-  ): Promise<SharedRuntimeSettlementResult>;
 }
 
 export interface BillingReconciliationResult {
@@ -60,59 +28,23 @@ export interface BillingReconciliationWork {
   ): Promise<BillingReconciliationResult>;
 }
 
-/**
- * Produces trusted scheduled work for a fully composed shared-hosting runtime.
- * Runtime settlement uses durable elapsed-hour watermarks. Repeating an hour is
- * safe; missed invocations catch up through those watermarks.
- */
-export function createSharedRuntimeSettlementWork(
-  runtime:
-    & Pick<BillingRuntime, "sharedHosting">
-    & Partial<Pick<BillingRuntime, "plus">>,
-  scheduler: SharedRuntimeSettlementScheduler,
-  reconciliation?: BillingReconciliationWork,
-): SharedRuntimeSettlementWork {
-  const runHourly = async (at: Date, paymentLimit?: number) => {
-    const [renewal, plusRenewal] = await Promise.all([
-      runtime.sharedHosting.renewDue(at),
-      runtime.plus?.renewDue(at) ?? Promise.resolve({
-        renewed: [] as string[],
-        paymentDue: [] as string[],
-        cancelled: [] as string[],
-      }),
-    ]);
-    const runtimeSettlement = await scheduler.settleRunningRuntime(at);
-    await scheduler.enforcePaymentDue([
-      ...new Set([
-        ...renewal.paymentDue,
-        ...runtimeSettlement.paymentDue,
-      ]),
-    ]);
-    const paymentReconciliation = reconciliation
-      ? await reconciliation.reconcilePendingOrders(at, paymentLimit)
-      : { attempted: [], finalized: [], stillPending: [], failed: [] };
-    return {
-      ...renewal,
-      runtimeSettled: runtimeSettlement.settled,
-      runtimePaymentDue: runtimeSettlement.paymentDue,
-      paymentReconciliation,
-      plusRenewed: plusRenewal.renewed,
-      plusPaymentDue: plusRenewal.paymentDue,
-      plusCancelled: plusRenewal.cancelled,
-    };
-  };
-  return {
-    runHourly,
-    renewDue: runHourly,
-  };
-}
-
 export function createBillingReconciliationWork(
-  payment: Pick<WaffoService, "reconcilePendingOrders">,
-): BillingReconciliationWork {
+  billing: BillingService,
+  config: AppConfig,
+  recoverPaymentDue?: (accountId: string, at: Date) => Promise<unknown>,
+): BillingReconciliationWork | undefined {
+  if (
+    !config.WAFFO_MERCHANT_ID || !config.WAFFO_PRIVATE_KEY ||
+    !config.WAFFO_STORE_ID ||
+    (config.WAFFO_ENVIRONMENT !== "test" &&
+      config.WAFFO_ENVIRONMENT !== "prod")
+  ) {
+    return undefined;
+  }
+  const waffo = createWaffoPaymentService(billing, config, recoverPaymentDue);
   return {
     reconcilePendingOrders: (at, limit) =>
-      payment.reconcilePendingOrders(at, limit),
+      waffo.reconcilePendingOrders(at, limit),
   };
 }
 
@@ -143,10 +75,7 @@ export function createBillingRuntime(
   db: Db,
   config: Pick<AppConfig, "BILLING_CURRENCY" | "BILLING_RATES_JSON">,
 ): BillingRuntime {
-  const rates = [
-    ...parseRates(config.BILLING_RATES_JSON),
-    ...SHARED_HOSTING_RATES,
-  ];
+  const rates = parseRates(config.BILLING_RATES_JSON);
   const store = new MongoBillingStore(db);
   const billing = new BillingService(store, {
     currency: config.BILLING_CURRENCY ?? "USD",
@@ -154,10 +83,6 @@ export function createBillingRuntime(
   });
   return {
     billing,
-    usage: new UsageSettlementService(store, billing),
-    sharedHosting: new SharedHostingService(store, {
-      currency: config.BILLING_CURRENCY ?? "USD",
-    }),
     plus: new XmclPlusService(store, {
       currency: config.BILLING_CURRENCY ?? "USD",
     }),
@@ -175,9 +100,7 @@ export async function getBillingRuntime(
   );
   c.set("billingRuntime", runtime);
   c.set("billingService", runtime.billing);
-  c.set("sharedHostingService", runtime.sharedHosting);
   c.set("xmclPlusService", runtime.plus);
-  c.set("usageSettlementService", runtime.usage);
   return runtime;
 }
 

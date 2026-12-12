@@ -1,9 +1,6 @@
 import { Buffer } from "node:buffer";
 import { createAzureBlobSasSigner } from "./azureBlobSas.ts";
-import {
-  AzureAciComputeProvider,
-  sanitizeAciContainerGroupName,
-} from "./azureAci.ts";
+import { AzureAciComputeProvider } from "./azureAci.ts";
 import {
   CloudflareDnsClient,
   type DedicatedV1DnsProvider,
@@ -13,6 +10,10 @@ import {
   type DedicatedComputeProviderKind,
   LightNodeComputeProvider,
 } from "./dedicatedComputeProvider.ts";
+import {
+  parseAzureRegionMap,
+  resolveDedicatedComputeProviderKind,
+} from "./dedicatedRuntime.ts";
 import { LightNodeOpenApiClient } from "./lightnode.ts";
 import {
   type DedicatedV1SshBootstrapOptions,
@@ -26,6 +27,8 @@ import {
   resolveRemoteModList,
 } from "./dedicatedV1Modpack.ts";
 import {
+  DEDICATED_V1_REGION_SPECS,
+  DEDICATED_V1_TIER_LIMITS,
   type DedicatedRentalV1Service,
   type DedicatedV1LightNodeRegionProfile,
   parseDedicatedV1RegionProfiles,
@@ -156,39 +159,11 @@ export class DedicatedV1Orchestrator {
   private resolveComputeProviderKind(
     offer?: { provider?: DedicatedComputeProviderKind },
   ): DedicatedComputeProviderKind {
-    const override = this.env.MOT_V1_COMPUTE_PROVIDER?.trim().toLowerCase();
-    if (
-      override === "azure-aci" ||
-      override === "lightnode" ||
-      override === "fly" ||
-      override === "hetzner"
-    ) {
-      return override;
-    }
-    if (this.deps.lightnode && !this.deps.computeProvider) {
-      return "lightnode";
-    }
-    return offer?.provider ?? "lightnode";
-  }
-
-  private parseAzureRegionMap(): Record<string, string> | undefined {
-    const raw = this.env.MOT_V1_AZURE_REGION_MAP_JSON?.trim();
-    if (!raw) return undefined;
-    try {
-      const parsed = JSON.parse(raw) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return undefined;
-      }
-      const out: Record<string, string> = {};
-      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-        if (typeof v === "string" && v.trim()) {
-          out[k.trim().toLowerCase()] = v.trim().toLowerCase();
-        }
-      }
-      return out;
-    } catch {
-      return undefined;
-    }
+    return resolveDedicatedComputeProviderKind(
+      this.env,
+      offer,
+      !!(this.deps.lightnode && !this.deps.computeProvider),
+    );
   }
 
   async hasProvisioningConfigured(): Promise<boolean> {
@@ -280,15 +255,41 @@ export class DedicatedV1Orchestrator {
         clientSecret,
         accessToken,
         registryCredentials,
-        regionMap: this.parseAzureRegionMap(),
+        regionMap: parseAzureRegionMap(this.env.MOT_V1_AZURE_REGION_MAP_JSON),
         fetch: this.deps.fetchImpl,
         now: () => this.now().getTime(),
       });
     }
     if (kind === "lightnode") {
       const client = await this.getLightNode();
+      const profiles = parseDedicatedV1RegionProfiles(
+        this.env.MOT_V1_LIGHTNODE_REGION_PROFILES_JSON,
+      );
+      const hasLegacyTaipei = !!(
+        this.env.MOT_V1_LIGHTNODE_IMAGE_UUID &&
+        this.env.MOT_V1_LIGHTNODE_FIREWALL_UUID &&
+        this.env.MOT_V1_LIGHTNODE_SSH_KEY_UUID
+      );
+      const configuredRegionZones: Array<{
+        regionCode: string;
+        zoneCode: string;
+      }> = [];
+      for (const spec of DEDICATED_V1_REGION_SPECS) {
+        const profile = profiles[spec.regionCode];
+        if (profile?.enabled === false) continue;
+        if (
+          profile ||
+          (spec.regionCode === "cn-taiwan-2" && hasLegacyTaipei)
+        ) {
+          configuredRegionZones.push({
+            regionCode: spec.regionCode,
+            zoneCode: spec.zoneCode,
+          });
+        }
+      }
       return new LightNodeComputeProvider({
         client,
+        configuredRegionZones,
         resolveProfile: (regionCode, tier) => {
           const profile = this.resolveLightNodeProfile({ regionCode, tier });
           if (!profile) return undefined;
@@ -592,27 +593,19 @@ export class DedicatedV1Orchestrator {
       if (!controlPlaneUrl) {
         throw new AccountError(503, "control_plane_url_not_configured");
       }
-      const precomputedInstanceId = provider.kind === "azure-aci"
-        ? sanitizeAciContainerGroupName(alloc.instanceName)
+      const precomputedInstanceId = provider.resolvePrecomputedInstanceId
+        ? provider.resolvePrecomputedInstanceId(alloc.instanceName)
         : alloc.instanceName;
       agentConfigJson = this.buildAgentConfigJson(
         alloc,
         precomputedInstanceId,
         controlPlaneUrl,
       );
-    } else if (provider.kind === "lightnode") {
-      const profile = this.resolveLightNodeProfile(alloc.offer);
-      const imageResourceUUID = profile?.imageResourceUUID;
-      const firewallUUID = profile?.firewallUUID;
-      const sshKeyUUID = profile?.sshKeyUUID ??
-        this.env.MOT_V1_LIGHTNODE_SSH_KEY_UUID;
-      if (
-        !imageResourceUUID || !firewallUUID || !sshKeyUUID ||
-        profile?.enabled === false
-      ) {
-        throw new AccountError(503, "region_not_configured");
-      }
     }
+    provider.validateRegionConfigured?.({
+      regionCode: alloc.offer.regionCode,
+      tier: alloc.offer.tier,
+    });
 
     try {
       const receipt = await provider.createInstance({
@@ -1225,6 +1218,18 @@ export class DedicatedV1Orchestrator {
       bundleSizeBytes = pending.sizeBytes;
     }
 
+    const { service: svc } = await this.service.getService(
+      input.accountId,
+      input.serviceId,
+    );
+    const tierKey = svc.offer.tier ??
+      (svc.offer.memoryGiB >= 16
+        ? "village"
+        : svc.offer.memoryGiB >= 8
+        ? "lodge"
+        : "camp");
+    const tierLimits = DEDICATED_V1_TIER_LIMITS[tierKey];
+
     const modpack: DedicatedV1ModpackConfig = {
       minecraftVersion: input.minecraftVersion.trim(),
       loader,
@@ -1245,13 +1250,15 @@ export class DedicatedV1Orchestrator {
         : {}),
       ...(typeof input.maxPlayers === "number" &&
           Number.isSafeInteger(input.maxPlayers) &&
-          input.maxPlayers >= 1 && input.maxPlayers <= 100
-        ? { maxPlayers: input.maxPlayers }
+          input.maxPlayers >= 1
+        ? { maxPlayers: Math.min(input.maxPlayers, tierLimits.maxPlayers) }
         : {}),
       ...(typeof input.viewDistance === "number" &&
           Number.isSafeInteger(input.viewDistance) &&
-          input.viewDistance >= 2 && input.viewDistance <= 32
-        ? { viewDistance: input.viewDistance }
+          input.viewDistance >= 2
+        ? {
+          viewDistance: Math.min(input.viewDistance, tierLimits.maxViewDistance),
+        }
         : {}),
       updatedAt: this.now().toISOString(),
     };

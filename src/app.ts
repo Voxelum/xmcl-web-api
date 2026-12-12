@@ -12,30 +12,18 @@ import multiplayer from "./routes/multiplayer.ts";
 import kookBadge from "./routes/kookBadge.ts";
 import latest from "./routes/latest.ts";
 import modrinth from "./routes/modrinth.ts";
-import worldBackups from "./routes/worldBackups.ts";
 import notifications from "./routes/notifications.ts";
 import news from "./routes/news.ts";
 import prebuilds from "./routes/prebuilds.ts";
 import releases from "./routes/releases.ts";
 import rtc from "./routes/rtc.ts";
 import translation from "./routes/translation.ts";
-import operations from "./routes/operations.ts";
 import zulu from "./routes/zulu.ts";
 import account from "./routes/account.ts";
 import session from "./routes/session.ts";
-import servers from "./routes/servers.ts";
 import billing from "./routes/billing.ts";
 import waffo from "./routes/waffo.ts";
-import usageSettlement from "./routes/usageSettlement.ts";
-import worker from "./routes/worker.ts";
-import ai from "./routes/ai.ts";
-import modpackDeployments from "./routes/modpackDeployments.ts";
-import sharedHosting from "./routes/sharedHosting.ts";
-import sharedHostingServices from "./routes/sharedHostingServices.ts";
-import sharedNodeTransport from "./routes/sharedNodeTransport.ts";
-import sharedModdedRuntime from "./routes/sharedModdedRuntime.ts";
 import sharedProfiles from "./routes/sharedProfiles.ts";
-import sharedWorldSeeds from "./routes/sharedWorldSeeds.ts";
 import chatCompletions from "./routes/chatCompletions.ts";
 import xmclPlus from "./routes/xmclPlus.ts";
 import dedicatedRentalV1 from "./routes/dedicatedRentalV1.ts";
@@ -57,19 +45,12 @@ export interface CreateAppOptions {
    * non-Cloudflare runtimes.
    */
   routeSurface?: "all" | "api" | "ai" | "signaling";
-  /**
-   * Test composition can mount routes with injected fakes. Production only
-   * enables these routes once its complete durable composition is available.
-   */
-  commercialRoutes?: boolean;
-  /** Public payment routes can be enabled without shared-hosting composition. */
+  /** Public payment routes. Defaults to true when omitted. */
   billingRoutes?: boolean;
-  /** Mounts XMCL Together Home subscription and allowance routes. */
+  /** Mounts XMCL Together Home subscription and allowance routes. Defaults to true. */
   xmclPlusRoutes?: boolean;
-  /** Mounts Dedicated Rental v1 routes (feature-flagged per environment). */
+  /** Mounts Dedicated Rental v1 routes (feature-flagged per environment). Defaults to true. */
   dedicatedRentalV1Routes?: boolean;
-  /** Mounts authenticated internal node transport after complete composition. */
-  sharedNodeTransportRoutes?: boolean;
   /** Mounts the configured Waffo checkout and signed webhook routes. */
   paymentRoutes?: boolean;
   /**
@@ -79,7 +60,7 @@ export interface CreateAppOptions {
   corsOptions?: Parameters<typeof cors>[0] | false;
   /** Isolated control planes mount account/session routes only after their guard. */
   accountSessionRoutes?: boolean;
-  /** Local demo disables the real provider-backed chat proxy. */
+  /** Allows disabling the real provider-backed chat proxy in tests. */
   chatCompletionsRoutes?: boolean;
 }
 
@@ -132,34 +113,17 @@ export function createApp(
     app.route("/", chatCompletions);
   }
   if (apiRoutes) {
-    const enableCommercialRoutes = options.commercialRoutes !== false;
-    if (enableCommercialRoutes || options.billingRoutes === true) {
+    if (options.billingRoutes !== false) {
       app.route("/", billing);
     }
-    if (enableCommercialRoutes || options.xmclPlusRoutes === true) {
+    if (options.xmclPlusRoutes !== false) {
       app.route("/", xmclPlus);
     }
-    if (enableCommercialRoutes || options.dedicatedRentalV1Routes === true) {
+    if (options.dedicatedRentalV1Routes !== false) {
       app.route("/", dedicatedRentalV1);
     }
-    if (enableCommercialRoutes || options.paymentRoutes === true) {
+    if (options.paymentRoutes !== false) {
       app.route("/", waffo);
-    }
-    if (enableCommercialRoutes) {
-      app.route("/", worldBackups);
-      app.route("/", servers);
-      app.route("/", operations);
-      app.route("/", usageSettlement);
-      app.route("/", worker);
-      app.route("/", ai);
-      app.route("/", modpackDeployments);
-      app.route("/", sharedHosting);
-      app.route("/", sharedHostingServices);
-      app.route("/", sharedModdedRuntime);
-      app.route("/", sharedWorldSeeds);
-    }
-    if (options.sharedNodeTransportRoutes === true) {
-      app.route("/", sharedNodeTransport);
     }
   }
 

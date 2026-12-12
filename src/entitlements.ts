@@ -1,6 +1,12 @@
 import type { BillingStore } from "./ledger.ts";
-import type { SharedHostingSubscription } from "./sharedHosting.ts";
+import type { DedicatedV1ServiceRecord } from "./dedicatedRentalV1.ts";
 import type { XmclPlusSubscription } from "./xmclPlus.ts";
+
+interface LegacySharedHostingSubscription {
+  accountId: string;
+  status: string;
+  currentPeriodEndsAt: string;
+}
 
 export interface AccountEntitlements {
   ai: boolean;
@@ -24,14 +30,21 @@ export class BillingEntitlementReader {
           Date.parse(subscription.currentPeriodEndsAt) > now
         );
       const hosting = [...state.sharedHostingSubscriptions.values()]
-        .map((value) => value as SharedHostingSubscription)
+        .map((value) => value as LegacySharedHostingSubscription)
         .some((subscription) =>
           subscription.accountId === accountId &&
           subscription.status === "active" &&
           Date.parse(subscription.currentPeriodEndsAt) > now
         );
+      const dedicated = [...state.dedicatedV1Services.values()]
+        .map((value) => value as DedicatedV1ServiceRecord)
+        .some((service) =>
+          service.accountId === accountId &&
+          service.status === "active" &&
+          Date.parse(service.currentPeriodEndsAt) > now
+        );
       return {
-        ai: plus || hosting,
+        ai: plus || hosting || dedicated,
         turn: plus,
       };
     });

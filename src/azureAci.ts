@@ -237,7 +237,18 @@ function extractArmErrorSnippet(
 
 export class AzureAciComputeProvider implements DedicatedComputeProvider {
   readonly kind: DedicatedComputeProviderKind = "azure-aci";
+  readonly billingModel = "hourly_on_demand" as const;
   readonly bootstrapMode: DedicatedComputeBootstrapMode = "container-env";
+
+  resolvePrecomputedInstanceId(instanceName: string): string {
+    return sanitizeAciContainerGroupName(instanceName);
+  }
+
+  async listOrphanCandidates(
+    signal?: AbortSignal,
+  ): Promise<DedicatedComputeInstance[]> {
+    return await this.listInstances("*", undefined, signal);
+  }
 
   private readonly subscriptionId: string;
   private readonly resourceGroup: string;

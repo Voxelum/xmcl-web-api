@@ -317,3 +317,60 @@ Deno.test("Waffo provider creation runs after the Mongo billing lease is release
     "https://checkout.waffo.invalid/order_1",
   );
 });
+
+Deno.test("MongoBillingStore tolerates legacy sharedHostingSubscriptions and sharedRuntimeWatermarks fields in persisted documents", async () => {
+  const db = new FakeDb();
+  const now = new Date("2026-07-24T00:00:00.000Z");
+  db.collectionValue.documents.set("billing-state-v1", {
+    _id: "billing-state-v1",
+    version: 1,
+    state: {
+      balances: [["account_legacy", { availableMinor: 500, reservedMinor: 0 }]],
+      ledger: [],
+      orders: [],
+      ordersByProviderId: [],
+      authorizations: [],
+      settlements: [],
+      settlementsByEventId: [],
+      usageSettlements: [],
+      idempotencies: [],
+      streams: [],
+      webhookEventIds: [],
+      webhookRawBodies: [],
+      processedWebhookEvents: [],
+      refunds: [],
+      refundsByProviderId: [],
+      adminOperations: [],
+      turnIssuances: [],
+      sharedHostingSubscriptions: [
+        [
+          "sh_legacy_1",
+          {
+            subscriptionId: "sh_legacy_1",
+            accountId: "account_legacy",
+            status: "active",
+            currentPeriodStartedAt: "2026-07-01T00:00:00.000Z",
+            currentPeriodEndsAt: "2026-08-01T00:00:00.000Z",
+          },
+        ],
+      ],
+      sharedRuntimeWatermarks: [["sh_legacy_1", "2026-07-24T00:00:00.000Z"]],
+      plusSubscriptions: [],
+      allowanceUsage: [],
+      aiAllowanceReservations: [],
+      turnMeteringEnabled: false,
+      unknownFutureField: { preserved: true },
+    },
+  });
+  const store = new MongoBillingStore(db, { now: () => now });
+  const result = await store.read((state) => ({
+    availableMinor: state.balances.get("account_legacy")?.availableMinor ?? 0,
+    legacySharedCount: state.sharedHostingSubscriptions.size,
+    legacyWatermarkCount: state.sharedRuntimeWatermarks.size,
+  }));
+  assert.deepEqual(result, {
+    availableMinor: 500,
+    legacySharedCount: 1,
+    legacyWatermarkCount: 1,
+  });
+});

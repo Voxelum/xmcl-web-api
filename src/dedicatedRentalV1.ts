@@ -60,6 +60,8 @@ export interface DedicatedV1Offer {
   description?: string;
   recommendedPlayers?: string;
   provider: DedicatedComputeProviderKind;
+  /** Optional billing mode: `"hourly"` (on-demand ACI) or `"monthly_flat"` (future monthly LightNode). */
+  billingMode?: "hourly" | "monthly_flat";
   regionCode: string;
   zoneCode: string;
   packageCode: string;
