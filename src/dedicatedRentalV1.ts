@@ -352,9 +352,9 @@ export function computeCostCoveredHourlyMinor(
   const minHourlyMinor = input.minHourlyMinor ??
     DEDICATED_V1_COST_COVERAGE_DEFAULTS.minHourlyMinor;
   const granularity = input.billingGranularity ?? "whole_hour";
-  // Conservative ceil-rounded integer-cent provider costs guarantee >=23% net
-  // margin here (and >=25.2% net margin against exact fractional provider costs).
-  const targetNetMarginBps = input.targetNetMarginBps ?? 2300;
+  // Conservative ceil-rounded integer-cent provider costs guarantee >=18% net
+  // margin here (and >=20.8% net margin against exact fractional provider costs).
+  const targetNetMarginBps = input.targetNetMarginBps ?? 1800;
   const c = input.providerHourlyCostMinor;
   const feeDen = 10_000 - variableFeeBps;
   if (
@@ -569,14 +569,14 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       version: 1,
       tier: "camp",
       displayName: "Together Camp (Taipei II)",
-      description: "2 vCPU / 4 GiB RAM — Vanilla & light modpacks",
+      description: "2 vCPU / 6 GiB RAM — Vanilla & light-to-medium modpacks",
       recommendedPlayers: "2–6 players",
       provider: "azure-aci",
       regionCode: "cn-taiwan-2",
       zoneCode: "cn-taiwan-2-a",
-      packageCode: "aci-2c4g-taiwannorth",
+      packageCode: "aci-2c6g-taiwannorth",
       vcpu: 2,
-      memoryGiB: 4,
+      memoryGiB: 6,
       maxStorageGiB: 10,
       currency: "USD",
       monthlyBaseMinor: 499,
@@ -627,14 +627,14 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       version: 1,
       tier: "camp",
       displayName: "Together Camp (Frankfurt)",
-      description: "2 vCPU / 4 GiB RAM — Vanilla & light modpacks",
+      description: "2 vCPU / 6 GiB RAM — Vanilla & light-to-medium modpacks",
       recommendedPlayers: "2–6 players",
       provider: "azure-aci",
       regionCode: "ger-frankfurt-1",
       zoneCode: "ger-frankfurt-1-a",
-      packageCode: "aci-2c4g-germanywestcentral",
+      packageCode: "aci-2c6g-germanywestcentral",
       vcpu: 2,
-      memoryGiB: 4,
+      memoryGiB: 6,
       maxStorageGiB: 10,
       currency: "USD",
       monthlyBaseMinor: 499,
@@ -685,14 +685,14 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       version: 1,
       tier: "camp",
       displayName: "Together Camp (Silicon Valley II)",
-      description: "2 vCPU / 4 GiB RAM — Vanilla & light modpacks",
+      description: "2 vCPU / 6 GiB RAM — Vanilla & light-to-medium modpacks",
       recommendedPlayers: "2–6 players",
       provider: "azure-aci",
       regionCode: "us-siliconvalley-2",
       zoneCode: "us-siliconvalley-2-a",
-      packageCode: "aci-2c4g-westus2",
+      packageCode: "aci-2c6g-westus2",
       vcpu: 2,
-      memoryGiB: 4,
+      memoryGiB: 6,
       maxStorageGiB: 10,
       currency: "USD",
       monthlyBaseMinor: 499,
@@ -743,14 +743,14 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       version: 1,
       tier: "camp",
       displayName: "Together Camp (Singapore)",
-      description: "2 vCPU / 4 GiB RAM — Vanilla & light modpacks",
+      description: "2 vCPU / 6 GiB RAM — Vanilla & light-to-medium modpacks",
       recommendedPlayers: "2–6 players",
       provider: "azure-aci",
       regionCode: "sgp-singapore-1",
       zoneCode: "sgp-singapore-1-a",
-      packageCode: "aci-2c4g-southeastasia",
+      packageCode: "aci-2c6g-southeastasia",
       vcpu: 2,
-      memoryGiB: 4,
+      memoryGiB: 6,
       maxStorageGiB: 10,
       currency: "USD",
       monthlyBaseMinor: 499,
@@ -801,14 +801,14 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       version: 1,
       tier: "camp",
       displayName: "Together Camp (São Paulo)",
-      description: "2 vCPU / 4 GiB RAM — Vanilla & light modpacks",
+      description: "2 vCPU / 6 GiB RAM — Vanilla & light-to-medium modpacks",
       recommendedPlayers: "2–6 players",
       provider: "azure-aci",
       regionCode: "br-saopaulo-1",
       zoneCode: "br-saopaulo-1-a",
-      packageCode: "aci-2c4g-brazilsouth",
+      packageCode: "aci-2c6g-brazilsouth",
       vcpu: 2,
-      memoryGiB: 4,
+      memoryGiB: 6,
       maxStorageGiB: 10,
       currency: "USD",
       monthlyBaseMinor: 499,
@@ -885,24 +885,24 @@ export const DEFAULT_DEDICATED_V1_OFFERS: readonly DedicatedV1Offer[] =
  * All-in Azure ACI hourly provider cost per offer in USD minor units (cents),
  * verified against Azure Retail Prices API (2026-12-12):
  *   cost = ceil((vcpu * aciVcpuHr + memGiB * aciGbHr) * 1.033 + avgEgressGiB * egressRate + $0.01)
- * using Option A RAM-rich specs (Camp 2c/4G, Lodge 3c/8G, Village 4c/16G).
+ * using Option A RAM-rich specs (Camp 2c/6G, Lodge 3c/8G, Village 4c/16G).
  */
 export const DEFAULT_PROVIDER_COST_BY_OFFER_ID: Readonly<
   Record<string, number>
 > = {
-  "together-camp-tpe": 16,
+  "together-camp-tpe": 17,
   "together-lodge-tpe": 26,
   "together-village-tpe": 38,
-  "together-camp-fra": 14,
+  "together-camp-fra": 15,
   "together-lodge-fra": 23,
   "together-village-fra": 34,
-  "together-camp-sjc": 13,
+  "together-camp-sjc": 14,
   "together-lodge-sjc": 20,
   "together-village-sjc": 30,
-  "together-camp-sin": 16,
+  "together-camp-sin": 17,
   "together-lodge-sin": 26,
   "together-village-sin": 38,
-  "together-camp-gru": 24,
+  "together-camp-gru": 25,
   "together-lodge-gru": 38,
   "together-village-gru": 57,
 };

@@ -283,7 +283,7 @@ Deno.test("DedicatedV1 Azure ACI container-env end-to-end lifecycle & orphan swe
   assertEquals(injectedConfig.allocationId, alloc.allocationId);
   assertEquals(injectedConfig.instanceId, expectedInstanceId);
   assertEquals(injectedConfig.enrollmentToken, internalAlloc.enrollmentToken);
-  assertEquals(injectedConfig.xmx, "2560M");
+  assertEquals(injectedConfig.xmx, "4608M");
   assertEquals(injectedConfig.serverPort, alloc.mcPort);
 
   // 2. Reconcile while CREATING -> stays creating

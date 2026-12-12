@@ -134,8 +134,9 @@ Deno.test("P0: rolling lease renewal extends lease on heartbeat and gracefully s
   assert.equal(bal.available.amountMinor, 0);
 });
 
-Deno.test("P0: computeDedicatedV1JvmXmx scales 4G -> 2560M, 8G -> 6G, 16G -> 12G", () => {
+Deno.test("P0: computeDedicatedV1JvmXmx scales 4G -> 2560M, 6G -> 4608M, 8G -> 6G, 16G -> 12G", () => {
   assert.equal(computeDedicatedV1JvmXmx(4), "2560M");
+  assert.equal(computeDedicatedV1JvmXmx(6), "4608M");
   assert.equal(computeDedicatedV1JvmXmx(8), "6G");
   assert.equal(computeDedicatedV1JvmXmx(16), "12G");
   assert.equal(computeDedicatedV1JvmXmx(32), "12G");
