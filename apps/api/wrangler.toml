@@ -76,6 +76,7 @@ MOT_V1_AZURE_RESOURCE_GROUP = "xmcl-together-aci-staging"
 MOT_V1_AZURE_CLIENT_ID = "720c3a59-7fbc-4af9-a872-199b4e21b76a"
 MOT_V1_AZURE_CONTAINER_IMAGE = "ghcr.io/voxelum/xmcl-dedicated-agent:latest"
 XMCL_OAUTH_REDIRECT_URIS = "https://staging.xmcl.app/oauth/callback,https://xmcl-page-staging.pages.dev/oauth/callback,https://staging.xmcl-page.pages.dev/oauth/callback"
+XMCL_MICROSOFT_CLIENT_ID = "1363d629-5b06-48a9-a5fb-c65de945f13e"
 MOT_V1_AZURE_BLOB_REGIONS_JSON = '{"cn-taiwan-2":{"accountName":"xmclcampstagingtw","endpoint":"https://xmclcampstagingtw.blob.core.windows.net","container":"camp-staging"},"sgp-singapore-1":{"accountName":"xmclcampstagingsg","endpoint":"https://xmclcampstagingsg.blob.core.windows.net","container":"camp-staging"},"ger-frankfurt-1":{"accountName":"xmclcampstagingde","endpoint":"https://xmclcampstagingde.blob.core.windows.net","container":"camp-staging"},"us-siliconvalley-2":{"accountName":"xmclcampstagingus","endpoint":"https://xmclcampstagingus.blob.core.windows.net","container":"camp-staging"},"br-saopaulo-1":{"accountName":"xmclcampstagingbr","endpoint":"https://xmclcampstagingbr.blob.core.windows.net","container":"camp-staging"}}'
 MOT_V1_BLOB_PREFIX = "mot-v1-staging"
 MOT_V1_LIGHTNODE_IMAGE_UUID = "img-5100003f0syd"
