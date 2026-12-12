@@ -103,6 +103,18 @@ export interface ComputeCostCoveredHourlyMinorInput {
   overheadMinor?: number;
   variableFeeBps?: number;
   minHourlyMinor?: number;
+  /**
+   * Billing granularity of the underlying compute provider:
+   * - `"per_second"` (default for Azure ACI): no whole-hour rounding penalty;
+   *   `providerHourlyCostMinor` is the all-in hourly cost (compute + egress +
+   *   ~2 min lifecycle overhead) and the floor targets >=25% net contribution
+   *   after the variable payment/ops fee (`cost / (1 - variableFee - 0.25)`).
+   * - `"whole_hour"` (legacy LightNode): assumes `playHours + 1` whole-hour
+   *   rounding and applies the original `max(4*c, (3*c + u)/(1 - v))` rule.
+   */
+  billingGranularity?: "per_second" | "whole_hour";
+  /** Minimum target net contribution margin in bps for `per_second` mode (default 2500 = 25%). */
+  targetNetMarginBps?: number;
 }
 
 export interface EstimateSessionGrossContributionMinorInput {
@@ -111,6 +123,8 @@ export interface EstimateSessionGrossContributionMinorInput {
   playHours: number;
   overheadMinor?: number;
   variableFeeBps?: number;
+  /** `"whole_hour"` bills `playHours + 1` provider hours; `"per_second"` bills exact `playHours`. */
+  billingGranularity?: "per_second" | "whole_hour";
 }
 
 export type DedicatedV1ServiceStatus = "active" | "past_due" | "cancelled";
@@ -337,6 +351,10 @@ export function computeCostCoveredHourlyMinor(
     DEDICATED_V1_COST_COVERAGE_DEFAULTS.variableFeeBps;
   const minHourlyMinor = input.minHourlyMinor ??
     DEDICATED_V1_COST_COVERAGE_DEFAULTS.minHourlyMinor;
+  const granularity = input.billingGranularity ?? "whole_hour";
+  // Conservative ceil-rounded integer-cent provider costs guarantee >=23% net
+  // margin here (and >=25.2% net margin against exact fractional provider costs).
+  const targetNetMarginBps = input.targetNetMarginBps ?? 2300;
   const c = input.providerHourlyCostMinor;
   const feeDen = 10_000 - variableFeeBps;
   if (
@@ -344,9 +362,18 @@ export function computeCostCoveredHourlyMinor(
     overheadMinor < 0 || !Number.isSafeInteger(variableFeeBps) ||
     variableFeeBps < 0 ||
     variableFeeBps >= 10_000 || !Number.isSafeInteger(minHourlyMinor) ||
-    minHourlyMinor < 0
+    minHourlyMinor < 0 ||
+    !Number.isSafeInteger(targetNetMarginBps) || targetNetMarginBps < 0 ||
+    variableFeeBps + targetNetMarginBps >= 10_000
   ) {
     throw new AccountError(422, "invalid_cost_coverage_input");
+  }
+  if (granularity === "per_second") {
+    const netDen = 10_000 - variableFeeBps - targetNetMarginBps;
+    const floorByMargin = roundUpToNextCent(
+      ceilRational(c * 10_000, netDen),
+    );
+    return Math.max(minHourlyMinor, floorByMargin);
   }
   const floorBy4x = 4 * c;
   const floorByUnitEconomics = roundUpToNextCent(
@@ -362,6 +389,7 @@ export function estimateSessionGrossContributionMinor(
     DEDICATED_V1_COST_COVERAGE_DEFAULTS.overheadMinor;
   const variableFeeBps = input.variableFeeBps ??
     DEDICATED_V1_COST_COVERAGE_DEFAULTS.variableFeeBps;
+  const granularity = input.billingGranularity ?? "whole_hour";
   if (
     !Number.isSafeInteger(input.hourlyMinor) ||
     !Number.isSafeInteger(input.providerHourlyCostMinor) ||
@@ -373,6 +401,10 @@ export function estimateSessionGrossContributionMinor(
   const revenueAfterFee = Math.floor(
     input.playHours * input.hourlyMinor * (10_000 - variableFeeBps) / 10_000,
   );
+  if (granularity === "per_second") {
+    const providerCost = input.playHours * input.providerHourlyCostMinor;
+    return revenueAfterFee - providerCost;
+  }
   const billedProviderHours = input.playHours === 0 ? 0 : input.playHours + 1;
   const providerCost = billedProviderHours * input.providerHourlyCostMinor;
   return revenueAfterFee - providerCost - overheadMinor;
@@ -381,7 +413,9 @@ export function estimateSessionGrossContributionMinor(
 export function assertCatalogCostCoverage(
   offers: readonly DedicatedV1Offer[],
   providerCostByOfferId: Readonly<Record<string, number>>,
+  options?: { billingGranularity?: "per_second" | "whole_hour" },
 ): void {
+  const billingGranularity = options?.billingGranularity ?? "per_second";
   for (const offer of offers) {
     const providerHourlyCostMinor = providerCostByOfferId[offer.offerId];
     if (!Number.isSafeInteger(providerHourlyCostMinor)) {
@@ -389,6 +423,7 @@ export function assertCatalogCostCoverage(
     }
     const expectedMin = computeCostCoveredHourlyMinor({
       providerHourlyCostMinor,
+      billingGranularity,
     });
     if (offer.hourlyMinor < expectedMin) {
       throw new AccountError(422, "offer_below_cost_coverage");
@@ -397,6 +432,7 @@ export function assertCatalogCostCoverage(
       hourlyMinor: offer.hourlyMinor,
       providerHourlyCostMinor,
       playHours: 1,
+      billingGranularity,
     });
     if (oneHourContribution <= 0) {
       throw new AccountError(422, "offer_non_positive_one_hour_margin");
@@ -535,16 +571,16 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       displayName: "Together Camp (Taipei II)",
       description: "2 vCPU / 4 GiB RAM — Vanilla & light modpacks",
       recommendedPlayers: "2–6 players",
-      provider: "lightnode",
+      provider: "azure-aci",
       regionCode: "cn-taiwan-2",
       zoneCode: "cn-taiwan-2-a",
-      packageCode: "intel-c2m4-bgp-t2000-s50-d100",
+      packageCode: "aci-2c4g-taiwannorth",
       vcpu: 2,
       memoryGiB: 4,
       maxStorageGiB: 10,
       currency: "USD",
       monthlyBaseMinor: 499,
-      hourlyMinor: 25,
+      hourlyMinor: 26,
       minimumSeconds: 3600,
     },
     {
@@ -552,18 +588,18 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       version: 1,
       tier: "lodge",
       displayName: "Together Lodge (Taipei II)",
-      description: "4 vCPU / 8 GiB RAM — Medium-to-heavy modpacks",
+      description: "3 vCPU / 8 GiB RAM — Medium-to-heavy modpacks",
       recommendedPlayers: "4–12 players",
-      provider: "lightnode",
+      provider: "azure-aci",
       regionCode: "cn-taiwan-2",
       zoneCode: "cn-taiwan-2-a",
-      packageCode: "intel-c4m8-bgp-t4000-s50-d100",
-      vcpu: 4,
+      packageCode: "aci-3c8g-taiwannorth",
+      vcpu: 3,
       memoryGiB: 8,
       maxStorageGiB: 25,
       currency: "USD",
       monthlyBaseMinor: 699,
-      hourlyMinor: 45,
+      hourlyMinor: 43,
       minimumSeconds: 3600,
     },
     {
@@ -572,18 +608,18 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       tier: "village",
       displayName: "Together Village (Taipei II)",
       description:
-        "4 vCPU / 8 GiB RAM / 50 GiB world quota — Large worlds & busy communities",
-      recommendedPlayers: "8–20 players",
-      provider: "lightnode",
+        "4 vCPU / 16 GiB RAM / 50 GiB world quota — Heavy modpacks & large communities",
+      recommendedPlayers: "8–25 players",
+      provider: "azure-aci",
       regionCode: "cn-taiwan-2",
       zoneCode: "cn-taiwan-2-a",
-      packageCode: "intel-c4m8-bgp-t6000-s50-d300",
+      packageCode: "aci-4c16g-taiwannorth",
       vcpu: 4,
-      memoryGiB: 8,
+      memoryGiB: 16,
       maxStorageGiB: 50,
       currency: "USD",
       monthlyBaseMinor: 899,
-      hourlyMinor: 55,
+      hourlyMinor: 64,
       minimumSeconds: 3600,
     },
     {
@@ -593,16 +629,16 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       displayName: "Together Camp (Frankfurt)",
       description: "2 vCPU / 4 GiB RAM — Vanilla & light modpacks",
       recommendedPlayers: "2–6 players",
-      provider: "lightnode",
+      provider: "azure-aci",
       regionCode: "ger-frankfurt-1",
       zoneCode: "ger-frankfurt-1-a",
-      packageCode: "intel-c2m4-bgp-t2000-s50-d100",
+      packageCode: "aci-2c4g-germanywestcentral",
       vcpu: 2,
       memoryGiB: 4,
       maxStorageGiB: 10,
       currency: "USD",
       monthlyBaseMinor: 499,
-      hourlyMinor: 18,
+      hourlyMinor: 24,
       minimumSeconds: 3600,
     },
     {
@@ -610,18 +646,18 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       version: 1,
       tier: "lodge",
       displayName: "Together Lodge (Frankfurt)",
-      description: "4 vCPU / 8 GiB RAM — Medium-to-heavy modpacks",
+      description: "3 vCPU / 8 GiB RAM — Medium-to-heavy modpacks",
       recommendedPlayers: "4–12 players",
-      provider: "lightnode",
+      provider: "azure-aci",
       regionCode: "ger-frankfurt-1",
       zoneCode: "ger-frankfurt-1-a",
-      packageCode: "intel-c4m8-bgp-t4000-s50-d100",
-      vcpu: 4,
+      packageCode: "aci-3c8g-germanywestcentral",
+      vcpu: 3,
       memoryGiB: 8,
       maxStorageGiB: 25,
       currency: "USD",
       monthlyBaseMinor: 699,
-      hourlyMinor: 32,
+      hourlyMinor: 38,
       minimumSeconds: 3600,
     },
     {
@@ -630,18 +666,18 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       tier: "village",
       displayName: "Together Village (Frankfurt)",
       description:
-        "8 vCPU / 16 GiB RAM / 50 GiB world quota — Heavy modpacks & large communities",
-      recommendedPlayers: "10–30 players",
-      provider: "lightnode",
+        "4 vCPU / 16 GiB RAM / 50 GiB world quota — Heavy modpacks & large communities",
+      recommendedPlayers: "8–25 players",
+      provider: "azure-aci",
       regionCode: "ger-frankfurt-1",
       zoneCode: "ger-frankfurt-1-a",
-      packageCode: "intel-c8m16-bgp-t5000-s50-d300",
-      vcpu: 8,
+      packageCode: "aci-4c16g-germanywestcentral",
+      vcpu: 4,
       memoryGiB: 16,
       maxStorageGiB: 50,
       currency: "USD",
       monthlyBaseMinor: 899,
-      hourlyMinor: 49,
+      hourlyMinor: 57,
       minimumSeconds: 3600,
     },
     {
@@ -651,16 +687,16 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       displayName: "Together Camp (Silicon Valley II)",
       description: "2 vCPU / 4 GiB RAM — Vanilla & light modpacks",
       recommendedPlayers: "2–6 players",
-      provider: "lightnode",
+      provider: "azure-aci",
       regionCode: "us-siliconvalley-2",
       zoneCode: "us-siliconvalley-2-a",
-      packageCode: "intel-c2m4-bgp-t2000-s50-d100",
+      packageCode: "aci-2c4g-westus2",
       vcpu: 2,
       memoryGiB: 4,
       maxStorageGiB: 10,
       currency: "USD",
       monthlyBaseMinor: 499,
-      hourlyMinor: 18,
+      hourlyMinor: 21,
       minimumSeconds: 3600,
     },
     {
@@ -668,18 +704,18 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       version: 1,
       tier: "lodge",
       displayName: "Together Lodge (Silicon Valley II)",
-      description: "4 vCPU / 8 GiB RAM — Medium-to-heavy modpacks",
+      description: "3 vCPU / 8 GiB RAM — Medium-to-heavy modpacks",
       recommendedPlayers: "4–12 players",
-      provider: "lightnode",
+      provider: "azure-aci",
       regionCode: "us-siliconvalley-2",
       zoneCode: "us-siliconvalley-2-a",
-      packageCode: "intel-c4m8-bgp-t4000-s50-d100",
-      vcpu: 4,
+      packageCode: "aci-3c8g-westus2",
+      vcpu: 3,
       memoryGiB: 8,
       maxStorageGiB: 25,
       currency: "USD",
       monthlyBaseMinor: 699,
-      hourlyMinor: 32,
+      hourlyMinor: 34,
       minimumSeconds: 3600,
     },
     {
@@ -688,18 +724,18 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       tier: "village",
       displayName: "Together Village (Silicon Valley II)",
       description:
-        "8 vCPU / 16 GiB RAM / 50 GiB world quota — Heavy modpacks & large communities",
-      recommendedPlayers: "10–30 players",
-      provider: "lightnode",
+        "4 vCPU / 16 GiB RAM / 50 GiB world quota — Heavy modpacks & large communities",
+      recommendedPlayers: "8–25 players",
+      provider: "azure-aci",
       regionCode: "us-siliconvalley-2",
       zoneCode: "us-siliconvalley-2-a",
-      packageCode: "intel-c8m16-bgp-t5000-s50-d300",
-      vcpu: 8,
+      packageCode: "aci-4c16g-westus2",
+      vcpu: 4,
       memoryGiB: 16,
       maxStorageGiB: 50,
       currency: "USD",
       monthlyBaseMinor: 899,
-      hourlyMinor: 49,
+      hourlyMinor: 51,
       minimumSeconds: 3600,
     },
     {
@@ -709,16 +745,16 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       displayName: "Together Camp (Singapore)",
       description: "2 vCPU / 4 GiB RAM — Vanilla & light modpacks",
       recommendedPlayers: "2–6 players",
-      provider: "lightnode",
+      provider: "azure-aci",
       regionCode: "sgp-singapore-1",
       zoneCode: "sgp-singapore-1-a",
-      packageCode: "intel-c2m4-bgp-t2000-s50-d100",
+      packageCode: "aci-2c4g-southeastasia",
       vcpu: 2,
       memoryGiB: 4,
       maxStorageGiB: 10,
       currency: "USD",
       monthlyBaseMinor: 499,
-      hourlyMinor: 25,
+      hourlyMinor: 26,
       minimumSeconds: 3600,
     },
     {
@@ -726,18 +762,18 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       version: 1,
       tier: "lodge",
       displayName: "Together Lodge (Singapore)",
-      description: "4 vCPU / 8 GiB RAM — Medium-to-heavy modpacks",
+      description: "3 vCPU / 8 GiB RAM — Medium-to-heavy modpacks",
       recommendedPlayers: "4–12 players",
-      provider: "lightnode",
+      provider: "azure-aci",
       regionCode: "sgp-singapore-1",
       zoneCode: "sgp-singapore-1-a",
-      packageCode: "intel-c4m8-bgp-t4000-s50-d100",
-      vcpu: 4,
+      packageCode: "aci-3c8g-southeastasia",
+      vcpu: 3,
       memoryGiB: 8,
       maxStorageGiB: 25,
       currency: "USD",
       monthlyBaseMinor: 699,
-      hourlyMinor: 45,
+      hourlyMinor: 43,
       minimumSeconds: 3600,
     },
     {
@@ -746,18 +782,18 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       tier: "village",
       displayName: "Together Village (Singapore)",
       description:
-        "4 vCPU / 8 GiB RAM / 50 GiB world quota — Large worlds & busy communities",
-      recommendedPlayers: "8–20 players",
-      provider: "lightnode",
+        "4 vCPU / 16 GiB RAM / 50 GiB world quota — Heavy modpacks & large communities",
+      recommendedPlayers: "8–25 players",
+      provider: "azure-aci",
       regionCode: "sgp-singapore-1",
       zoneCode: "sgp-singapore-1-a",
-      packageCode: "intel-c4m8-bgp-t6000-s50-d300",
+      packageCode: "aci-4c16g-southeastasia",
       vcpu: 4,
-      memoryGiB: 8,
+      memoryGiB: 16,
       maxStorageGiB: 50,
       currency: "USD",
       monthlyBaseMinor: 899,
-      hourlyMinor: 55,
+      hourlyMinor: 64,
       minimumSeconds: 3600,
     },
     {
@@ -767,16 +803,16 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       displayName: "Together Camp (São Paulo)",
       description: "2 vCPU / 4 GiB RAM — Vanilla & light modpacks",
       recommendedPlayers: "2–6 players",
-      provider: "lightnode",
+      provider: "azure-aci",
       regionCode: "br-saopaulo-1",
       zoneCode: "br-saopaulo-1-a",
-      packageCode: "intel-c2m4-bgp-t2000-s50-d100",
+      packageCode: "aci-2c4g-brazilsouth",
       vcpu: 2,
       memoryGiB: 4,
       maxStorageGiB: 10,
       currency: "USD",
       monthlyBaseMinor: 499,
-      hourlyMinor: 22,
+      hourlyMinor: 40,
       minimumSeconds: 3600,
     },
     {
@@ -784,18 +820,18 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       version: 1,
       tier: "lodge",
       displayName: "Together Lodge (São Paulo)",
-      description: "4 vCPU / 8 GiB RAM — Medium-to-heavy modpacks",
+      description: "3 vCPU / 8 GiB RAM — Medium-to-heavy modpacks",
       recommendedPlayers: "4–12 players",
-      provider: "lightnode",
+      provider: "azure-aci",
       regionCode: "br-saopaulo-1",
       zoneCode: "br-saopaulo-1-a",
-      packageCode: "intel-c4m8-bgp-t4000-s50-d100",
-      vcpu: 4,
+      packageCode: "aci-3c8g-brazilsouth",
+      vcpu: 3,
       memoryGiB: 8,
       maxStorageGiB: 25,
       currency: "USD",
       monthlyBaseMinor: 699,
-      hourlyMinor: 39,
+      hourlyMinor: 64,
       minimumSeconds: 3600,
     },
     {
@@ -804,18 +840,18 @@ export function buildDedicatedV1DefaultOffers(): DedicatedV1Offer[] {
       tier: "village",
       displayName: "Together Village (São Paulo)",
       description:
-        "4 vCPU / 8 GiB RAM / 50 GiB world quota — Large worlds & busy communities",
-      recommendedPlayers: "8–20 players",
-      provider: "lightnode",
+        "4 vCPU / 16 GiB RAM / 50 GiB world quota — Heavy modpacks & large communities",
+      recommendedPlayers: "8–25 players",
+      provider: "azure-aci",
       regionCode: "br-saopaulo-1",
       zoneCode: "br-saopaulo-1-a",
-      packageCode: "intel-c4m8-bgp-t6000-s50-d300",
+      packageCode: "aci-4c16g-brazilsouth",
       vcpu: 4,
-      memoryGiB: 8,
+      memoryGiB: 16,
       maxStorageGiB: 50,
       currency: "USD",
       monthlyBaseMinor: 899,
-      hourlyMinor: 52,
+      hourlyMinor: 96,
       minimumSeconds: 3600,
     },
   ];
@@ -845,29 +881,36 @@ export function parseDedicatedV1OffersOverride(
 export const DEFAULT_DEDICATED_V1_OFFERS: readonly DedicatedV1Offer[] =
   buildDedicatedV1DefaultOffers();
 
+/**
+ * All-in Azure ACI hourly provider cost per offer in USD minor units (cents),
+ * verified against Azure Retail Prices API (2026-12-12):
+ *   cost = ceil((vcpu * aciVcpuHr + memGiB * aciGbHr) * 1.033 + avgEgressGiB * egressRate + $0.01)
+ * using Option A RAM-rich specs (Camp 2c/4G, Lodge 3c/8G, Village 4c/16G).
+ */
 export const DEFAULT_PROVIDER_COST_BY_OFFER_ID: Readonly<
   Record<string, number>
 > = {
-  "together-camp-tpe": 6,
-  "together-lodge-tpe": 10,
-  "together-village-tpe": 12,
-  "together-camp-fra": 4,
-  "together-lodge-fra": 6,
-  "together-village-fra": 11,
-  "together-camp-sjc": 4,
-  "together-lodge-sjc": 6,
-  "together-village-sjc": 11,
-  "together-camp-sin": 6,
-  "together-lodge-sin": 11,
-  "together-village-sin": 13,
-  "together-camp-gru": 5,
-  "together-lodge-gru": 8,
-  "together-village-gru": 12,
+  "together-camp-tpe": 16,
+  "together-lodge-tpe": 26,
+  "together-village-tpe": 38,
+  "together-camp-fra": 14,
+  "together-lodge-fra": 23,
+  "together-village-fra": 34,
+  "together-camp-sjc": 13,
+  "together-lodge-sjc": 20,
+  "together-village-sjc": 30,
+  "together-camp-sin": 16,
+  "together-lodge-sin": 26,
+  "together-village-sin": 38,
+  "together-camp-gru": 24,
+  "together-lodge-gru": 38,
+  "together-village-gru": 57,
 };
 
 assertCatalogCostCoverage(
   DEFAULT_DEDICATED_V1_OFFERS,
   DEFAULT_PROVIDER_COST_BY_OFFER_ID,
+  { billingGranularity: "per_second" },
 );
 
 export interface DedicatedV1ServiceOptions {

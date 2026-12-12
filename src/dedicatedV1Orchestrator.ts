@@ -165,6 +165,9 @@ export class DedicatedV1Orchestrator {
     ) {
       return override;
     }
+    if (this.deps.lightnode && !this.deps.computeProvider) {
+      return "lightnode";
+    }
     return offer?.provider ?? "lightnode";
   }
 

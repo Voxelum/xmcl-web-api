@@ -368,7 +368,7 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
   );
   assert.equal(okCommit.status, 200);
 
-  // 9. Release Gen1 -> deletes VM & settles billing (1h minimum = 25 minor, refund 25 minor)
+  // 9. Release Gen1 -> deletes VM & settles billing (1h minimum = 26 minor, refund 26 minor)
   const relRes = await app.request(
     `/v1/dedicated-rental/services/${svc.serviceId}/release`,
     { method: "POST", headers: authHeaders(), body: "{}" },
@@ -378,9 +378,9 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
   const rel = await relRes.json();
   assert.equal(rel.stage, "released");
   assert.equal(rel.confirmedAbsent, true);
-  assert.equal(rel.charged.amountMinor, 25);
-  assert.equal(rel.releasedReservation.amountMinor, 25);
-  assert.equal((await billing.balance("acc-s2")).available.amountMinor, 476);
+  assert.equal(rel.charged.amountMinor, 26);
+  assert.equal(rel.releasedReservation.amountMinor, 26);
+  assert.equal((await billing.balance("acc-s2")).available.amountMinor, 475);
 
   // 10. Start Gen2 -> reconcile -> bootstrap -> enroll receives Gen1 restoreUrl + restoreSha256!
   const g2Res = await app.request(
