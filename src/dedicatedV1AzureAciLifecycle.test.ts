@@ -192,7 +192,7 @@ Deno.test("DedicatedV1 Azure ACI container-env end-to-end lifecycle & orphan swe
     reason: "test",
   });
 
-  // Subscribe to a legacy offer whose offer.provider is still "lightnode"
+  // Subscribe to a default catalog offer (now Azure ACI Option A)
   const sub = await service.createService({
     accountId: "acct_aci_1",
     offerId: "together-camp-tpe",
@@ -201,7 +201,7 @@ Deno.test("DedicatedV1 Azure ACI container-env end-to-end lifecycle & orphan swe
     subdomain: "azure-camp",
     idempotencyKey: "sub_aci_1",
   });
-  assertEquals(sub.offer.provider, "lightnode");
+  assertEquals(sub.offer.provider, "azure-aci");
   assertEquals(sub.hostname, "azure-camp.staging.xmcl.app");
 
   const groups = new Map<string, FakeAciGroup>();
