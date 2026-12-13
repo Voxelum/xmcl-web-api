@@ -410,6 +410,17 @@ export function createDedicatedRentalV1Routes(
     );
   });
 
+  app.get("/v1/dedicated-rental/services/:serviceId/diagnostics", async (c) => {
+    const principal = c.get("xmclPrincipal")!;
+    const svc = await serviceFor(c, injected);
+    return c.json(
+      await svc.getServiceDiagnostics(
+        principal.accountId,
+        c.req.param("serviceId"),
+      ),
+    );
+  });
+
   app.post("/v1/dedicated-rental/services/:serviceId/console", async (c) => {
     const principal = c.get("xmclPrincipal")!;
     requireAccountWrite(principal.scopes);
@@ -755,6 +766,31 @@ export function createDedicatedRentalV1Routes(
               typeof l === "string"
             )
             : undefined,
+          diagnostics: body.diagnostics,
+        }),
+      );
+    });
+
+    app.post(`${prefix}/diagnostics`, async (c) => {
+      const token = readAgentBearer(c);
+      const body = await c.req.json().catch(() => ({})) as Record<
+        string,
+        unknown
+      >;
+      const svc = await serviceFor(c, injected);
+      return c.json(
+        await svc.reportAgentDiagnostics(token, {
+          allocationId: typeof body.allocationId === "string"
+            ? body.allocationId
+            : undefined,
+          reason: typeof body.reason === "string" ? body.reason : undefined,
+          error: typeof body.error === "string" ? body.error : undefined,
+          consoleLines: Array.isArray(body.consoleLines)
+            ? body.consoleLines.filter((l): l is string =>
+              typeof l === "string"
+            )
+            : undefined,
+          diagnostics: body.diagnostics,
         }),
       );
     });

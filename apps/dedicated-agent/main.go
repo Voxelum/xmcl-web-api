@@ -131,6 +131,9 @@ type Agent struct {
 	mcReady             bool
 	mcExited            bool
 	mcExitErr           string
+	mcExitCode          *int
+	mcExitSignal        string
+	mcOOMKilled         bool
 	leaseExpiresAt      int64
 	saveConfirmed       chan struct{}
 	consoleLines        []string
@@ -141,6 +144,27 @@ type Agent struct {
 	idleAutoStopMinutes int
 	serverJarPath       string
 	worldDir            string
+}
+
+type DiagnosticFile struct {
+	Name      string `json:"name"`
+	SizeBytes int64  `json:"sizeBytes"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
+	Content   string `json:"content"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
+type DiagnosticsPayload struct {
+	CapturedAt    string           `json:"capturedAt"`
+	Reason        string           `json:"reason,omitempty"`
+	ExitCode      *int             `json:"exitCode,omitempty"`
+	Signal        string           `json:"signal,omitempty"`
+	OOMKilled     bool             `json:"oomKilled,omitempty"`
+	LatestLogTail []string         `json:"latestLogTail,omitempty"`
+	DebugLogTail  []string         `json:"debugLogTail,omitempty"`
+	CrashReports  []DiagnosticFile `json:"crashReports,omitempty"`
+	HsErrLog      *DiagnosticFile  `json:"hsErrLog,omitempty"`
+	Mods          []string         `json:"mods,omitempty"`
 }
 
 func loadAgentConfig(cfgPath string) (Config, error) {
@@ -359,6 +383,14 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	// 8. Heartbeat + local lease watchdog loop
 	stopReason := a.runWatchdogLoop(ctx, 2*time.Second)
+
+	if stopReason == "process_exited" {
+		diagCtx, cancelDiag := context.WithTimeout(ctx, 15*time.Second)
+		if err := a.reportDiagnostics(diagCtx, stopReason); err != nil {
+			log.Printf("[agent] report diagnostics warning: %v", err)
+		}
+		cancelDiag()
+	}
 
 	// 9. Graceful save-all + stop
 	if err := a.stopMinecraftGracefully(); err != nil {
@@ -882,18 +914,303 @@ func (a *Agent) heartbeatWithStopReason(ctx context.Context, stopReason string) 
 }
 
 func (a *Agent) reportFailure(ctx context.Context, errMsg string) error {
-	a.mu.Lock()
-	tail := a.consoleLines
-	if len(tail) > 40 {
-		tail = tail[len(tail)-40:]
-	}
-	linesCopy := append([]string(nil), tail...)
-	a.mu.Unlock()
+	linesCopy, diag := a.snapshotDiagnostics("startup_failed")
 	return a.postAuthedJSON(ctx, "/internal/dedicated-v1/failed", map[string]any{
 		"allocationId": a.cfg.AllocationID,
 		"error":        errMsg,
 		"consoleLines": linesCopy,
+		"diagnostics":  diag,
 	}, nil)
+}
+
+func (a *Agent) reportDiagnostics(ctx context.Context, reason string) error {
+	linesCopy, diag := a.snapshotDiagnostics(reason)
+	a.mu.Lock()
+	exitErr := a.mcExitErr
+	a.mu.Unlock()
+	payload := map[string]any{
+		"allocationId": a.cfg.AllocationID,
+		"reason":       reason,
+		"consoleLines": linesCopy,
+		"diagnostics":  diag,
+	}
+	if exitErr != "" {
+		payload["error"] = exitErr
+	}
+	return a.postAuthedJSON(ctx, "/internal/dedicated-v1/diagnostics", payload, nil)
+}
+
+func (a *Agent) snapshotDiagnostics(reason string) ([]string, *DiagnosticsPayload) {
+	a.mu.Lock()
+	allLines := append([]string(nil), a.consoleLines...)
+	var exitCode *int
+	if a.mcExitCode != nil {
+		c := *a.mcExitCode
+		exitCode = &c
+	}
+	exitSignal := a.mcExitSignal
+	oomKilled := a.mcOOMKilled
+	a.mu.Unlock()
+
+	tail := allLines
+	if len(tail) > 40 {
+		tail = tail[len(tail)-40:]
+	}
+	linesCopy := append([]string(nil), tail...)
+	diag := collectDiagnostics(a.worldDir, allLines, exitCode, exitSignal, oomKilled)
+	if diag != nil && reason != "" {
+		diag.Reason = reason
+	}
+	return linesCopy, diag
+}
+
+const (
+	maxDiagnosticCrashReports = 5
+	maxCrashReportBytes       = 24 * 1024
+	maxHsErrLogBytes          = 16 * 1024
+	maxDiagnosticLogLines     = 200
+	maxDiagnosticLogBytes     = 24 * 1024
+	maxDiagnosticModEntries   = 300
+)
+
+func collectDiagnostics(worldDir string, consoleLines []string, exitCode *int, signal string, oomKilled bool) *DiagnosticsPayload {
+	payload := &DiagnosticsPayload{
+		CapturedAt: time.Now().UTC().Format(time.RFC3339),
+		Signal:     strings.TrimSpace(signal),
+		OOMKilled:  oomKilled,
+	}
+	if exitCode != nil {
+		c := *exitCode
+		payload.ExitCode = &c
+		if c == 137 {
+			payload.OOMKilled = true
+		}
+	}
+	if strings.EqualFold(payload.Signal, "killed") || strings.EqualFold(payload.Signal, "SIGKILL") {
+		payload.OOMKilled = true
+	}
+
+	if worldDir != "" {
+		payload.CrashReports = readRecentCrashReports(filepath.Join(worldDir, "crash-reports"), maxDiagnosticCrashReports, maxCrashReportBytes)
+		payload.HsErrLog = readNewestHsErrLog(worldDir, maxHsErrLogBytes)
+		if latestTail, ok := readBoundedLogTail(filepath.Join(worldDir, "logs", "latest.log"), maxDiagnosticLogLines, maxDiagnosticLogBytes); ok {
+			payload.LatestLogTail = latestTail
+		}
+		if debugTail, ok := readBoundedLogTail(filepath.Join(worldDir, "logs", "debug.log"), maxDiagnosticLogLines, maxDiagnosticLogBytes); ok {
+			payload.DebugLogTail = debugTail
+		}
+		payload.Mods = listModJars(filepath.Join(worldDir, "mods"), maxDiagnosticModEntries)
+	}
+
+	if len(payload.LatestLogTail) == 0 && len(consoleLines) > 0 {
+		payload.LatestLogTail = boundLogLines(consoleLines, maxDiagnosticLogLines, maxDiagnosticLogBytes)
+	}
+
+	if !payload.OOMKilled {
+		if containsOOMLine(consoleLines) || containsOOMLine(payload.LatestLogTail) {
+			payload.OOMKilled = true
+		} else {
+			for _, cr := range payload.CrashReports {
+				if strings.Contains(cr.Content, "java.lang.OutOfMemoryError") {
+					payload.OOMKilled = true
+					break
+				}
+			}
+		}
+	}
+
+	return payload
+}
+
+func containsOOMLine(lines []string) bool {
+	for _, line := range lines {
+		if strings.Contains(line, "java.lang.OutOfMemoryError") {
+			return true
+		}
+	}
+	return false
+}
+
+func readBoundedDiagnosticFile(path, name string, maxBytes int) (DiagnosticFile, bool) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return DiagnosticFile{}, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return DiagnosticFile{}, false
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
+	if err != nil {
+		return DiagnosticFile{}, false
+	}
+	truncated := false
+	if len(data) > maxBytes {
+		data = data[:maxBytes]
+		truncated = true
+	}
+	return DiagnosticFile{
+		Name:      name,
+		SizeBytes: info.Size(),
+		UpdatedAt: info.ModTime().UTC().Format(time.RFC3339),
+		Content:   string(data),
+		Truncated: truncated,
+	}, true
+}
+
+func readRecentCrashReports(dir string, maxFiles, maxBytes int) []DiagnosticFile {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	type candidate struct {
+		name    string
+		path    string
+		modTime time.Time
+	}
+	var candidates []candidate
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".txt") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		candidates = append(candidates, candidate{
+			name:    entry.Name(),
+			path:    filepath.Join(dir, entry.Name()),
+			modTime: info.ModTime(),
+		})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if !candidates[i].modTime.Equal(candidates[j].modTime) {
+			return candidates[i].modTime.After(candidates[j].modTime)
+		}
+		return candidates[i].name > candidates[j].name
+	})
+	if len(candidates) > maxFiles {
+		candidates = candidates[:maxFiles]
+	}
+	out := make([]DiagnosticFile, 0, len(candidates))
+	for _, c := range candidates {
+		if df, ok := readBoundedDiagnosticFile(c.path, c.name, maxBytes); ok {
+			out = append(out, df)
+		}
+	}
+	return out
+}
+
+func readNewestHsErrLog(worldDir string, maxBytes int) *DiagnosticFile {
+	entries, err := os.ReadDir(worldDir)
+	if err != nil {
+		return nil
+	}
+	var bestPath, bestName string
+	var bestMod time.Time
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, "hs_err_pid") || !strings.HasSuffix(name, ".log") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if bestPath == "" || info.ModTime().After(bestMod) || (info.ModTime().Equal(bestMod) && name > bestName) {
+			bestPath = filepath.Join(worldDir, name)
+			bestName = name
+			bestMod = info.ModTime()
+		}
+	}
+	if bestPath == "" {
+		return nil
+	}
+	df, ok := readBoundedDiagnosticFile(bestPath, bestName, maxBytes)
+	if !ok {
+		return nil
+	}
+	return &df
+}
+
+func readBoundedLogTail(path string, maxLines, maxBytes int) ([]string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		return nil, false
+	}
+	// Read at most the tail window (2x maxBytes to allow line-boundary alignment).
+	readWindow := int64(maxBytes * 2)
+	if info.Size() > readWindow {
+		if _, err := f.Seek(info.Size()-readWindow, io.SeekStart); err != nil {
+			return nil, false
+		}
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, false
+	}
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	rawLines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	if info.Size() > readWindow && len(rawLines) > 1 {
+		// Drop potentially partial first line from mid-file seek.
+		rawLines = rawLines[1:]
+	}
+	if len(rawLines) == 1 && rawLines[0] == "" {
+		return []string{}, true
+	}
+	return boundLogLines(rawLines, maxLines, maxBytes), true
+}
+
+func boundLogLines(lines []string, maxLines, maxBytes int) []string {
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	// Trim from oldest until total byte size fits within maxBytes.
+	total := 0
+	start := len(lines)
+	for i := len(lines) - 1; i >= 0; i-- {
+		lineBytes := len(lines[i]) + 1
+		if total+lineBytes > maxBytes && start < len(lines) {
+			break
+		}
+		total += lineBytes
+		start = i
+	}
+	out := make([]string, len(lines)-start)
+	copy(out, lines[start:])
+	return out
+}
+
+func listModJars(modsDir string, maxEntries int) []string {
+	entries, err := os.ReadDir(modsDir)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(strings.ToLower(entry.Name()), ".jar") {
+			names = append(names, entry.Name())
+		}
+	}
+	sort.Strings(names)
+	if len(names) > maxEntries {
+		names = names[:maxEntries]
+	}
+	return names
 }
 
 func (a *Agent) saveAndCommitSnapshot(ctx context.Context, stopReason string, excludeRuntime bool) error {
@@ -1337,15 +1654,41 @@ func (a *Agent) startMinecraft(spec LaunchSpec) error {
 			a.processConsoleLine(line, time.Now())
 		}
 		err := cmd.Wait()
+		exitCode, exitSignal, oomKilled := extractExitStatus(err)
 		a.mu.Lock()
 		a.mcExited = true
+		a.mcExitCode = exitCode
+		a.mcExitSignal = exitSignal
+		a.mcOOMKilled = oomKilled
 		if err != nil {
 			a.mcExitErr = err.Error()
 		}
 		a.mu.Unlock()
-		log.Printf("[agent] minecraft process exited (err=%v)", err)
+		log.Printf("[agent] minecraft process exited (err=%v, exitCode=%v, signal=%s, oom=%v)", err, exitCode, exitSignal, oomKilled)
 	}()
 	return nil
+}
+
+func extractExitStatus(err error) (*int, string, bool) {
+	if err == nil {
+		code := 0
+		return &code, "", false
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return nil, "", false
+	}
+	if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok {
+		if ws.Signaled() {
+			sig := ws.Signal()
+			code := 128 + int(sig)
+			return &code, sig.String(), sig == syscall.SIGKILL
+		}
+		code := ws.ExitStatus()
+		return &code, "", code == 137
+	}
+	code := exitErr.ExitCode()
+	return &code, "", code == 137
 }
 
 func (a *Agent) waitReady(ctx context.Context, timeout time.Duration) error {

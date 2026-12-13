@@ -48,8 +48,15 @@ import {
   appendConsoleTail,
   pruneRecentIsoTimestamps,
   sanitizeConsoleLine,
+  sanitizeDiagnosticsInput,
   sanitizeServerSettings,
   tierLimitsForOffer,
+  type DedicatedV1DiagnosticFile,
+  type DedicatedV1DiagnosticsSnapshot,
+} from "./settings.ts";
+export type {
+  DedicatedV1DiagnosticFile,
+  DedicatedV1DiagnosticsSnapshot,
 } from "./settings.ts";
 import {
   addCalendarMonth,
@@ -141,6 +148,8 @@ export interface DedicatedV1ServiceRecord {
   pastDueSince?: string;
   /** Hydrated server-exclusive friend funding pool summary (not persisted on record). */
   funding?: DedicatedV1ServiceFundingSummary;
+  /** Most recent persisted crash/failure diagnostics snapshot (survives allocation release). */
+  lastDiagnostics?: DedicatedV1DiagnosticsSnapshot;
   currentPeriodStartedAt: string;
   currentPeriodEndsAt: string;
   createdAt: string;
@@ -216,6 +225,8 @@ export interface DedicatedV1AllocationRecord {
   graceDebtMinor?: number;
   /** Bounded rolling tail of recent Minecraft console lines (max 120). */
   consoleTail?: string[];
+  /** Bounded crash/exit diagnostics snapshot reported by the agent or orchestrator. */
+  diagnostics?: DedicatedV1DiagnosticsSnapshot;
   /** Bounded queue of pending console commands to dispatch to Agent (max 20). */
   pendingCommands?: DedicatedV1PendingCommand[];
   onlinePlayers?: number;
@@ -1589,10 +1600,14 @@ export class DedicatedRentalV1Service {
     });
   }
 
-  /** Agent reports startup/runtime failure with diagnostic error and recent console lines. */
+  /** Agent reports startup/runtime failure with diagnostic error, console lines, and optional crash artifacts. */
   async reportAgentFailure(
     agentToken: string,
-    input: { error: string; consoleLines?: readonly string[] },
+    input: {
+      error: string;
+      consoleLines?: readonly string[];
+      diagnostics?: unknown;
+    },
   ): Promise<{ allocationId: string; stage: DedicatedV1AllocationStage }> {
     return await this.store.transaction((state) => {
       const alloc = this.findAllocationByAgentToken(state, agentToken);
@@ -1610,8 +1625,168 @@ export class DedicatedRentalV1Service {
       if (!alloc.usage.reachedReadiness && alloc.stage !== "released" && alloc.stage !== "failed") {
         alloc.stage = "stopping";
       }
+      const snapshot = sanitizeDiagnosticsInput(input.diagnostics, {
+        allocationId: alloc.allocationId,
+        capturedAt: nowIso,
+        stage: alloc.stage,
+        reason: "startup_failed",
+        lastError: alloc.lastError,
+        stopReason: alloc.stopReason,
+        consoleTail: alloc.consoleTail,
+      });
+      alloc.diagnostics = snapshot;
       alloc.updatedAt = nowIso;
+      const service = state.dedicatedV1Services.get(alloc.serviceId);
+      if (service) {
+        service.lastDiagnostics = structuredClone(snapshot);
+        service.updatedAt = nowIso;
+      }
       return { allocationId: alloc.allocationId, stage: alloc.stage };
+    });
+  }
+
+  /** Agent reports runtime/exit crash diagnostics (e.g. mid-run process_exited or OOM). */
+  async reportAgentDiagnostics(
+    agentToken: string,
+    input: {
+      allocationId?: string;
+      reason?: string;
+      error?: string;
+      consoleLines?: readonly string[];
+      diagnostics?: unknown;
+    },
+  ): Promise<{ allocationId: string; capturedAt: string }> {
+    return await this.store.transaction((state) => {
+      const alloc = this.findAllocationByAgentToken(state, agentToken);
+      if (
+        input.allocationId &&
+        input.allocationId !== alloc.allocationId
+      ) {
+        throw new AccountError(403, "agent_allocation_mismatch");
+      }
+      const nowIso = this.now().toISOString();
+      if (typeof input.error === "string" && input.error.trim().length > 0) {
+        alloc.lastError = sanitizeConsoleLine(input.error);
+      }
+      if (input.consoleLines && input.consoleLines.length > 0) {
+        alloc.consoleTail = appendConsoleTail(
+          alloc.consoleTail,
+          input.consoleLines,
+        );
+      }
+      const snapshot = sanitizeDiagnosticsInput(input.diagnostics, {
+        allocationId: alloc.allocationId,
+        capturedAt: nowIso,
+        stage: alloc.stage,
+        reason: input.reason ?? alloc.stopReason,
+        lastError: alloc.lastError,
+        stopReason: alloc.stopReason ?? input.reason,
+        consoleTail: alloc.consoleTail,
+      });
+      alloc.diagnostics = snapshot;
+      alloc.updatedAt = nowIso;
+      const service = state.dedicatedV1Services.get(alloc.serviceId);
+      if (service) {
+        service.lastDiagnostics = structuredClone(snapshot);
+        service.updatedAt = nowIso;
+      }
+      return {
+        allocationId: alloc.allocationId,
+        capturedAt: snapshot.capturedAt,
+      };
+    });
+  }
+
+  /** Returns bounded crash/exit diagnostics for a service (active allocation or persisted lastDiagnostics). */
+  async getServiceDiagnostics(
+    accountId: string,
+    serviceId: string,
+  ): Promise<{ diagnostics: DedicatedV1DiagnosticsSnapshot }> {
+    return await this.store.read((state) => {
+      const service = state.dedicatedV1Services.get(serviceId);
+      if (!service || service.accountId !== accountId) {
+        throw new AccountError(404, "dedicated_service_not_found");
+      }
+      const activeAlloc = service.activeAllocationId
+        ? state.dedicatedV1Allocations.get(service.activeAllocationId)
+        : undefined;
+      if (activeAlloc) {
+        const base = activeAlloc.diagnostics;
+        const snapshot: DedicatedV1DiagnosticsSnapshot = {
+          allocationId: activeAlloc.allocationId,
+          capturedAt: base?.capturedAt ?? activeAlloc.updatedAt,
+          stage: activeAlloc.stage,
+          ...(base?.reason ? { reason: base.reason } : {}),
+          ...(activeAlloc.lastError ?? base?.lastError
+            ? { lastError: activeAlloc.lastError ?? base?.lastError }
+            : {}),
+          ...(activeAlloc.stopReason ?? base?.stopReason
+            ? { stopReason: activeAlloc.stopReason ?? base?.stopReason }
+            : {}),
+          ...(base?.exitCode !== undefined ? { exitCode: base.exitCode } : {}),
+          ...(base?.signal ? { signal: base.signal } : {}),
+          ...(base?.oomKilled ? { oomKilled: true } : {}),
+          consoleTail: [...(activeAlloc.consoleTail ?? base?.consoleTail ?? [])],
+          ...(base?.latestLogTail !== undefined
+            ? { latestLogTail: [...base.latestLogTail] }
+            : {}),
+          ...(base?.debugLogTail !== undefined
+            ? { debugLogTail: [...base.debugLogTail] }
+            : {}),
+          crashReports: structuredClone(base?.crashReports ?? []),
+          ...(base?.hsErrLog
+            ? { hsErrLog: structuredClone(base.hsErrLog) }
+            : {}),
+          ...(base?.mods !== undefined ? { mods: [...base.mods] } : {}),
+        };
+        return { diagnostics: snapshot };
+      }
+
+      if (service.lastDiagnostics) {
+        return { diagnostics: structuredClone(service.lastDiagnostics) };
+      }
+
+      // Fallback: synthesize from the most recent allocation for this service if any exists.
+      let latestAlloc: DedicatedV1AllocationRecord | undefined;
+      for (const alloc of state.dedicatedV1Allocations.values()) {
+        if (alloc.serviceId !== serviceId) continue;
+        if (
+          !latestAlloc ||
+          alloc.updatedAt > latestAlloc.updatedAt
+        ) {
+          latestAlloc = alloc;
+        }
+      }
+      if (latestAlloc) {
+        return {
+          diagnostics: {
+            allocationId: latestAlloc.allocationId,
+            capturedAt: latestAlloc.diagnostics?.capturedAt ??
+              latestAlloc.updatedAt,
+            stage: latestAlloc.stage,
+            ...(latestAlloc.lastError
+              ? { lastError: latestAlloc.lastError }
+              : {}),
+            ...(latestAlloc.stopReason
+              ? { stopReason: latestAlloc.stopReason }
+              : {}),
+            consoleTail: [...(latestAlloc.consoleTail ?? [])],
+            crashReports: structuredClone(
+              latestAlloc.diagnostics?.crashReports ?? [],
+            ),
+          },
+        };
+      }
+
+      return {
+        diagnostics: {
+          allocationId: "",
+          capturedAt: service.updatedAt,
+          stage: "stopped",
+          consoleTail: [],
+          crashReports: [],
+        },
+      };
     });
   }
 
@@ -2516,6 +2691,43 @@ export class DedicatedRentalV1Service {
 
       const service = state.dedicatedV1Services.get(allocation.serviceId);
       if (service) {
+        if (
+          allocation.diagnostics ||
+          allocation.lastError ||
+          (allocation.consoleTail && allocation.consoleTail.length > 0)
+        ) {
+          const base = allocation.diagnostics;
+          service.lastDiagnostics = {
+            allocationId: allocation.allocationId,
+            capturedAt: base?.capturedAt ?? nowIso,
+            stage: allocation.stage,
+            ...(base?.reason ? { reason: base.reason } : {}),
+            ...(allocation.lastError ?? base?.lastError
+              ? { lastError: allocation.lastError ?? base?.lastError }
+              : {}),
+            ...(allocation.stopReason ?? base?.stopReason
+              ? { stopReason: allocation.stopReason ?? base?.stopReason }
+              : {}),
+            ...(base?.exitCode !== undefined
+              ? { exitCode: base.exitCode }
+              : {}),
+            ...(base?.signal ? { signal: base.signal } : {}),
+            ...(base?.oomKilled ? { oomKilled: true } : {}),
+            consoleTail: [...(allocation.consoleTail ?? base?.consoleTail ?? [])],
+            ...(base?.latestLogTail !== undefined
+              ? { latestLogTail: [...base.latestLogTail] }
+              : {}),
+            ...(base?.debugLogTail !== undefined
+              ? { debugLogTail: [...base.debugLogTail] }
+              : {}),
+            crashReports: structuredClone(base?.crashReports ?? []),
+            ...(base?.hsErrLog
+              ? { hsErrLog: structuredClone(base.hsErrLog) }
+              : {}),
+            ...(base?.mods !== undefined ? { mods: [...base.mods] } : {}),
+          };
+          service.updatedAt = nowIso;
+        }
         if (service.activeAllocationId === allocation.allocationId) {
           service.activeAllocationId = undefined;
           service.updatedAt = nowIso;

@@ -182,3 +182,199 @@ export function sanitizeServerSettings(
   return out;
 }
 
+export const MAX_DIAGNOSTIC_CRASH_REPORTS = 5;
+export const MAX_DIAGNOSTIC_CRASH_REPORT_BYTES = 24 * 1024;
+export const MAX_DIAGNOSTIC_HS_ERR_BYTES = 16 * 1024;
+export const MAX_DIAGNOSTIC_LOG_LINES = 200;
+export const MAX_DIAGNOSTIC_MOD_ENTRIES = 300;
+export const MAX_DIAGNOSTIC_MOD_NAME_LENGTH = 200;
+
+export interface DedicatedV1DiagnosticFile {
+  name: string;
+  sizeBytes?: number;
+  updatedAt?: string;
+  content: string;
+  truncated?: boolean;
+}
+
+export interface DedicatedV1DiagnosticsSnapshot {
+  allocationId: string;
+  capturedAt: string;
+  stage?: string;
+  reason?: string;
+  lastError?: string;
+  stopReason?: string;
+  exitCode?: number;
+  signal?: string;
+  oomKilled?: boolean;
+  consoleTail: string[];
+  latestLogTail?: string[];
+  debugLogTail?: string[];
+  crashReports: DedicatedV1DiagnosticFile[];
+  hsErrLog?: DedicatedV1DiagnosticFile;
+  mods?: string[];
+}
+
+export function sanitizeDiagnosticFilename(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 200) return undefined;
+  if (
+    trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("..") ||
+    // deno-lint-ignore no-control-regex
+    /[\x00-\x1f\x7f]/.test(trimmed)
+  ) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function truncateUtf8(text: string, maxBytes: number): {
+  content: string;
+  truncated: boolean;
+} {
+  const encoder = new TextEncoder();
+  const bytes = encoder.encode(text);
+  if (bytes.byteLength <= maxBytes) {
+    return { content: text, truncated: false };
+  }
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  return {
+    content: decoder.decode(bytes.subarray(0, maxBytes)),
+    truncated: true,
+  };
+}
+
+export function sanitizeDiagnosticFile(
+  raw: unknown,
+  maxBytes: number,
+): DedicatedV1DiagnosticFile | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const name = sanitizeDiagnosticFilename(rec.name);
+  if (!name || typeof rec.content !== "string") return undefined;
+  const { content, truncated } = truncateUtf8(rec.content, maxBytes);
+  const out: DedicatedV1DiagnosticFile = {
+    name,
+    content,
+  };
+  if (
+    typeof rec.sizeBytes === "number" &&
+    Number.isSafeInteger(rec.sizeBytes) &&
+    rec.sizeBytes >= 0
+  ) {
+    out.sizeBytes = rec.sizeBytes;
+  }
+  if (typeof rec.updatedAt === "string" && rec.updatedAt.trim().length > 0) {
+    out.updatedAt = rec.updatedAt.trim().slice(0, 64);
+  }
+  if (truncated || rec.truncated === true) {
+    out.truncated = true;
+  }
+  return out;
+}
+
+export function sanitizeDiagnosticLogTail(
+  raw: unknown,
+): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const lines: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") continue;
+    lines.push(sanitizeConsoleLine(entry));
+  }
+  if (lines.length > MAX_DIAGNOSTIC_LOG_LINES) {
+    return lines.slice(lines.length - MAX_DIAGNOSTIC_LOG_LINES);
+  }
+  return lines;
+}
+
+export function sanitizeDiagnosticMods(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  for (const entry of raw) {
+    const name = sanitizeDiagnosticFilename(entry);
+    if (!name) continue;
+    out.push(name.slice(0, MAX_DIAGNOSTIC_MOD_NAME_LENGTH));
+    if (out.length >= MAX_DIAGNOSTIC_MOD_ENTRIES) break;
+  }
+  return out;
+}
+
+export function sanitizeDiagnosticsInput(
+  raw: unknown,
+  fallback: {
+    allocationId: string;
+    capturedAt: string;
+    stage?: string;
+    reason?: string;
+    lastError?: string;
+    stopReason?: string;
+    consoleTail?: readonly string[];
+  },
+): DedicatedV1DiagnosticsSnapshot {
+  const rec = (raw && typeof raw === "object" && !Array.isArray(raw))
+    ? raw as Record<string, unknown>
+    : {};
+
+  const capturedAt = typeof rec.capturedAt === "string" &&
+      rec.capturedAt.trim().length > 0
+    ? rec.capturedAt.trim().slice(0, 64)
+    : fallback.capturedAt;
+
+  const crashReports: DedicatedV1DiagnosticFile[] = [];
+  if (Array.isArray(rec.crashReports)) {
+    for (const item of rec.crashReports) {
+      if (crashReports.length >= MAX_DIAGNOSTIC_CRASH_REPORTS) break;
+      const sanitized = sanitizeDiagnosticFile(
+        item,
+        MAX_DIAGNOSTIC_CRASH_REPORT_BYTES,
+      );
+      if (sanitized) crashReports.push(sanitized);
+    }
+  }
+
+  const hsErrLog = sanitizeDiagnosticFile(
+    rec.hsErrLog,
+    MAX_DIAGNOSTIC_HS_ERR_BYTES,
+  );
+  const latestLogTail = sanitizeDiagnosticLogTail(rec.latestLogTail);
+  const debugLogTail = sanitizeDiagnosticLogTail(rec.debugLogTail);
+  const mods = sanitizeDiagnosticMods(rec.mods);
+
+  const consoleTail = Array.isArray(fallback.consoleTail)
+    ? appendConsoleTail(undefined, fallback.consoleTail)
+    : [];
+
+  const exitCode = typeof rec.exitCode === "number" &&
+      Number.isSafeInteger(rec.exitCode)
+    ? rec.exitCode
+    : undefined;
+  const signal = typeof rec.signal === "string" && rec.signal.trim().length > 0
+    ? sanitizeConsoleLine(rec.signal.trim()).slice(0, 64)
+    : undefined;
+  const oomKilled = rec.oomKilled === true || exitCode === 137 ||
+    signal?.toLowerCase() === "killed" || signal?.toUpperCase() === "SIGKILL";
+
+  const reason = typeof rec.reason === "string" && rec.reason.trim().length > 0
+    ? sanitizeConsoleLine(rec.reason.trim()).slice(0, 64)
+    : fallback.reason;
+
+  return {
+    allocationId: fallback.allocationId,
+    capturedAt,
+    ...(fallback.stage ? { stage: fallback.stage } : {}),
+    ...(reason ? { reason } : {}),
+    ...(fallback.lastError ? { lastError: fallback.lastError } : {}),
+    ...(fallback.stopReason ? { stopReason: fallback.stopReason } : {}),
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(signal ? { signal } : {}),
+    ...(oomKilled ? { oomKilled: true } : {}),
+    consoleTail,
+    ...(latestLogTail !== undefined ? { latestLogTail } : {}),
+    ...(debugLogTail !== undefined ? { debugLogTail } : {}),
+    crashReports,
+    ...(hsErrLog ? { hsErrLog } : {}),
+    ...(mods !== undefined ? { mods } : {}),
+  };
+}

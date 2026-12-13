@@ -155,6 +155,15 @@ export function buildLauncherAgentSystemPrompt(
   ];
   if (role === "launcher-main") {
     rules.push(
+      "- When the user explicitly requests a mutating action (such as installing, deleting, deploying, stopping, or running a console command), call the corresponding tool directly so the launcher can show its native confirmation card rather than pausing to ask for text confirmation first.",
+    );
+    rules.push(
+      "- For live admin actions on a running server (`op`, `deop`, `whitelist`, `gamerule`, `say`), ALWAYS use `*_console_command` rather than editing `ops.json` or other server files on disk while the server is running.",
+    );
+    rules.push(
+      "- For server crash diagnosis, start with `server_diagnose`, `server_logs_search`, and `server_mod_inspect` to inspect real crash evidence before changing mods or configs; prefer server-only mod exclusion (`server_mods_deploy` or `dedicated_server_deploy_instance` with `excludeMods` / `selectedModPaths`) over deleting client mods, back up the world before world-level fixes, and verify fixes with `server_wait_ready`.",
+    );
+    rules.push(
       "- Apply reversible, well-supported fixes directly. Escalate ambiguous choices to the user.",
     );
     rules.push(
