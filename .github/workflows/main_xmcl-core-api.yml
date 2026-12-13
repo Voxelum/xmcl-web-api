@@ -217,6 +217,9 @@ jobs:
       - name: Synchronize API production configuration
         run: node scripts/production-worker-config.mjs --env=production | npx wrangler secret bulk --config apps/api/wrangler.toml --env ""
 
+      - name: Synchronize CLOUDFLARE_DNS_API_TOKEN to production API Worker
+        run: printf "%s" "$CLOUDFLARE_API_TOKEN" | npx wrangler secret put CLOUDFLARE_DNS_API_TOKEN --config apps/api/wrangler.toml --env ""
+
       - name: Synchronize AI production database
         run: node scripts/production-worker-config.mjs --env=production --database-only | npx wrangler secret bulk --config apps/ai/wrangler.toml --env ""
 
