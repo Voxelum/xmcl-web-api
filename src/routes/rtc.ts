@@ -1,3 +1,4 @@
+import { credentialKey, encryptCredentials, decryptCredentials, remainingCredentialTtl } from "../turnCredentials.ts";
 import type { Context } from "hono";
 import { Hono } from "hono";
 import { isAccountInAllowlist, parseAccountAllowlist } from "../accountAllowlist.ts";
@@ -42,9 +43,10 @@ interface RtcRouteOptions {
   fetch?: typeof fetch;
   resolveTurnMeter?: (
     c: Context<AppEnv>,
-  ) => Promise<Pick<TurnCredentialMeter, "authorize" | "release">>;
+  ) => Promise<Pick<TurnCredentialMeter, "reserve" | "complete">>;
   resolveConfig?: (c: Context<AppEnv>) => Pick<
     AppConfig,
+    | "XMCL_TURN_CREDENTIAL_KEY"
     | "RTC_SECRET"
     | "TURNS"
     | "CLOUDFLARE_API_TOKEN"
@@ -143,11 +145,13 @@ async function getCloudflareTurnServers(
     return [];
   }
   const body = await response.json() as { iceServers?: unknown };
-  if (!Array.isArray(body.iceServers)) {
+  const values = Array.isArray(body.iceServers) ? body.iceServers
+    : body.iceServers && typeof body.iceServers === "object" ? [body.iceServers] : [];
+  if (!values.length) {
     console.error({ event: "rtc.cloudflare_invalid_response" });
     return [];
   }
-  return body.iceServers.flatMap((value): IceServer[] => {
+  return values.flatMap((value): IceServer[] => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return [];
     const server = value as Record<string, unknown>;
     const urls = typeof server.urls === "string" ? [server.urls] : server.urls;
@@ -160,7 +164,7 @@ async function getCloudflareTurnServers(
       !server.credential
     ) return [];
     const turnUrls = urls.filter((url) =>
-      url.startsWith("turn:") || url.startsWith("turns:")
+      /^turns?:(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::[0-9]{1,5})?(?:\?transport=(?:udp|tcp))?$/.test(url)
     );
     return turnUrls.length === 0 ? [] : [{
       urls: turnUrls,
@@ -193,6 +197,7 @@ export function createRtcRoutes(options: RtcRouteOptions = {}) {
     "/v1/rtc/official",
     xmclAuth(["account:read"], resolveAccountRuntime),
     async (c) => {
+      c.header("Cache-Control", "no-store");
       const accountId = c.get("xmclPrincipal")!.accountId;
       if (!(await resolveTurnEntitlement(c, accountId))) {
         return c.json({ stuns: STUNS, uris: [], servers: [] });
@@ -221,38 +226,32 @@ export function createRtcRoutes(options: RtcRouteOptions = {}) {
         }`;
         const turnSessionId = crypto.randomUUID();
         const meter = await resolveTurnMeter(c);
-        const authorized = await meter.authorize(
-          accountId,
-          customIdentifier,
-          CREDENTIAL_TTL_SECONDS,
-          turnSessionId,
-        );
-        if (!authorized) {
-          return c.json({ stuns: STUNS, uris: [], servers: [] });
-        }
         try {
-          const cloudflare = await getCloudflareTurnServers(
-            config.CLOUDFLARE_APP_ID!,
-            config.CLOUDFLARE_API_TOKEN!,
-            customIdentifier,
-            fetcher,
-          );
-          if (cloudflare.length === 0) {
-            await meter.release(customIdentifier);
+          // Validate encryption configuration before reserving or calling the provider.
+          const key = await credentialKey(config.XMCL_TURN_CREDENTIAL_KEY);
+          const reservation = await meter.reserve(accountId, customIdentifier,
+            CREDENTIAL_TTL_SECONDS, turnSessionId);
+          if (!reservation) {
+            return c.json({ stuns: STUNS, uris: [], servers: [], ttl: 0 });
           }
-          return c.json({
-            stuns: STUNS,
-            uris: [],
-            servers: cloudflare,
-            ...(cloudflare.length ? { turnSessionId } : {}),
-          });
-        } catch (error) {
-          await meter.release(customIdentifier);
-          console.error({
-            event: "rtc.cloudflare_api_error",
-            errorName: error instanceof Error ? error.name : "UnknownError",
-          });
-          return c.json({ stuns: STUNS, uris: [], servers: [] });
+          const { issuance, fresh } = reservation;
+          const servers = fresh
+            ? await getCloudflareTurnServers(config.CLOUDFLARE_APP_ID!,
+              config.CLOUDFLARE_API_TOKEN!, customIdentifier, fetcher)
+            : await decryptCredentials(key, issuance);
+          // Empty, rejected, malformed and transport-error outcomes remain locked.
+          // The provider may have issued credentials even when its response was lost.
+          if (!servers.length) throw new Error("Unavailable TURN credentials");
+          if (fresh) {
+            await meter.complete(customIdentifier, await encryptCredentials(key, issuance, servers));
+          }
+          const ttl = remainingCredentialTtl(issuance);
+          if (ttl <= 0) throw new Error("Expired TURN credentials");
+          return c.json({ stuns: STUNS, uris: [], servers,
+            turnSessionId: issuance.turnSessionId, ttl, expiresAt: issuance.expiresAt });
+        } catch {
+          console.error({ event: "rtc.cloudflare_credentials_unavailable" });
+          return c.json({ stuns: STUNS, uris: [], servers: [], ttl: 0 }, 503);
         }
       }
 

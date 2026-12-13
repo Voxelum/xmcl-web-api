@@ -86,6 +86,8 @@ export type RoomAdmissionFailureCode =
   | "room_not_found"
   | "room_full"
   | "room_closed"
+  | "master_unavailable"
+  | "room_conflict"
   | "unknown";
 
 export interface RoomAdmissionTelemetry {

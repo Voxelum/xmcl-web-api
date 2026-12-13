@@ -18,6 +18,7 @@ function app(
   status: "active" | "payment_due" | null,
   fetcher: typeof fetch = fetch,
   config: {
+    XMCL_TURN_CREDENTIAL_KEY?: string;
     RTC_SECRET?: string;
     TURNS?: string;
     CLOUDFLARE_APP_ID?: string;
@@ -32,11 +33,15 @@ function app(
     resolveTurnEntitlement: () => Promise.resolve(status === "active"),
     resolveTurnMeter: () =>
       Promise.resolve({
-        authorize: () => Promise.resolve(meterAuthorized),
-        release: () => Promise.resolve(),
+        reserve: (accountId, customIdentifier, ttlSeconds, turnSessionId) => Promise.resolve(meterAuthorized ? {
+          fresh: true,
+          issuance: { accountId, customIdentifier, turnSessionId, sourceKey: "test", observedEgressBytes: 0,
+            issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + ttlSeconds * 1000).toISOString() },
+        } : undefined),
+        complete: () => Promise.resolve(),
       }),
     fetch: fetcher,
-    resolveConfig: () => config,
+    resolveConfig: () => ({ XMCL_TURN_CREDENTIAL_KEY: btoa("k".repeat(32)), ...config }),
   });
 }
 

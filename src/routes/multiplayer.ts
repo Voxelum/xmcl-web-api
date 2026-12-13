@@ -381,6 +381,7 @@ export function createMultiplayerRoutes(
         secret,
       });
     } catch (error) {
+      const message = error instanceof HTTPException ? error.message : "";
       await recordAdmission(
         c,
         "master",
@@ -389,6 +390,9 @@ export function createMultiplayerRoutes(
           ? "room_not_found"
           : error instanceof HTTPException && error.status === 410
           ? "room_closed"
+          : error instanceof HTTPException && error.status === 409 &&
+              message === "Room conflict"
+          ? "room_conflict"
           : "unknown",
       );
       throw error;
@@ -462,6 +466,12 @@ export function createMultiplayerRoutes(
           : error instanceof HTTPException && error.status === 409 &&
               message === "Room full"
           ? "room_full"
+          : error instanceof HTTPException && error.status === 409 &&
+              message === "Master unavailable"
+          ? "master_unavailable"
+          : error instanceof HTTPException && error.status === 409 &&
+              message === "Room conflict"
+          ? "room_conflict"
           : "unknown",
       );
       throw error;

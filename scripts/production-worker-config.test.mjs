@@ -227,3 +227,10 @@ test("repo wrangler configs keep staging strictly isolated from production", () 
     /production xmcl-translation queue/,
   );
 });
+
+test("signaling requires the persistent TURN credential encryption binding", () => {
+  assert.throws(() => validateWorkerBindingNames(
+    REQUIRED_SIGNALING_BINDINGS.filter((name) => name !== "XMCL_TURN_CREDENTIAL_KEY").map((name) => ({ name })),
+    "signaling",
+  ), /XMCL_TURN_CREDENTIAL_KEY/);
+});

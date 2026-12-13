@@ -221,6 +221,10 @@ export interface AiCashReservation {
 }
 
 export interface TurnCredentialIssuance {
+  credentialState?: "pending" | "ready";
+  /** Conservative provider expiry bound, including generation response latency. */
+  exclusionExpiresAt?: string;
+  encryptedCredentials?: { iv: string; ciphertext: string };
   customIdentifier: string;
   /** Opaque XMCL issuance correlation ID. Legacy issuance records omit it. */
   turnSessionId?: string;

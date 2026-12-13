@@ -207,6 +207,20 @@ jobs:
       - name: Install application dependencies
         run: npm ci
 
+      - name: Type-check Workers
+        run: npm run typecheck:workers
+
+      - name: Test production Worker configuration
+        run: node --test scripts/production-worker-config.test.mjs
+
+      - name: Setup Deno for TURN regression tests
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Test TURN credential lifecycle
+        run: deno test --frozen --allow-env --allow-read src/turnMetering.test.ts src/turnCredentials.test.ts src/routes/rtc.test.ts src/routes/rtc.credentials.test.ts
+
       - name: Require Cloudflare deployment credentials
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ]; then

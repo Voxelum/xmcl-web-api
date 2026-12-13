@@ -12,6 +12,8 @@ import { env } from "hono/adapter";
 export interface AppConfig {
   GITHUB_PAT?: string;
   RTC_SECRET?: string;
+  /** 64-hex-character (or base64 32-byte) AES-GCM key; retain while issued credentials exist. */
+  XMCL_TURN_CREDENTIAL_KEY?: string;
   CLOUDFLARE_API_TOKEN?: string;
   CLOUDFLARE_APP_ID?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
