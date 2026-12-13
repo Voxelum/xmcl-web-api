@@ -25,12 +25,26 @@ export class TurnCredentialMeter {
     private readonly now: () => Date = () => new Date(),
   ) {}
 
+  async reserve(
+    accountId: string,
+    customIdentifier: string,
+    ttlSeconds: number,
+    turnSessionId: string = crypto.randomUUID(),
+  ): Promise<{ issuance: TurnCredentialIssuance; fresh: boolean } | undefined> {
+    return await this.allocate(accountId, customIdentifier, ttlSeconds, turnSessionId, true);
+  }
+
   async authorize(
     accountId: string,
     customIdentifier: string,
     ttlSeconds: number,
-    turnSessionId = crypto.randomUUID(),
+    turnSessionId: string = crypto.randomUUID(),
   ): Promise<boolean> {
+    return !!(await this.allocate(accountId, customIdentifier, ttlSeconds, turnSessionId, false));
+  }
+
+  private async allocate(accountId: string, customIdentifier: string, ttlSeconds: number,
+    turnSessionId: string, reuse: boolean) {
     const now = this.now();
     return await this.store.transaction((state) => {
       const subscription = [
@@ -41,13 +55,7 @@ export class TurnCredentialMeter {
         Date.parse(value.currentPeriodStartedAt) <= now.getTime() &&
         Date.parse(value.currentPeriodEndsAt) > now.getTime()
       );
-      if (!subscription) return false;
-      const hasActiveCredential = [...state.turnCredentialIssuances.values()]
-        .some((issuance) =>
-          issuance.accountId === accountId &&
-          Date.parse(issuance.expiresAt) > now.getTime()
-        );
-      if (hasActiveCredential) return false;
+      if (!subscription) return undefined;
       const source = {
         source: "plus" as const,
         referenceId: subscription.subscriptionId,
@@ -60,9 +68,25 @@ export class TurnCredentialMeter {
       if (
         (state.allowanceUsage.get(key)?.turnEgressBytes ?? 0) >=
           source.turnEgressBytes
-      ) return false;
+      ) return undefined;
+      const existing = [...state.turnCredentialIssuances.values()].filter((issuance) =>
+        issuance.accountId === accountId &&
+        (issuance.credentialState !== "ready" || Date.parse(issuance.exclusionExpiresAt ?? issuance.expiresAt) > now.getTime())
+      );
+      // Legacy and pending records have unknown provider outcomes: never auto-unlock.
+      if (existing.length) {
+        const issuance = existing[0];
+        if (!reuse) return undefined;
+        if (existing.length !== 1 || issuance.credentialState !== "ready" ||
+          !issuance.encryptedCredentials || !issuance.turnSessionId ||
+          Date.parse(issuance.expiresAt) <= now.getTime()) {
+          throw new Error("TURN issuance outcome unavailable");
+        }
+        return { issuance, fresh: false };
+      }
       state.turnCredentialIssuances.set(customIdentifier, {
         customIdentifier,
+        credentialState: "pending",
         turnSessionId,
         accountId,
         sourceKey: key,
@@ -71,13 +95,18 @@ export class TurnCredentialMeter {
         observedEgressBytes: 0,
       });
       state.turnMeteringEnabled = true;
-      return true;
+      return { issuance: state.turnCredentialIssuances.get(customIdentifier)!, fresh: true };
     });
   }
 
-  async release(customIdentifier: string): Promise<void> {
+  async complete(identifier: string, encryptedCredentials: NonNullable<TurnCredentialIssuance["encryptedCredentials"]>): Promise<void> {
     await this.store.transaction((state) => {
-      state.turnCredentialIssuances.delete(customIdentifier);
+      const issuance = state.turnCredentialIssuances.get(identifier);
+      if (!issuance || issuance.credentialState !== "pending") throw new Error("Invalid TURN reservation");
+      const ttlMs = Date.parse(issuance.expiresAt) - Date.parse(issuance.issuedAt);
+      issuance.exclusionExpiresAt = new Date(this.now().getTime() + ttlMs).toISOString();
+      issuance.encryptedCredentials = encryptedCredentials;
+      issuance.credentialState = "ready";
     });
   }
 
@@ -86,7 +115,7 @@ export class TurnCredentialMeter {
     return await this.store.read((state) =>
       [...state.turnCredentialIssuances.values()].filter((issuance) =>
         Date.parse(issuance.issuedAt) < cutoff &&
-        Date.parse(issuance.expiresAt) + FINALIZATION_WINDOW_MS > at.getTime()
+        Date.parse(issuance.exclusionExpiresAt ?? issuance.expiresAt) + FINALIZATION_WINDOW_MS > at.getTime()
       )
     );
   }
@@ -123,7 +152,8 @@ export class TurnCredentialMeter {
     await this.store.transaction((state) => {
       for (const [identifier, issuance] of state.turnCredentialIssuances) {
         if (
-          Date.parse(issuance.expiresAt) + FINALIZATION_WINDOW_MS <=
+          issuance.credentialState === "ready" &&
+          Date.parse(issuance.exclusionExpiresAt ?? issuance.expiresAt) + FINALIZATION_WINDOW_MS <=
             at.getTime()
         ) {
           state.turnCredentialIssuances.delete(identifier);
@@ -140,7 +170,8 @@ async function queryCredentialEgress(
   fetcher: typeof fetch,
 ): Promise<number> {
   const end = new Date(
-    Math.min(at.getTime() - ANALYTICS_DELAY_MS, Date.parse(issuance.expiresAt)),
+    Math.min(at.getTime() - ANALYTICS_DELAY_MS,
+      Date.parse(issuance.exclusionExpiresAt ?? issuance.expiresAt)),
   );
   const query = `query TurnUsage($accountId: String!, $start: Time!, $end: Time!, $identifier: String!) {
     viewer {

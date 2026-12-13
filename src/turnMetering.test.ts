@@ -93,6 +93,6 @@ Deno.test("TURN credentials allow only one active issuance per account", async (
     "3d3c4b29-a806-49b3-b92f-b4ec1e2e6e52",
   );
   assert.equal(await meter.authorize("account", "credential_2", 300), false);
-  await meter.release("credential_1");
-  assert.equal(await meter.authorize("account", "credential_2", 300), true);
+  await meter.pruneFinalized(new Date("2030-01-01"));
+  assert.equal(await meter.authorize("account", "credential_2", 300), false);
 });
