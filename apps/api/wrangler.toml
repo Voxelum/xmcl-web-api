@@ -14,6 +14,20 @@ __dirname = "\"/bundle\""
 
 [vars]
 XMCL_DEPLOYMENT_ENVIRONMENT = "production"
+MOT_V1_ENABLED = "true"
+MOT_V1_COMPUTE_PROVIDER = "azure-aci"
+MOT_V1_AZURE_SUBSCRIPTION_ID = "d3076e5f-e198-4e44-a689-837848a5f2be"
+MOT_V1_AZURE_TENANT_ID = "36dbc918-83b9-40b0-965a-748b5ef78644"
+MOT_V1_AZURE_RESOURCE_GROUP = "xmcl-together-aci-prod"
+MOT_V1_AZURE_CLIENT_ID = "75345ab6-3568-458c-9c46-1ac129b04a4b"
+MOT_V1_AZURE_CONTAINER_IMAGE = "ghcr.io/voxelum/xmcl-dedicated-agent:latest"
+MOT_V1_AZURE_BLOB_REGIONS_JSON = '{"cn-taiwan-2":{"accountName":"xmclcampprodtw","endpoint":"https://xmclcampprodtw.blob.core.windows.net","container":"camp-prod"},"sgp-singapore-1":{"accountName":"xmclcampprodsg","endpoint":"https://xmclcampprodsg.blob.core.windows.net","container":"camp-prod"},"ger-frankfurt-1":{"accountName":"xmclcampprodde","endpoint":"https://xmclcampprodde.blob.core.windows.net","container":"camp-prod"},"us-siliconvalley-2":{"accountName":"xmclcampprodus","endpoint":"https://xmclcampprodus.blob.core.windows.net","container":"camp-prod"},"br-saopaulo-1":{"accountName":"xmclcampprodbr","endpoint":"https://xmclcampprodbr.blob.core.windows.net","container":"camp-prod"}}'
+MOT_V1_BLOB_PREFIX = "mot-v1-prod"
+MOT_V1_SERVER_JAR_URL = "https://piston-data.mojang.com/v1/objects/84194a2f286ef7c14ed7ce0090dba59902951553/server.jar"
+MOT_V1_SERVER_JAR_SHA256 = "3af73a9dc5a102e38147946360dd27d4d70bae7055bf91cf2151cd5d121b79e0"
+MOT_V1_CONTROL_PLANE_URL = "https://api.xmcl.app"
+MOT_V1_DNS_BASE_DOMAIN = "play.xmcl.app"
+CLOUDFLARE_DNS_ZONE_ID = "9706bb4f2a472d77a58e01b4b684ecf8"
 
 [observability]
 enabled = true
