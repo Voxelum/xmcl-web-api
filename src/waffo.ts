@@ -922,6 +922,17 @@ export class WaffoService {
               orderId,
               amount,
               productKind: order.productKind,
+              ...(intent?.kind === "wallet_top_up" ? {
+                buyerIdentity: order.accountId,
+                metadata: { xmclIntentKind: intent.kind },
+              } : {}),
+              ...(intent?.kind === "dedicated_starter_pack" ? {
+                buyerIdentity: order.accountId,
+                metadata: { xmclIntentKind: intent.kind, xmclOfferId: intent.offerId },
+              } : {}),
+              ...(intent?.kind === "dedicated_service_funding" ? {
+                metadata: { xmclIntentKind: intent.kind, xmclServiceId: intent.serviceId },
+              } : {}),
               ...(intent?.kind === "plus_subscription" ||
                   intent?.kind === "plus_pass"
                 ? {
