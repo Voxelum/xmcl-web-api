@@ -218,3 +218,29 @@ Deno.test("scheduled Waffo recovery applies its bound in stable stale-at and ord
     2,
   );
 });
+
+Deno.test("Home recovery preserves checkout product and buyer metadata", async () => {
+  for (const mode of ["subscription", "pass"] as const) {
+    const f = fixture();
+    const calls: unknown[] = [];
+    const create = f.provider.createCheckout.bind(f.provider);
+    f.provider.createCheckout = (input) => {
+      calls.push(input);
+      return create(input);
+    };
+    f.provider.fail = true;
+    await assert.rejects(() =>
+      f.waffo.createTogetherHomeCheckout({
+        accountId: "account_1",
+        idempotencyKey: mode,
+        mode,
+        months: 3,
+      })
+    );
+    f.provider.fail = false;
+    f.advance(1001);
+    await f.waffo.reconcilePendingOrders(new Date("2026-07-24T00:00:01.001Z"));
+    assert.equal(calls.length, 2);
+    assert.equal(JSON.stringify(calls[1]), JSON.stringify(calls[0]));
+  }
+});

@@ -914,8 +914,31 @@ export class WaffoService {
         .reconcilePendingProviderOrder(
           candidate.orderId,
           "waffo",
-          (orderId, amount) =>
-            this.provider.createCheckout({ orderId, amount }),
+          async (orderId, amount) => {
+            const order = await this.billing.getOrderInternal(orderId);
+            if (!order) throw new AccountError(404, "order_not_found");
+            const intent = order.intent;
+            return this.provider.createCheckout({
+              orderId,
+              amount,
+              productKind: order.productKind,
+              ...(intent?.kind === "plus_subscription" ||
+                  intent?.kind === "plus_pass"
+                ? {
+                  buyerIdentity: order.accountId,
+                  metadata: intent.kind === "plus_subscription"
+                    ? {
+                      xmclIntentKind: intent.kind,
+                      xmclAccountId: order.accountId,
+                    }
+                    : {
+                      xmclIntentKind: intent.kind,
+                      xmclMonths: String(intent.months),
+                    },
+                }
+                : {}),
+            });
+          },
         );
       if (outcome.attempted) result.attempted.push(outcome.orderId);
       if (outcome.outcome === "finalized") {
