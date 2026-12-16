@@ -705,3 +705,21 @@ Deno.test("translation applies a per-client request limit", async () => {
   assert.equal(limited.status, 429);
   assert.equal(limited.headers.get("retry-after"), "1");
 });
+
+Deno.test("translation distinguishes resolver failure from missing configuration", async () => {
+  const app = createTranslationRoutes(() => {
+    throw new Error("internal detail");
+  }, "https://i18n.example", () => undefined);
+  const response = await withTranslationFetch(
+    () => new Response(null, { status: 404 }),
+    () =>
+      app.request("/translation?type=modrinth&id=resolver-failure", {
+        headers: { "accept-language": "ja" },
+      }),
+  );
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), {
+    error: "translation_store_unavailable",
+    message: "Translation storage could not be initialized",
+  });
+});
