@@ -1,3 +1,4 @@
+import { lodge } from "./lodgeEvents.ts";
 import { Buffer } from "node:buffer";
 import { AzureAciComputeProvider } from "./azureAci.ts";
 import type { DedicatedV1DnsProvider } from "./cloudflareDns.ts";
@@ -918,34 +919,48 @@ export class DedicatedV1Orchestrator {
     sizeBytes: number;
     expiresInSeconds?: number;
   }) {
-    const { service } = await this.service.getService(
-      input.accountId,
-      input.serviceId,
-    );
-    const blobRegion = this.resolveConfiguredBlobRegion(
-      service.offer.regionCode,
-    );
-    const prepared = await this.service.prepareServiceWorldUpload({
-      accountId: input.accountId,
-      serviceId: input.serviceId,
-      sha256: input.sha256,
-      sizeBytes: input.sizeBytes,
-      blobPrefix: this.blobPrefix(),
-      ...(blobRegion ? { blobRegion } : {}),
-    });
-    const ttl = input.expiresInSeconds ?? 900;
-    const signer = await this.getBlobSigner(prepared.blobRegion);
-    const signed = await signer.presign(prepared.blobKey, "PUT", ttl);
-    const expiresAt = new Date(this.now().getTime() + ttl * 1000).toISOString();
-    return {
-      uploadId: prepared.uploadId,
-      uploadUrl: signed.url,
-      headers: {
-        "x-ms-blob-type": "BlockBlob",
-        ...(signed.headers ?? {}),
-      },
-      expiresAt,
-    };
+    let signing = false;
+    try {
+      const { service } = await this.service.getService(
+        input.accountId,
+        input.serviceId,
+      );
+      const blobRegion = this.resolveConfiguredBlobRegion(
+        service.offer.regionCode,
+      );
+      const prepared = await this.service.prepareServiceWorldUpload({
+        accountId: input.accountId,
+        serviceId: input.serviceId,
+        sha256: input.sha256,
+        sizeBytes: input.sizeBytes,
+        blobPrefix: this.blobPrefix(),
+        ...(blobRegion ? { blobRegion } : {}),
+      });
+      const ttl = input.expiresInSeconds ?? 900;
+      signing = true;
+      const signer = await this.getBlobSigner(prepared.blobRegion);
+      const signed = await signer.presign(prepared.blobKey, "PUT", ttl);
+      const expiresAt = new Date(this.now().getTime() + ttl * 1000)
+        .toISOString();
+      return {
+        uploadId: prepared.uploadId,
+        uploadUrl: signed.url,
+        headers: {
+          "x-ms-blob-type": "BlockBlob",
+          ...(signed.headers ?? {}),
+        },
+        expiresAt,
+      };
+    } catch (error) {
+      lodge("world_prepare_failed", {
+        reason: signing
+          ? "signing"
+          : error instanceof AccountError
+          ? error.code
+          : "other",
+      });
+      throw error;
+    }
   }
 
   /**
@@ -1173,19 +1188,32 @@ export class DedicatedV1Orchestrator {
     sha256: string;
     sizeBytes: number;
   }) {
-    const prepared = await this.service.prepareAgentSnapshot({
-      ...input,
-      blobPrefix: this.blobPrefix(),
-      resolveBlobRegion: (regionCode) =>
-        this.resolveConfiguredBlobRegion(regionCode),
-    });
-    const signer = await this.getBlobSigner(prepared.blobRegion);
-    const signed = await signer.presign(prepared.blobKey, "PUT", 900);
-    return {
-      revisionId: prepared.revisionId,
-      uploadUrl: signed.url,
-      headers: signed.headers ?? {},
-    };
+    let signing = false;
+    try {
+      const prepared = await this.service.prepareAgentSnapshot({
+        ...input,
+        blobPrefix: this.blobPrefix(),
+        resolveBlobRegion: (regionCode) =>
+          this.resolveConfiguredBlobRegion(regionCode),
+      });
+      signing = true;
+      const signer = await this.getBlobSigner(prepared.blobRegion);
+      const signed = await signer.presign(prepared.blobKey, "PUT", 900);
+      return {
+        revisionId: prepared.revisionId,
+        uploadUrl: signed.url,
+        headers: signed.headers ?? {},
+      };
+    } catch (error) {
+      lodge("snapshot_prepare_failed", {
+        reason: signing
+          ? "signing"
+          : error instanceof AccountError
+          ? error.code
+          : "other",
+      });
+      throw error;
+    }
   }
 
   async commitAgentSnapshot(input: {

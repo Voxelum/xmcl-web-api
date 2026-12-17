@@ -1,3 +1,4 @@
+import { lodge } from "./lodgeEvents.ts";
 import {
   type CashierLanguage,
   type PaymentMethod,
@@ -388,6 +389,7 @@ export class WaffoSdkProvider
   private async postSignedAction<T>(
     path: string,
     params: Record<string, unknown>,
+    rejected?: () => void,
   ): Promise<T> {
     const body = JSON.stringify(params);
     const timestamp = Math.floor(Date.now() / 1000).toString();
@@ -420,10 +422,12 @@ export class WaffoSdkProvider
         body,
       },
     );
+    if (response.status >= 400 && response.status < 500) rejected?.();
     const envelope = await response.json() as {
       data?: T;
       errors?: unknown[];
     };
+    if (envelope.errors?.length) rejected?.();
     if (!response.ok || envelope.errors?.length || !envelope.data) {
       throw new AccountError(503, "waffo_provider_unavailable");
     }
@@ -431,6 +435,11 @@ export class WaffoSdkProvider
   }
 
   async createCheckout(input: WaffoCheckoutInput) {
+    let rejected = false;
+    const context = {
+      order: input.orderId,
+      kind: input.metadata?.xmclIntentKind,
+    };
     try {
       const productId = input.productKind === "subscription"
         ? await this.resolvePlusSubscriptionProductId()
@@ -463,7 +472,9 @@ export class WaffoSdkProvider
       const sessionPromise = this.postSignedAction<{
         sessionId?: unknown;
         checkoutUrl?: unknown;
-      }>("/v1/actions/checkout/create-session", params);
+      }>("/v1/actions/checkout/create-session", params, () => {
+        rejected = true;
+      });
 
       const tokenPromise = input.buyerIdentity
         ? this.postSignedAction<{ token?: unknown }>(
@@ -487,6 +498,7 @@ export class WaffoSdkProvider
       ) {
         throw new AccountError(503, "waffo_provider_unavailable");
       }
+      lodge("checkout", context);
       const approvalUrl = sessionToken
         ? `${sessionData.checkoutUrl}#token=${encodeURIComponent(sessionToken)}`
         : sessionData.checkoutUrl;
@@ -495,6 +507,7 @@ export class WaffoSdkProvider
         approvalUrl,
       };
     } catch (error) {
+      lodge(rejected ? "checkout_rejected" : "checkout_error", context);
       if (
         error instanceof WaffoPancakeError || error instanceof TypeError ||
         error instanceof SyntaxError
@@ -974,6 +987,7 @@ export class WaffoService {
         signature: headers["x-waffo-signature"],
       });
     } catch {
+      lodge("webhook_rejected", { reason: "signature" });
       throw new AccountError(
         401,
         "invalid_webhook_signature",
@@ -984,6 +998,7 @@ export class WaffoService {
       !event.id || event.storeId !== this.expected.storeId ||
       event.mode !== this.expected.environment
     ) {
+      lodge("webhook_rejected", { reason: "envelope" });
       throw new AccountError(422, "invalid_webhook_payload");
     }
     if (event.eventType === WebhookEventType.RefundSucceeded) {
@@ -1058,6 +1073,12 @@ export class WaffoService {
           localOrder.orderId,
           activated.subscription.subscriptionId,
         );
+        if (!activated.duplicate) {
+          lodge("entitled", {
+            order: localOrder.orderId,
+            kind: "plus_subscription",
+          });
+        }
       }
       return { accepted: true, duplicate: activated.duplicate };
     }
@@ -1136,6 +1157,7 @@ export class WaffoService {
       !event.data?.orderMerchantExternalId ||
       event.data.paymentStatus !== "succeeded"
     ) {
+      lodge("webhook_rejected", { reason: "payment_status" });
       throw new AccountError(422, "invalid_webhook_payload");
     }
 
@@ -1147,6 +1169,18 @@ export class WaffoService {
     const paidTotal = paymentAmount(event.data.currency, event.data.amount);
     const localOrder = await this.billing.getOrderInternal(orderId);
 
+    const context = {
+      order: orderId,
+      kind: localOrder?.intent?.kind ?? "wallet_top_up",
+    };
+    if (
+      localOrder?.provider === "waffo" &&
+      paidCash.currency === localOrder.amount.currency &&
+      paidCash.amountMinor === localOrder.amount.amountMinor &&
+      paidTotal.currency === paidCash.currency &&
+      paidTotal.amountMinor >= paidCash.amountMinor
+    ) lodge("paid", context);
+    else lodge("webhook_rejected", { reason: "order_or_amount" });
     if (localOrder?.intent?.kind === "dedicated_service_funding") {
       const poolResult = await this.billing.recordWaffoPoolCredit(
         orderId,
@@ -1155,6 +1189,9 @@ export class WaffoService {
         paidCash,
         paidTotal,
       );
+      if (!poolResult.duplicate) {
+        lodge("credited", { ...context, service: poolResult.serviceId });
+      }
       if (!poolResult.duplicate && poolResult.accountId) {
         if (this.expected.dedicated && poolResult.serviceId) {
           await this.expected.dedicated.recoverGraceOrPastDue(
@@ -1182,6 +1219,7 @@ export class WaffoService {
       paidTotal,
     );
 
+    if (!result.duplicate) lodge("credited", context);
     if (!result.duplicate && result.accountId && localOrder?.intent) {
       if (localOrder.intent.kind === "plus_pass" && this.expected.plus) {
         try {
@@ -1191,7 +1229,9 @@ export class WaffoService {
             months: localOrder.intent.months,
             at: now,
           });
+          lodge("entitled", context);
         } catch (error) {
+          lodge("entitlement_failed", context);
           await this.billing.setOrderFulfillment(orderId, {
             status: "failed",
             fulfilledAt: now.toISOString(),
@@ -1226,6 +1266,9 @@ export class WaffoService {
               errorCode: fulfilled.errorCode,
             },
         );
+        if (fulfilled.status === "fulfilled") {
+          lodge("entitled", { ...context, service: fulfilled.serviceId });
+        } else lodge("entitlement_failed", context);
       }
     }
 
