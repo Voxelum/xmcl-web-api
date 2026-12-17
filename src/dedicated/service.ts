@@ -2342,6 +2342,7 @@ export class DedicatedRentalV1Service {
 
   async prepareAgentSnapshot(input: {
     agentToken: string;
+    onResolvedService?: (id: string) => void;
     sha256: string;
     sizeBytes: number;
     blobPrefix: string;
@@ -2363,6 +2364,7 @@ export class DedicatedRentalV1Service {
     }
     return await this.store.transaction((state) => {
       const alloc = this.findAllocationByAgentToken(state, input.agentToken);
+      input.onResolvedService?.(alloc.serviceId);
       const maxStorageBytes = alloc.offer.maxStorageGiB * 1024 * 1024 * 1024;
       if (input.sizeBytes > maxStorageBytes) {
         throw new AccountError(422, "storage_quota_exceeded");

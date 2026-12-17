@@ -1,3 +1,4 @@
+import { AccountError } from "./account.ts";
 import assert from "node:assert/strict";
 import { MemoryBillingStore } from "./ledger.ts";
 import { DedicatedRentalV1Service } from "./dedicatedRentalV1.ts";
@@ -196,55 +197,82 @@ Deno.test("DedicatedV1Orchestrator: lean bundle upload + modpack config -> deliv
   );
 
   const bundleSha = "c".repeat(64);
-  const grant = await orch.prepareLeanBundleUpload({
-    accountId: "acct_1",
-    serviceId: created.serviceId,
-    sha256: bundleSha,
-    sizeBytes: 4096,
-  });
-  const pending = await service.getPendingBundleUpload("acct_1", created.serviceId);
-  uploadedBlobs.set(pending!.blobKey, { sha256: bundleSha, sizeBytes: 4096 });
+  const logs: string[] = [];
+  const original = console.info;
+  const missing = new AccountError(503, "azure_blob_region_key_not_configured:private-region");
+  const failing = new DedicatedV1Orchestrator(
+    service,
+    { MOT_V1_ENABLED: "true", MOT_V1_BLOB_PREFIX: "mot-test" },
+    { blob: { ...mockBlob, presign: () => Promise.reject(missing) } },
+  );
+  console.info = (line) => logs.push(line);
+  try {
+    await assert.rejects(failing.prepareLeanBundleUpload({
+      accountId: "acct_1", serviceId: created.serviceId, sha256: bundleSha, sizeBytes: 4096,
+    }), (error) => error === missing);
+    const grant = await orch.prepareLeanBundleUpload({
+      accountId: "acct_1",
+      serviceId: created.serviceId,
+      sha256: bundleSha,
+      sizeBytes: 4096,
+    });
+    const pending = await service.getPendingBundleUpload("acct_1", created.serviceId);
+    uploadedBlobs.set(pending!.blobKey, { sha256: bundleSha, sizeBytes: 4096 });
 
-  const updated = await orch.configureServiceModpack({
-    accountId: "acct_1",
-    serviceId: created.serviceId,
-    minecraftVersion: "1.20.1",
-    loaderKind: "fabric",
-    loaderVersion: "0.16.10",
-    bundleId: grant.bundleId,
-    remoteMods: [{
-      provider: "modrinth",
-      projectId: "P7dR8mSH",
-      fileId: "yrEIcolH",
-      path: "mods/fabric-api.jar",
-    }],
-    motd: "Fabric 1.20.1 SMP",
-    onlineMode: false,
-  });
-  assert.equal(updated.modpack?.loader.kind, "fabric");
-  assert.equal(updated.modpack?.remoteMods.length, 1);
-  assert.equal(updated.modpack?.bundleSha256, bundleSha);
+    const updated = await orch.configureServiceModpack({
+      accountId: "acct_1",
+      serviceId: created.serviceId,
+      minecraftVersion: "1.20.1",
+      loaderKind: "fabric",
+      loaderVersion: "0.16.10",
+      bundleId: grant.bundleId,
+      remoteMods: [{
+        provider: "modrinth",
+        projectId: "P7dR8mSH",
+        fileId: "yrEIcolH",
+        path: "mods/fabric-api.jar",
+      }],
+      motd: "Fabric 1.20.1 SMP",
+      onlineMode: false,
+    });
+    assert.equal(updated.modpack?.loader.kind, "fabric");
+    assert.equal(updated.modpack?.remoteMods.length, 1);
+    assert.equal(updated.modpack?.bundleSha256, bundleSha);
 
-  const alloc = await service.startService({
-    accountId: "acct_1",
-    serviceId: created.serviceId,
-    idempotencyKey: "start-1",
-  });
-  await service.recordCreateReceipt({
-    allocationId: alloc.allocationId,
-    instanceId: "ecs-fabric-1",
-  });
-  const internal = await service.getAllocationInternal(alloc.allocationId);
+    const alloc = await service.startService({
+      accountId: "acct_1",
+      serviceId: created.serviceId,
+      idempotencyKey: "start-1",
+    });
+    await service.recordCreateReceipt({
+      allocationId: alloc.allocationId,
+      instanceId: "ecs-fabric-1",
+    });
+    const internal = await service.getAllocationInternal(alloc.allocationId);
 
-  const enrollPayload = await orch.enrollAgent({
-    allocationId: alloc.allocationId,
-    instanceId: "ecs-fabric-1",
-    enrollmentToken: internal!.enrollmentToken!,
-  });
-  assert.equal(enrollPayload.modpack?.loader.kind, "fabric");
-  assert.equal(enrollPayload.modpack?.bundleUrl, `https://blob.example/GET/${pending!.blobKey}`);
-  assert.equal(enrollPayload.modpack?.remoteMods[0].url, "https://cdn.modrinth.com/data/P7dR8mSH/versions/yrEIcolH/fabric-api.jar");
-  assert.equal(enrollPayload.modpack?.motd, "Fabric 1.20.1 SMP");
+    const enrollPayload = await orch.enrollAgent({
+      allocationId: alloc.allocationId,
+      instanceId: "ecs-fabric-1",
+      enrollmentToken: internal!.enrollmentToken!,
+    });
+    assert.equal(enrollPayload.modpack?.loader.kind, "fabric");
+    assert.equal(enrollPayload.modpack?.bundleUrl, `https://blob.example/GET/${pending!.blobKey}`);
+    assert.equal(enrollPayload.modpack?.remoteMods[0].url, "https://cdn.modrinth.com/data/P7dR8mSH/versions/yrEIcolH/fabric-api.jar");
+    assert.equal(enrollPayload.modpack?.motd, "Fabric 1.20.1 SMP");
+
+  } finally {
+    console.info = original;
+  }
+  assert.equal(logs.length, 2);
+  const [failure, commit] = logs.map((line) => JSON.parse(line));
+  assert.equal(failure.event, "bundle_prepare_failed");
+  assert.equal(failure.reason, "azure_blob_region_key_not_configured");
+  assert.match(failure.service, /^[0-9a-f]{32}$/);
+  assert.equal(commit.event, "bundle_committed");
+  assert.equal(commit.service, failure.service);
+  for (const raw of [created.serviceId, "private-region", "acct_1", "blob.example", bundleSha]) {
+    assert(!logs.join("").includes(raw));
+  }
 
   const app = createDedicatedRentalV1Routes(
     service,

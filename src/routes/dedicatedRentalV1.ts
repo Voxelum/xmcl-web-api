@@ -1,3 +1,4 @@
+import { lodge } from "../lodgeEvents.ts";
 import { type Context, Hono } from "hono";
 import { AccountError } from "../account.ts";
 import { handleAccountError, jsonBody } from "../accountHttp.ts";
@@ -480,6 +481,7 @@ export function createDedicatedRentalV1Routes(
         typeof body.sha256 !== "string" ||
         typeof body.sizeBytes !== "number"
       ) {
+        lodge("bundle_prepare_failed", { reason: "invalid_bundle_metadata" });
         throw new AccountError(422, "invalid_bundle_metadata");
       }
       const svc = await serviceFor(c, injected);

@@ -919,12 +919,14 @@ export class DedicatedV1Orchestrator {
     sizeBytes: number;
     expiresInSeconds?: number;
   }) {
+    let serviceId: string | undefined;
     let signing = false;
     try {
       const { service } = await this.service.getService(
         input.accountId,
         input.serviceId,
       );
+      serviceId = service.serviceId;
       const blobRegion = this.resolveConfiguredBlobRegion(
         service.offer.regionCode,
       );
@@ -953,11 +955,8 @@ export class DedicatedV1Orchestrator {
       };
     } catch (error) {
       lodge("world_prepare_failed", {
-        reason: signing
-          ? "signing"
-          : error instanceof AccountError
-          ? error.code
-          : "other",
+        service: serviceId,
+        reason: prepareReason(error, signing),
       });
       throw error;
     }
@@ -1044,25 +1043,34 @@ export class DedicatedV1Orchestrator {
     sha256: string;
     sizeBytes: number;
   }) {
-    const { service } = await this.service.getService(
-      input.accountId,
-      input.serviceId,
-    );
-    const blobRegion = this.resolveConfiguredBlobRegion(
-      service.offer.regionCode,
-    );
-    const prepared = await this.service.prepareServiceBundleUpload({
-      ...input,
-      blobPrefix: this.blobPrefix(),
-      ...(blobRegion ? { blobRegion } : {}),
-    });
-    const signer = await this.getBlobSigner(prepared.blobRegion);
-    const signed = await signer.presign(prepared.blobKey, "PUT", 900);
-    return {
-      bundleId: prepared.bundleId,
-      uploadUrl: signed.url,
-      headers: signed.headers ?? {},
-    };
+    let serviceId: string | undefined;
+    let signing = false;
+    try {
+      const { service } = await this.service.getService(
+        input.accountId,
+        input.serviceId,
+      );
+      serviceId = service.serviceId;
+      const blobRegion = this.resolveConfiguredBlobRegion(
+        service.offer.regionCode,
+      );
+      const prepared = await this.service.prepareServiceBundleUpload({
+        ...input,
+        blobPrefix: this.blobPrefix(),
+        ...(blobRegion ? { blobRegion } : {}),
+      });
+      signing = true;
+      const signer = await this.getBlobSigner(prepared.blobRegion);
+      const signed = await signer.presign(prepared.blobKey, "PUT", 900);
+      return {
+        bundleId: prepared.bundleId,
+        uploadUrl: signed.url,
+        headers: signed.headers ?? {},
+      };
+    } catch (error) {
+      lodge("bundle_prepare_failed", { service: serviceId, reason: prepareReason(error, signing) });
+      throw error;
+    }
   }
 
   /**
@@ -1175,12 +1183,16 @@ export class DedicatedV1Orchestrator {
       updatedAt: this.now().toISOString(),
     };
 
-    return await this.service.setServiceModpack({
+    const result = await this.service.setServiceModpack({
       accountId: input.accountId,
       serviceId: input.serviceId,
       modpack,
       consumeBundleId: input.bundleId,
     });
+    if (input.bundleId && bundleBlobKey && result.modpack?.bundleBlobKey === bundleBlobKey) {
+      lodge("bundle_committed", { service: result.serviceId, revision: input.bundleId });
+    }
+    return result;
   }
 
   async prepareAgentSnapshot(input: {
@@ -1188,10 +1200,12 @@ export class DedicatedV1Orchestrator {
     sha256: string;
     sizeBytes: number;
   }) {
+    let serviceId: string | undefined;
     let signing = false;
     try {
       const prepared = await this.service.prepareAgentSnapshot({
         ...input,
+        onResolvedService: (id) => { serviceId = id; },
         blobPrefix: this.blobPrefix(),
         resolveBlobRegion: (regionCode) =>
           this.resolveConfiguredBlobRegion(regionCode),
@@ -1206,11 +1220,8 @@ export class DedicatedV1Orchestrator {
       };
     } catch (error) {
       lodge("snapshot_prepare_failed", {
-        reason: signing
-          ? "signing"
-          : error instanceof AccountError
-          ? error.code
-          : "other",
+        service: serviceId,
+        reason: prepareReason(error, signing),
       });
       throw error;
     }
@@ -1256,4 +1267,12 @@ export function computeActualRuntimeSeconds(
     return 0;
   }
   return Math.floor((stopMs - startMs) / 1000);
+}
+
+function prepareReason(error: unknown, signing: boolean) {
+  if (error instanceof AccountError) {
+    const code = error.code.split(":", 1)[0];
+    if (!signing || code.startsWith("azure_blob_")) return code;
+  }
+  return signing ? "signing" : "other";
 }

@@ -7,6 +7,22 @@ const kinds = [
   "dedicated_service_funding",
 ];
 export const reasons = [
+  "invalid_offer_version",
+  "invalid_offer_id",
+  "dedicated_invalid_purchase",
+  "dedicated_offer_not_found",
+  "dedicated_region_unavailable",
+  "dedicated_invalid_service_name",
+  "invalid_subdomain",
+  "subdomain_reserved",
+  "subdomain_taken",
+  "invalid_starter_pack_top_up",
+  "idempotency_conflict",
+  "invalid_bundle_metadata",
+  "bundle_quota_exceeded",
+  "azure_blob_region_key_not_configured",
+  "azure_blob_region_invalid",
+  "azure_blob_not_configured",
   "signature",
   "envelope",
   "payment_status",
@@ -23,6 +39,9 @@ export const reasons = [
   "signing",
 ];
 export const events = [
+  "starter_rejected",
+  "bundle_prepare_failed",
+  "bundle_committed",
   "checkout",
   "checkout_rejected",
   "checkout_error",
@@ -57,7 +76,12 @@ export function lodge(
   try {
     if (!events.includes(event)) return;
     const { order, service, run, revision, kind, reason } = input;
-    const id = key(event, revision ?? run ?? order ?? service ?? randomUUID());
+    const id = key(
+      event,
+      event.endsWith("_prepare_failed")
+        ? randomUUID()
+        : revision ?? run ?? order ?? service ?? randomUUID(),
+    );
     console.info(JSON.stringify({
       schema: "lodge.v1",
       event,
