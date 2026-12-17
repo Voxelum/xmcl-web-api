@@ -5,6 +5,7 @@ import { resolveTranslationStore } from "../../src/translationStore.ts";
 import {
   createCloudflareApp,
   getCloudflareDb,
+  withScheduledDb,
 } from "../../src/cloudflare/runtime.ts";
 import {
   observeWorkerRequest,
@@ -123,52 +124,53 @@ export default {
             }
           }
           if (env.MONGO_CONNECION_STRING) {
-            const db = await getCloudflareDb(env);
-            const billingStore = new MongoBillingStore(db);
-            const plusResult = await new XmclPlusService(
-              billingStore,
-              { currency: env.BILLING_CURRENCY ?? "USD" },
-            ).renewDue(new Date(controller.scheduledTime));
-            console.log({
-              event: "xmcl_plus.renewal.completed",
-              ...plusResult,
-            });
-            if (env.MOT_V1_ENABLED === "true") {
-              try {
-                const { service: dedicatedService, orchestrator: dedicatedOrch } =
-                  createDedicatedRentalRuntime(billingStore, env, {
-                    currency: env.BILLING_CURRENCY ?? "USD",
-                  });
-                const renewalResult = await dedicatedService.renewDueServices(
-                  new Date(controller.scheduledTime),
-                );
-                for (const reclaimed of renewalResult.reclaimedPastDue) {
-                  if (reclaimed.hostname) {
-                    await dedicatedOrch.syncDnsDeleteForService(
-                      reclaimed.serviceId,
-                    );
+            await withScheduledDb(await getCloudflareDb(env, (work) => ctx.waitUntil(work)), async (db) => {
+              const billingStore = new MongoBillingStore(db);
+              const plusResult = await new XmclPlusService(
+                billingStore,
+                { currency: env.BILLING_CURRENCY ?? "USD" },
+              ).renewDue(new Date(controller.scheduledTime));
+              console.log({
+                event: "xmcl_plus.renewal.completed",
+                ...plusResult,
+              });
+              if (env.MOT_V1_ENABLED === "true") {
+                try {
+                  const { service: dedicatedService, orchestrator: dedicatedOrch } =
+                    createDedicatedRentalRuntime(billingStore, env, {
+                      currency: env.BILLING_CURRENCY ?? "USD",
+                    });
+                  const renewalResult = await dedicatedService.renewDueServices(
+                    new Date(controller.scheduledTime),
+                  );
+                  for (const reclaimed of renewalResult.reclaimedPastDue) {
+                    if (reclaimed.hostname) {
+                      await dedicatedOrch.syncDnsDeleteForService(
+                        reclaimed.serviceId,
+                      );
+                    }
                   }
+                  console.log({
+                    event: "dedicated_v1.monthly_renewal.completed",
+                    ...renewalResult,
+                  });
+                  const sweepResult = await runDedicatedV1ScheduledSweep(
+                    dedicatedService,
+                    dedicatedOrch,
+                    env,
+                  );
+                  console.log({
+                    event: "dedicated_v1.scheduled_sweep.completed",
+                    ...sweepResult,
+                  });
+                } catch (error) {
+                  console.error({
+                    event: "dedicated_v1.scheduled_sweep.failed",
+                    ...workerErrorFields(error),
+                  });
                 }
-                console.log({
-                  event: "dedicated_v1.monthly_renewal.completed",
-                  ...renewalResult,
-                });
-                const sweepResult = await runDedicatedV1ScheduledSweep(
-                  dedicatedService,
-                  dedicatedOrch,
-                  env,
-                );
-                console.log({
-                  event: "dedicated_v1.scheduled_sweep.completed",
-                  ...sweepResult,
-                });
-              } catch (error) {
-                console.error({
-                  event: "dedicated_v1.scheduled_sweep.failed",
-                  ...workerErrorFields(error),
-                });
               }
-            }
+            });
           }
         } catch (error) {
           console.error({

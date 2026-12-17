@@ -3,6 +3,7 @@ import { observeWorkerRequest } from "../../src/cloudflare/observability.ts";
 import {
   createCloudflareApp,
   getCloudflareDb,
+  withScheduledDb,
 } from "../../src/cloudflare/runtime.ts";
 import type {
   ExecutionContext,
@@ -67,16 +68,17 @@ export default {
         console.warn({ event: "turn.metering.not_configured" });
         return;
       }
-      const db = await getCloudflareDb(env);
-      const result = await runTurnMeteringSweep(
-        new TurnCredentialMeter(new MongoBillingStore(db)),
-        {
-          accountId: env.CLOUDFLARE_ACCOUNT_ID,
-          apiToken: env.CLOUDFLARE_ANALYTICS_API_TOKEN,
-        },
-        new Date(controller.scheduledTime),
-      );
-      console.log({ event: "turn.metering.completed", ...result });
+      await withScheduledDb(await getCloudflareDb(env, (work) => ctx.waitUntil(work)), async (db) => {
+        const result = await runTurnMeteringSweep(
+          new TurnCredentialMeter(new MongoBillingStore(db)),
+          {
+            accountId: env.CLOUDFLARE_ACCOUNT_ID,
+            apiToken: env.CLOUDFLARE_ANALYTICS_API_TOKEN,
+          },
+          new Date(controller.scheduledTime),
+        );
+        console.log({ event: "turn.metering.completed", ...result });
+      });
     })().catch((error) => {
       console.error({
         event: "turn.metering.failed",

@@ -100,13 +100,17 @@ export function createTranslationRoutes(
       }
 
       let store: TranslationStore | undefined;
+      let resolutionFailed = false;
       let dynamic: Awaited<ReturnType<TranslationStore["get"]>> = undefined;
       try {
         store = resolveStore(c);
         dynamic = store ? await store.get(key) : undefined;
       } catch (error) {
+        resolutionFailed = !store;
         console.error({
-          event: "translation.store.read_failed",
+          event: resolutionFailed
+            ? "translation.store.resolve_failed"
+            : "translation.store.read_failed",
           locale: key.locale,
           type: key.type,
           errorName: error instanceof Error ? error.name : "UnknownError",
@@ -146,15 +150,19 @@ export function createTranslationRoutes(
       }
 
       if (!store) {
-        console.error({
-          event: "translation.store.not_configured",
-          locale: key.locale,
-          type: key.type,
-        });
+        if (!resolutionFailed) {
+          console.error({
+            event: "translation.store.not_configured",
+            locale: key.locale,
+            type: key.type,
+          });
+        }
         return c.json(
           {
             error: "translation_store_unavailable",
-            message: "Translation storage is not configured",
+            message: resolutionFailed
+              ? "Translation storage could not be initialized"
+              : "Translation storage is not configured",
           },
           503,
         );
@@ -165,6 +173,8 @@ export function createTranslationRoutes(
       } catch (error) {
         console.error({
           event: "translation.access_record.failed",
+          phase: "miss",
+          backend: store instanceof D1TranslationStore ? "d1" : "other",
           locale: key.locale,
           type: key.type,
           errorName: error instanceof Error ? error.name : "UnknownError",
@@ -330,6 +340,8 @@ function deferAccess(
   const work = store.recordAccess(key).catch((error) => {
     console.error({
       event: "translation.access_record.failed",
+      phase: "deferred",
+      backend: store instanceof D1TranslationStore ? "d1" : "other",
       locale: key.locale,
       type: key.type,
       errorName: error instanceof Error ? error.name : "UnknownError",

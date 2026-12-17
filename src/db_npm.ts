@@ -10,12 +10,16 @@ import type { Db, DbFactory, MongoCollection } from "./db.ts";
 let dbPromise: Promise<Db> | undefined;
 const DB_CONNECT_TIMEOUT_MS = 10_000;
 
-function withConnectionTimeout<T>(operation: Promise<T>): Promise<T> {
+function withConnectionTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(
-      () => reject(new Error("Mongo connection timed out after 10000ms")),
-      DB_CONNECT_TIMEOUT_MS,
+      () =>
+        reject(new Error(`Mongo connection timed out after ${timeoutMs}ms`)),
+      timeoutMs,
     );
   });
   return Promise.race([operation, timeout]).finally(() => {
@@ -23,7 +27,28 @@ function withConnectionTimeout<T>(operation: Promise<T>): Promise<T> {
   });
 }
 
-async function connect(config: AppConfig): Promise<Db> {
+export async function connectClient(
+  client: { connect(): Promise<unknown>; close(): Promise<void> },
+  waitUntil?: (work: Promise<unknown>) => void,
+  timeoutMs = DB_CONNECT_TIMEOUT_MS,
+) {
+  const pending = client.connect();
+  try {
+    await withConnectionTimeout(pending, timeoutMs);
+  } catch (error) {
+    // The timeout race does not cancel a late successful handshake.
+    const cleanup = pending.catch(() => {}).then(() => client.close()).catch(
+      () => {},
+    );
+    waitUntil?.(cleanup);
+    throw error;
+  }
+}
+
+async function connect(
+  config: AppConfig,
+  waitUntil?: (work: Promise<unknown>) => void,
+): Promise<Db> {
   let clientUrl = config.MONGO_CONNECION_STRING;
   if (!clientUrl) {
     throw new Error("MONGO_CONNECION_STRING is not set");
@@ -41,6 +66,12 @@ async function connect(config: AppConfig): Promise<Db> {
       encodeURIComponent(pass)
     }@${rest}`;
   }
+  const configuredName = config.MONGODB_NAME?.trim();
+  if (config.XMCL_DEPLOYMENT_ENVIRONMENT && !configuredName) {
+    throw new Error(
+      `MONGODB_NAME is required when XMCL_DEPLOYMENT_ENVIRONMENT=${config.XMCL_DEPLOYMENT_ENVIRONMENT}`,
+    );
+  }
   const { MongoClient } = await import("mongodb");
   const client = new MongoClient(clientUrl, {
     retryWrites: false,
@@ -48,15 +79,10 @@ async function connect(config: AppConfig): Promise<Db> {
     serverSelectionTimeoutMS: DB_CONNECT_TIMEOUT_MS,
     socketTimeoutMS: DB_CONNECT_TIMEOUT_MS,
   });
-  await withConnectionTimeout(client.connect());
-  const configuredName = config.MONGODB_NAME?.trim();
-  if (config.XMCL_DEPLOYMENT_ENVIRONMENT && !configuredName) {
-    throw new Error(
-      `MONGODB_NAME is required when XMCL_DEPLOYMENT_ENVIRONMENT=${config.XMCL_DEPLOYMENT_ENVIRONMENT}`,
-    );
-  }
+  await connectClient(client, waitUntil);
   const database = client.db(configuredName || "coturn");
   return {
+    close: () => client.close(),
     collection(name: string): MongoCollection {
       return database.collection(name) as unknown as MongoCollection;
     },
@@ -68,7 +94,7 @@ async function connect(config: AppConfig): Promise<Db> {
  * request: Node Mongo driver's I/O objects are request-context-bound there and
  * cannot be reused by another Worker request.
  */
-export const createDb: DbFactory = (config) => connect(config);
+export const createDb = connect;
 
 /** Shared connection factory for long-lived Node/Azure processes. */
 export const getDb: DbFactory = (config) => {

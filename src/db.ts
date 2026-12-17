@@ -36,6 +36,7 @@ export interface MongoCollection {
 }
 
 export interface Db {
+  close?(): Promise<void>;
   collection(name: string): MongoCollection;
 }
 
