@@ -791,3 +791,34 @@ Deno.test("Backward-compatible deserializeState loads legacy Mongo document miss
     poolLedgerLen: 0,
   });
 });
+
+Deno.test("starter route preserves local 422 and emits only safe rejection reasons", async () => {
+  const h = makeTestHarness();
+  const token = await h.issueToken("acc_reject");
+  const offer = DEFAULT_DEDICATED_V1_OFFERS[0];
+  const logs: string[] = [];
+  const original = console.info;
+  console.info = (line) => logs.push(line);
+  try {
+    for (const offerVersion of ["private.invalid", offer.version + 1000]) {
+      const response = await h.app.request("/v1/billing/waffo/dedicated/starter-pack", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Idempotency-Key": "private-key",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ offerId: offer.offerId, offerVersion, name: "private-name" }),
+      });
+      assertEquals(response.status, 422);
+    }
+  } finally {
+    console.info = original;
+  }
+  assertEquals(logs.length, 2);
+  assertEquals(logs.join("").includes("private"), false);
+  assertEquals(logs.join("").includes(token), false);
+  assertEquals(JSON.parse(logs[0]).event, "starter_rejected");
+  assertEquals(JSON.parse(logs[0]).reason, "invalid_offer_version");
+  assertEquals(JSON.parse(logs[1]).reason, "dedicated_offer_not_found");
+});

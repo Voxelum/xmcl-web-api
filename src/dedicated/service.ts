@@ -1,3 +1,4 @@
+import { lodge } from "../lodgeEvents.ts";
 import { AccountError, randomId } from "../account.ts";
 import {
   requireNonNegativeSafeInteger,
@@ -578,7 +579,9 @@ export class DedicatedRentalV1Service {
       ...(subdomain ? { subdomain } : {}),
     });
 
-    return await this.store.transaction((state) => {
+    let created = false;
+    const result = await this.store.transaction((state) => {
+      created = false;
       const existingIdemp = state.idempotencies.get(idempKey);
       if (existingIdemp) {
         if (existingIdemp.fingerprint !== fingerprint) {
@@ -635,8 +638,11 @@ export class DedicatedRentalV1Service {
         fingerprint,
         response: structuredClone(record),
       });
+      created = true;
       return this.hydrateServiceRecord(record);
     });
+    if (created) lodge("service_created", { service: result.serviceId });
+    return result;
   }
 
   async updateServiceSubdomain(input: {
@@ -1326,9 +1332,11 @@ export class DedicatedRentalV1Service {
   }
 
   async markAgentReady(agentToken: string): Promise<{ allocationId: string }> {
-    return await this.store.transaction((state) => {
+    let serviceId: string | undefined;
+    const result = await this.store.transaction((state) => {
       const alloc = this.findAllocationByAgentToken(state, agentToken);
       const nowIso = this.now().toISOString();
+      serviceId = alloc.readyAt ? undefined : alloc.serviceId;
       alloc.stage = "ready";
       alloc.readyAt ??= nowIso;
       alloc.usage.reachedReadiness = true;
@@ -1341,6 +1349,10 @@ export class DedicatedRentalV1Service {
       }
       return { allocationId: alloc.allocationId };
     });
+    if (serviceId) {
+      lodge("ready", { service: serviceId, run: result.allocationId });
+    }
+    return result;
   }
 
   async agentHeartbeat(
@@ -1358,7 +1370,8 @@ export class DedicatedRentalV1Service {
     pendingCommands: DedicatedV1PendingCommand[];
     idleAutoStopMinutes: number;
   }> {
-    return await this.store.transaction((state) => {
+    let positive: { service: string; run: string } | undefined;
+    const result = await this.store.transaction((state) => {
       const alloc = this.findAllocationByAgentToken(state, agentToken);
       const service = state.dedicatedV1Services.get(alloc.serviceId);
       const nowDate = this.now();
@@ -1386,12 +1399,16 @@ export class DedicatedRentalV1Service {
         );
       }
 
+      positive = undefined;
       // 3. Track online players & idleSince
       if (
         typeof telemetry?.onlinePlayers === "number" &&
         Number.isSafeInteger(telemetry.onlinePlayers) &&
         telemetry.onlinePlayers >= 0
       ) {
+        if (telemetry.onlinePlayers > 0 && !alloc.onlinePlayers) {
+          positive = { service: alloc.serviceId, run: alloc.allocationId };
+        }
         alloc.onlinePlayers = telemetry.onlinePlayers;
         if (telemetry.onlinePlayers === 0) {
           alloc.idleSince ??= nowIso;
@@ -1598,6 +1615,8 @@ export class DedicatedRentalV1Service {
           DEFAULT_IDLE_AUTO_STOP_MINUTES,
       };
     });
+    if (positive) lodge("players_positive", positive);
+    return result;
   }
 
   /** Agent reports startup/runtime failure with diagnostic error, console lines, and optional crash artifacts. */
@@ -2145,7 +2164,7 @@ export class DedicatedRentalV1Service {
     serviceId: string;
     uploadId: string;
   }): Promise<DedicatedV1ServiceRecord> {
-    return await this.store.transaction((state) => {
+    const result = await this.store.transaction((state) => {
       const service = state.dedicatedV1Services.get(input.serviceId);
       if (!service || service.accountId !== input.accountId) {
         throw new AccountError(404, "dedicated_service_not_found");
@@ -2182,6 +2201,11 @@ export class DedicatedRentalV1Service {
       service.updatedAt = nowIso;
       return this.hydrateServiceRecord(service);
     });
+    lodge("world_committed", {
+      service: input.serviceId,
+      revision: result.canonical?.revisionId,
+    });
+    return result;
   }
 
   /**
@@ -2318,6 +2342,7 @@ export class DedicatedRentalV1Service {
 
   async prepareAgentSnapshot(input: {
     agentToken: string;
+    onResolvedService?: (id: string) => void;
     sha256: string;
     sizeBytes: number;
     blobPrefix: string;
@@ -2339,6 +2364,7 @@ export class DedicatedRentalV1Service {
     }
     return await this.store.transaction((state) => {
       const alloc = this.findAllocationByAgentToken(state, input.agentToken);
+      input.onResolvedService?.(alloc.serviceId);
       const maxStorageBytes = alloc.offer.maxStorageGiB * 1024 * 1024 * 1024;
       if (input.sizeBytes > maxStorageBytes) {
         throw new AccountError(422, "storage_quota_exceeded");
@@ -2425,7 +2451,7 @@ export class DedicatedRentalV1Service {
     }
 
     // 3. Atomic commit in MongoBillingStore
-    return await this.store.transaction((state) => {
+    const result = await this.store.transaction((state) => {
       const alloc = this.findAllocationByAgentToken(state, input.agentToken);
       const pending = alloc.pendingUpload;
       if (
@@ -2464,6 +2490,12 @@ export class DedicatedRentalV1Service {
         serviceId: alloc.serviceId,
       };
     });
+    lodge("snapshot_committed", {
+      service: result.serviceId,
+      run: result.allocationId,
+      revision: result.canonicalRevisionId,
+    });
+    return result;
   }
 
   /**
@@ -3177,6 +3209,7 @@ export class DedicatedRentalV1Service {
         contributionCount: funding.contributionCount,
         minAmountMinor: 500,
         presetAmountsMinor: [500, 1000, 2000],
+
       };
     });
   }
@@ -3205,4 +3238,3 @@ export class DedicatedRentalV1Service {
     });
   }
 }
-

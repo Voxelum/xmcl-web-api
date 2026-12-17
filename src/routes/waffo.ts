@@ -1,3 +1,4 @@
+import { lodge } from "../lodgeEvents.ts";
 import { type Context, Hono } from "hono";
 import { AccountError } from "../account.ts";
 import { handleAccountError, jsonBody } from "../accountHttp.ts";
@@ -77,40 +78,51 @@ export function createWaffoRoutes(
   });
 
   app.post("/v1/billing/waffo/dedicated/starter-pack", async (c) => {
-    const principal = c.get("xmclPrincipal")!;
-    requireAccountWrite(principal.scopes);
-    const body = await jsonBody(c);
-    const offerVersion = typeof body.offerVersion === "number"
-      ? body.offerVersion
-      : typeof body.offerVersion === "string" &&
-          /^[0-9]+$/.test(body.offerVersion.trim())
-      ? Number(body.offerVersion.trim())
-      : NaN;
-    if (
-      typeof body.offerId !== "string" ||
-      !Number.isSafeInteger(offerVersion) ||
-      offerVersion <= 0 ||
-      (body.name !== undefined && typeof body.name !== "string") ||
-      (body.subdomain !== undefined && typeof body.subdomain !== "string")
-    ) {
-      throw new AccountError(422, "dedicated_invalid_purchase");
+    let validationReason: string | undefined;
+    try {
+      const principal = c.get("xmclPrincipal")!;
+      requireAccountWrite(principal.scopes);
+      const body = await jsonBody(c);
+      const offerVersion = typeof body.offerVersion === "number"
+        ? body.offerVersion
+        : typeof body.offerVersion === "string" &&
+            /^[0-9]+$/.test(body.offerVersion.trim())
+        ? Number(body.offerVersion.trim())
+        : NaN;
+      if (
+        typeof body.offerId !== "string" ||
+        !Number.isSafeInteger(offerVersion) ||
+        offerVersion <= 0 ||
+        (body.name !== undefined && typeof body.name !== "string") ||
+        (body.subdomain !== undefined && typeof body.subdomain !== "string")
+      ) {
+        validationReason = typeof body.offerId !== "string" ? "invalid_offer_id" :
+          !Number.isSafeInteger(offerVersion) || offerVersion <= 0 ? "invalid_offer_version" : "dedicated_invalid_purchase";
+        throw new AccountError(422, "dedicated_invalid_purchase");
+      }
+      return c.json(
+        await (await waffoFor(c, waffo)).createDedicatedStarterPackCheckout({
+          accountId: principal.accountId,
+          idempotencyKey: requireIdempotencyKey(c),
+          offerId: body.offerId,
+          offerVersion,
+          name: body.name,
+          subdomain: body.subdomain,
+          runtimeTopUpMinor: body.runtimeTopUpMinor as number | undefined,
+          language: typeof body.language === "string" ? body.language : undefined,
+          successUrl: typeof body.successUrl === "string"
+            ? body.successUrl
+            : undefined,
+        }),
+        201,
+      );
+    } catch (error) {
+      // Provider session failures are translated to 503 and recorded by the SDK.
+      if (error instanceof AccountError && error.status < 500) {
+        lodge("starter_rejected", { reason: validationReason ?? error.code });
+      }
+      throw error;
     }
-    return c.json(
-      await (await waffoFor(c, waffo)).createDedicatedStarterPackCheckout({
-        accountId: principal.accountId,
-        idempotencyKey: requireIdempotencyKey(c),
-        offerId: body.offerId,
-        offerVersion,
-        name: body.name,
-        subdomain: body.subdomain,
-        runtimeTopUpMinor: body.runtimeTopUpMinor as number | undefined,
-        language: typeof body.language === "string" ? body.language : undefined,
-        successUrl: typeof body.successUrl === "string"
-          ? body.successUrl
-          : undefined,
-      }),
-      201,
-    );
   });
 
   // Public (unauthenticated) Friend AA endpoints
