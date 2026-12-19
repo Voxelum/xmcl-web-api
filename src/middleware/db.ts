@@ -1,3 +1,4 @@
+import { readEndpoint, readStage } from "../readStage.ts";
 import { createMiddleware } from "hono/factory";
 import { getConfig, type AppConfig } from "../config.ts";
 import type { Db, DbFactory } from "../db.ts";
@@ -18,7 +19,12 @@ export function createDbMiddleware(
     // (Cloudflare). Cache only in this request context in both cases.
     let dbPromise: Promise<Db> | undefined;
     c.set("getDb", () => {
-      dbPromise ??= factory(config);
+      if (!dbPromise) {
+        const endpoint = readEndpoint(c.req.method, c.req.path);
+        dbPromise = endpoint
+          ? readStage(endpoint, "db_open", () => factory(config))
+          : factory(config);
+      }
       return dbPromise;
     });
     await next();
