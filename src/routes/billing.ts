@@ -1,3 +1,4 @@
+import { readStage } from "../readStage.ts";
 import { type Context, Hono } from "hono";
 import { AccountError } from "../account.ts";
 import { handleAccountError } from "../accountHttp.ts";
@@ -43,12 +44,12 @@ export function createBillingRoutes(
   if (options.balance !== false) {
     app.get(
       "/v1/billing/balance",
-      async (c) =>
-        c.json(
-          await (await billingFor(c, billing)).balance(
-            c.get("xmclPrincipal")!.accountId,
-          ),
-        ),
+      async (c) => {
+        const svc = await readStage("balance", "runtime", () => billingFor(c, billing));
+        return c.json(await readStage("balance", "read", () =>
+          svc.balance(c.get("xmclPrincipal")!.accountId)
+        ));
+      },
     );
   }
   if (options.rates !== false) {

@@ -1,3 +1,4 @@
+import { readStage } from "../readStage.ts";
 import { lodge } from "../lodgeEvents.ts";
 import { type Context, Hono } from "hono";
 import { AccountError } from "../account.ts";
@@ -179,8 +180,10 @@ export function createDedicatedRentalV1Routes(
   });
 
   app.get("/v1/dedicated-rental/services", async (c) => {
-    const svc = await serviceFor(c, injected);
-    return c.json(await svc.listServices(c.get("xmclPrincipal")!.accountId));
+    const svc = await readStage("services", "runtime", () => serviceFor(c, injected));
+    return c.json(await readStage("services", "read", () =>
+      svc.listServices(c.get("xmclPrincipal")!.accountId)
+    ));
   });
 
   app.post("/v1/dedicated-rental/services", async (c) => {

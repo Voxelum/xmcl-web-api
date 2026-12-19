@@ -199,6 +199,8 @@ Deno.test("DedicatedV1Orchestrator: lean bundle upload + modpack config -> deliv
   const bundleSha = "c".repeat(64);
   const logs: string[] = [];
   const original = console.info;
+  const warnings: string[] = [];
+  const warn = console.warn;
   const missing = new AccountError(503, "azure_blob_region_key_not_configured:private-region");
   const failing = new DedicatedV1Orchestrator(
     service,
@@ -206,6 +208,7 @@ Deno.test("DedicatedV1Orchestrator: lean bundle upload + modpack config -> deliv
     { blob: { ...mockBlob, presign: () => Promise.reject(missing) } },
   );
   console.info = (line) => logs.push(line);
+  console.warn = (line) => warnings.push(line);
   try {
     await assert.rejects(failing.prepareLeanBundleUpload({
       accountId: "acct_1", serviceId: created.serviceId, sha256: bundleSha, sizeBytes: 4096,
@@ -262,7 +265,11 @@ Deno.test("DedicatedV1Orchestrator: lean bundle upload + modpack config -> deliv
 
   } finally {
     console.info = original;
+    console.warn = warn;
   }
+  assert.deepEqual(warnings.map((line) => JSON.parse(line)), [{
+    event: "blob_prepare_failure_stage", operation: "bundle", stage: "presign", status: 503,
+  }]);
   assert.equal(logs.length, 2);
   const [failure, commit] = logs.map((line) => JSON.parse(line));
   assert.equal(failure.event, "bundle_prepare_failed");
