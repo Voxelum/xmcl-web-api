@@ -707,9 +707,13 @@ Deno.test("translation applies a per-client request limit", async () => {
 });
 
 Deno.test("translation distinguishes resolver failure from missing configuration", async () => {
-  const app = createTranslationRoutes(() => {
-    throw new Error("internal detail");
-  }, "https://i18n.example", () => undefined);
+  const app = createTranslationRoutes(
+    () => {
+      throw new Error("internal detail");
+    },
+    "https://i18n.example",
+    () => undefined,
+  );
   const response = await withTranslationFetch(
     () => new Response(null, { status: 404 }),
     () =>
@@ -722,4 +726,53 @@ Deno.test("translation distinguishes resolver failure from missing configuration
     error: "translation_store_unavailable",
     message: "Translation storage could not be initialized",
   });
+});
+
+Deno.test("Azure failed access reread is distinct from initial read without leaking payloads", async () => {
+  const { AzureTableTranslationStore } = await import("../translationStore.ts");
+  const store = new AzureTableTranslationStore(
+    "https://example.org/trans?sig=PRIVATE",
+    (() =>
+      Promise.resolve(
+        new Response("PRIVATE", { status: 429 }),
+      )) as typeof fetch,
+  );
+  const app = translationApp(store, "https://i18n.example");
+  const logs: Record<string, unknown>[] = [];
+  const original = console.error;
+  try {
+    console.error = (entry) => logs.push(entry);
+    const response = await withTranslationFetch(
+      () => new Response(null, { status: 404 }),
+      () =>
+        app.request("/translation?type=modrinth&id=PRIVATE", {
+          headers: { "accept-language": "ja" },
+        }),
+    );
+    assert.equal(response.status, 503);
+    assert.deepEqual(
+      logs.map(
+        (l) => [l.event, l.phase, l.backend, l.operation, l.upstreamStatus],
+      ),
+      [
+        [
+          "translation.store.read_failed",
+          undefined,
+          "azure-table",
+          "read",
+          429,
+        ],
+        [
+          "translation.access_record.failed",
+          "miss",
+          "azure-table",
+          "read",
+          429,
+        ],
+      ],
+    );
+    assert.ok(!JSON.stringify(logs).includes("PRIVATE"));
+  } finally {
+    console.error = original;
+  }
 });

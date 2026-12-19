@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { getConfig } from "../config.ts";
 import {
+  AzureTableTranslationStore,
   D1TranslationStore,
   resolveTranslationStore,
   type TranslationKey,
@@ -113,7 +114,7 @@ export function createTranslationRoutes(
             : "translation.store.read_failed",
           locale: key.locale,
           type: key.type,
-          errorName: error instanceof Error ? error.name : "UnknownError",
+          ...storageFailure(error, store),
         });
       }
       if (dynamic?.content) {
@@ -174,10 +175,10 @@ export function createTranslationRoutes(
         console.error({
           event: "translation.access_record.failed",
           phase: "miss",
-          backend: store instanceof D1TranslationStore ? "d1" : "other",
+
           locale: key.locale,
           type: key.type,
-          errorName: error instanceof Error ? error.name : "UnknownError",
+          ...storageFailure(error, store),
         });
         return c.json(
           {
@@ -341,10 +342,10 @@ function deferAccess(
     console.error({
       event: "translation.access_record.failed",
       phase: "deferred",
-      backend: store instanceof D1TranslationStore ? "d1" : "other",
+
       locale: key.locale,
       type: key.type,
-      errorName: error instanceof Error ? error.name : "UnknownError",
+      ...storageFailure(error, store),
     });
   });
   const waitUntil = c.get("waitUntil");
@@ -357,15 +358,19 @@ function deferResolvedAccess(
   resolveStore: StoreResolver,
   key: TranslationKey,
 ) {
+  let store: TranslationStore | undefined;
   const work = Promise.resolve()
-    .then(() => resolveStore(c))
-    .then((store) => store?.recordAccess(key))
+    .then(() => {
+      store = resolveStore(c);
+      return store?.recordAccess(key);
+    })
     .catch((error) => {
       console.error({
         event: "translation.access_record.failed",
+        phase: store ? "edge_deferred" : "edge_resolve",
         locale: key.locale,
         type: key.type,
-        errorName: error instanceof Error ? error.name : "UnknownError",
+        ...storageFailure(error, store),
       });
     });
   deferWork(c, work);
@@ -449,4 +454,55 @@ function acquireTranslationPermit(client: string):
       else translationActiveRequests.set(client, current - 1);
     },
   };
+}
+
+// Provider messages may contain signed URLs, SQL or response bodies. Emit only bounded labels.
+function storageFailure(error: unknown, store?: TranslationStore) {
+  const backend = store instanceof D1TranslationStore
+    ? "d1"
+    : store instanceof AzureTableTranslationStore
+    ? "azure-table"
+    : store
+    ? "other"
+    : "unresolved";
+  const errorName = error instanceof TypeError
+    ? "TypeError"
+    : error instanceof SyntaxError
+    ? "SyntaxError"
+    : error instanceof Error
+    ? "Error"
+    : "UnknownError";
+  const base = { backend, errorName };
+  if (!(error instanceof Error) || typeof error.message !== "string") {
+    return base;
+  }
+  const message = error.message;
+  if (backend === "azure-table") {
+    const match =
+      /^Azure Table (read|insert|update access) failed with HTTP ([1-5]\d\d)\b/
+        .exec(message);
+    if (match) {
+      return { ...base, operation: match[1], upstreamStatus: Number(match[2]) };
+    }
+    if (message === "Azure Table access update conflicted repeatedly") {
+      return { ...base, reason: "conflict" };
+    }
+  }
+  if (backend === "d1") {
+    const detail = message +
+      (error.cause instanceof Error && typeof error.cause.message === "string"
+        ? " " + error.cause.message
+        : "");
+    const reason = /no such (table|column)/i.test(detail)
+      ? "schema"
+      : /overloaded|SQLITE_BUSY|database is locked/i.test(detail)
+      ? "busy"
+      : /timeout|timed out/i.test(detail)
+      ? "timeout"
+      : /exceeded|quota/i.test(detail)
+      ? "limit"
+      : "unknown";
+    return { ...base, reason };
+  }
+  return base;
 }
