@@ -920,7 +920,7 @@ export class DedicatedV1Orchestrator {
     expiresInSeconds?: number;
   }) {
     let serviceId: string | undefined;
-    let signing = false;
+    let stage: PrepareStage = "lookup";
     try {
       const { service } = await this.service.getService(
         input.accountId,
@@ -930,6 +930,7 @@ export class DedicatedV1Orchestrator {
       const blobRegion = this.resolveConfiguredBlobRegion(
         service.offer.regionCode,
       );
+      stage = "transaction";
       const prepared = await this.service.prepareServiceWorldUpload({
         accountId: input.accountId,
         serviceId: input.serviceId,
@@ -939,8 +940,9 @@ export class DedicatedV1Orchestrator {
         ...(blobRegion ? { blobRegion } : {}),
       });
       const ttl = input.expiresInSeconds ?? 900;
-      signing = true;
+      stage = prepared.blobRegion ? "regional_signer" : "default_signer";
       const signer = await this.getBlobSigner(prepared.blobRegion);
+      stage = "presign";
       const signed = await signer.presign(prepared.blobKey, "PUT", ttl);
       const expiresAt = new Date(this.now().getTime() + ttl * 1000)
         .toISOString();
@@ -956,7 +958,7 @@ export class DedicatedV1Orchestrator {
     } catch (error) {
       lodge("world_prepare_failed", {
         service: serviceId,
-        reason: prepareReason(error, signing),
+        reason: prepareReason(error, "world", stage),
       });
       throw error;
     }
@@ -1044,7 +1046,7 @@ export class DedicatedV1Orchestrator {
     sizeBytes: number;
   }) {
     let serviceId: string | undefined;
-    let signing = false;
+    let stage: PrepareStage = "lookup";
     try {
       const { service } = await this.service.getService(
         input.accountId,
@@ -1054,13 +1056,15 @@ export class DedicatedV1Orchestrator {
       const blobRegion = this.resolveConfiguredBlobRegion(
         service.offer.regionCode,
       );
+      stage = "transaction";
       const prepared = await this.service.prepareServiceBundleUpload({
         ...input,
         blobPrefix: this.blobPrefix(),
         ...(blobRegion ? { blobRegion } : {}),
       });
-      signing = true;
+      stage = prepared.blobRegion ? "regional_signer" : "default_signer";
       const signer = await this.getBlobSigner(prepared.blobRegion);
+      stage = "presign";
       const signed = await signer.presign(prepared.blobKey, "PUT", 900);
       return {
         bundleId: prepared.bundleId,
@@ -1068,7 +1072,7 @@ export class DedicatedV1Orchestrator {
         headers: signed.headers ?? {},
       };
     } catch (error) {
-      lodge("bundle_prepare_failed", { service: serviceId, reason: prepareReason(error, signing) });
+      lodge("bundle_prepare_failed", { service: serviceId, reason: prepareReason(error, "bundle", stage) });
       throw error;
     }
   }
@@ -1201,7 +1205,7 @@ export class DedicatedV1Orchestrator {
     sizeBytes: number;
   }) {
     let serviceId: string | undefined;
-    let signing = false;
+    let stage: PrepareStage = "transaction";
     try {
       const prepared = await this.service.prepareAgentSnapshot({
         ...input,
@@ -1210,8 +1214,9 @@ export class DedicatedV1Orchestrator {
         resolveBlobRegion: (regionCode) =>
           this.resolveConfiguredBlobRegion(regionCode),
       });
-      signing = true;
+      stage = prepared.blobRegion ? "regional_signer" : "default_signer";
       const signer = await this.getBlobSigner(prepared.blobRegion);
+      stage = "presign";
       const signed = await signer.presign(prepared.blobKey, "PUT", 900);
       return {
         revisionId: prepared.revisionId,
@@ -1221,7 +1226,7 @@ export class DedicatedV1Orchestrator {
     } catch (error) {
       lodge("snapshot_prepare_failed", {
         service: serviceId,
-        reason: prepareReason(error, signing),
+        reason: prepareReason(error, "snapshot", stage),
       });
       throw error;
     }
@@ -1269,7 +1274,20 @@ export function computeActualRuntimeSeconds(
   return Math.floor((stopMs - startMs) / 1000);
 }
 
-function prepareReason(error: unknown, signing: boolean) {
+type PrepareStage = "lookup" | "transaction" | "regional_signer" | "default_signer" | "presign";
+
+function prepareReason(error: unknown, operation: "world" | "bundle" | "snapshot", stage: PrepareStage) {
+  const signing = stage !== "lookup" && stage !== "transaction";
+  if (!(error instanceof AccountError) || error.status >= 500) {
+    try {
+      console.warn(JSON.stringify({
+        event: "blob_prepare_failure_stage", operation, stage,
+        status: error instanceof AccountError ? error.status : "unknown",
+      }));
+    } catch {
+      // Diagnostics must not replace the original failure.
+    }
+  }
   if (error instanceof AccountError) {
     const code = error.code.split(":", 1)[0];
     if (!signing || code.startsWith("azure_blob_")) return code;
