@@ -28,6 +28,7 @@ import {
 import { createAccountRoutes } from "./routes/account.ts";
 import { createSessionRoutes } from "./routes/session.ts";
 import { createBackupStoragePolicyRoutes } from "./routes/backupStoragePolicy.ts";
+import { createDiscordOAuth } from "./oauth/discord.ts";
 import { createGoogleOAuth } from "./oauth/google.ts";
 import { createMicrosoftOAuth } from "./oauth/microsoft.ts";
 import { createOAuthRedirectPolicy } from "./oauth/redirectPolicy.ts";
@@ -386,6 +387,79 @@ Deno.test("browser OAuth allows the launcher callback without a configured redir
       new URL(authorization.authorizationUrl).searchParams.get("redirect_uri"),
       redirectUri,
     );
+  }
+});
+
+Deno.test("unconfigured Discord blocks sign-in and linking but not other providers", async () => {
+  const { app, runtime } = setup();
+  for (const clientId of [undefined, " \n", 123, {}]) {
+    runtime.oauth.discord = createDiscordOAuth({ clientId, redirectUris: [] });
+    const session = await launcher(app, "microsoft", "other-provider");
+    assert.equal(session.status, 200);
+    const token = (await session.json()).session.accessToken;
+    const signIn = await app.request("/v1/auth/discord/authorize");
+    const link = await app.request("/v1/account/identities/discord/authorize", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body: "{}",
+    });
+    for (const response of [signIn, link]) {
+      assert.equal(response.status, 503);
+      assert.equal((await response.json()).error, "provider_not_configured");
+    }
+  }
+});
+
+Deno.test("Discord invalid_client maps to 502 without leaking the provider response", async () => {
+  const { app, runtime } = setup();
+  const redirectUri = "https://xmcl.app/oauth/callback";
+  runtime.oauth.discord = createDiscordOAuth({
+    clientId: "123",
+    clientSecret: "fixture-secret",
+    redirectUris: [redirectUri],
+    fetch: async () => Response.json({
+      error: "invalid_client",
+      error_description: "fixture-secret fixture-code AADSTS12345",
+    }, { status: 401 }),
+  });
+  const state = "discord-login-state";
+  const codeVerifier = "discord-login-verifier";
+  const query = new URLSearchParams({
+    state,
+    redirectUri,
+    codeChallenge: await sha256(codeVerifier),
+  });
+  const auth = await app.request(`/v1/auth/discord/authorize?${query}`);
+  assert.equal(auth.status, 200);
+  const { transactionId } = await auth.json();
+  const warn = console.warn;
+  const logs: unknown[][] = [];
+  console.warn = (...args) => logs.push(args);
+  try {
+    const exchange = await app.request("/v1/auth/discord/exchange", {
+      method: "POST",
+      headers: { "x-request-id": "discord-fixture" },
+      body: JSON.stringify({
+        transactionId,
+        state,
+        codeVerifier,
+        code: "fixture-code",
+      }),
+    });
+    assert.equal(exchange.status, 502);
+    assert.deepEqual(await exchange.json(), {
+      error: "provider_rejected",
+      message: "provider_rejected",
+      requestId: "discord-fixture",
+    });
+    assert.deepEqual(logs, [["OAuth provider rejected request", {
+      provider: "discord",
+      endpointHost: "discord.com",
+      status: 401,
+      providerError: "invalid_client",
+    }]]);
+  } finally {
+    console.warn = warn;
   }
 });
 

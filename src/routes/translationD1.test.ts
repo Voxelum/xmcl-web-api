@@ -91,3 +91,211 @@ Deno.test("translation routes prefer D1 and keep Azure Table fallback and source
     close();
   }
 });
+
+// Exercise prepare failures and asynchronous first() failures separately.
+Deno.test("busy D1 reads never trigger a second demand write", async () => {
+  const { db, close } = openTranslationTestDb();
+  const original = globalThis.fetch;
+  const originalError = console.error;
+  const logs: Record<string, unknown>[] = [];
+  console.error = (entry) => logs.push(entry);
+  const prepare = db.prepare;
+  try {
+    const app = createTranslationRoutes();
+    const errors = [
+      new Error("SQLITE_BUSY"),
+      new Error("D1_ERROR", { cause: "SQLITE_BUSY: private" }),
+      new Error("D1_ERROR", {
+        cause: new Error("wrapper", {
+          cause: new Error("database is locked"),
+        }),
+      }),
+      "D1_ERROR: database is overloaded",
+    ];
+    for (const [index, error] of errors.entries()) {
+      for (const hit of [true, false]) {
+        const queries: string[] = [];
+        db.prepare = (query) => {
+          queries.push(query);
+          if (!index) throw error;
+          const stmt = prepare(query);
+          stmt.bind = () => stmt;
+          stmt.first = () => Promise.reject(error);
+          return stmt;
+        };
+        globalThis.fetch = async () =>
+          hit
+            ? Response.json({ content: "static" })
+            : new Response(null, { status: 404 });
+        const response = await app.request(
+          `/translation?type=modrinth&id=busy-${index}-${hit}`,
+          { headers: { "accept-language": "ru" } },
+          { TRANSLATION_DB: db },
+        );
+        assert.equal(queries.length, 1);
+        assert.match(queries[0], /^SELECT /);
+        assert.equal(response.status, hit ? 200 : 503);
+        if (hit) {
+          assert.equal(
+            response.headers.get("x-xmcl-translation-source"),
+            "static",
+          );
+          assert.equal(await response.text(), "static");
+        } else {
+          assert.equal(response.headers.get("retry-after"), "300");
+          assert.equal(
+            (await response.json()).error,
+            "translation_store_unavailable",
+          );
+        }
+        assert.deepEqual(logs.splice(0), [{
+          event: "translation.store.read_failed",
+          locale: "ru",
+          type: "modrinth",
+          backend: "d1",
+          errorName: error instanceof Error ? "Error" : "UnknownError",
+          reason: "busy",
+          staticResult: hit ? "hit" : "miss",
+        }]);
+      }
+    }
+  } finally {
+    console.error = originalError;
+    globalThis.fetch = original;
+    close();
+  }
+});
+
+Deno.test("non-busy read errors keep the demand path, empty RETURNING rejects it", async () => {
+  const { db, close } = openTranslationTestDb();
+  const original = globalThis.fetch;
+  const originalError = console.error;
+  const logs: Record<string, unknown>[] = [];
+  console.error = (entry) => logs.push(entry);
+  globalThis.fetch = async () => new Response(null, { status: 404 });
+  const prepare = db.prepare;
+  try {
+    const app = createTranslationRoutes();
+    const cycle = new Error("private");
+    cycle.cause = cycle;
+    const failures = [
+      [new Error("D1_ERROR: timed out"), "timeout"],
+      [new Error("quota exceeded"), "limit"],
+      [new Error("no such table: private"), "schema"],
+      [cycle, "unknown"],
+      [undefined, undefined],
+    ] as const;
+    for (const [error, reason] of failures) {
+      const queries: string[] = [];
+      db.prepare = (query) => {
+        queries.push(query);
+        const stmt = prepare(query);
+        if (query.startsWith("SELECT") && error) {
+          stmt.bind = () => stmt;
+          stmt.first = () => Promise.reject(error);
+        } else if (query.includes("INSERT") && !error) {
+          stmt.bind = () => stmt;
+          stmt.first = () => Promise.resolve(null);
+        }
+        return stmt;
+      };
+      const response = await app.request(
+        `/translation?type=modrinth&id=error-${reason}`,
+        { headers: { "accept-language": "ru" } },
+        { TRANSLATION_DB: db },
+      );
+      assert.equal(queries.length, 2);
+      assert.match(queries[1], /RETURNING 1 AS ok\s*$/);
+      assert.equal(logs.length, 1);
+      const log = logs.pop()!;
+      if (error) {
+        assert.equal(response.status, 202);
+        assert.equal(log.reason, reason);
+        assert.equal(log.staticResult, undefined);
+      } else {
+        assert.equal(response.status, 503);
+        assert.equal(
+          (await response.json()).error,
+          "translation_store_unavailable",
+        );
+        assert.equal(log.event, "translation.access_record.failed");
+      }
+    }
+  } finally {
+    console.error = originalError;
+    globalThis.fetch = original;
+    close();
+  }
+});
+
+Deno.test("D1 demand starts at one, increments on repeat misses and deferred static/KV hits", async () => {
+  const { db, close } = openTranslationTestDb();
+  const original = globalThis.fetch;
+  const deferred: Promise<unknown>[] = [];
+  const store = new D1TranslationStore(db);
+  const prepare = db.prepare;
+  const writes: string[] = [];
+  db.prepare = (query) => {
+    if (query.includes("INSERT")) writes.push(query);
+    return prepare(query);
+  };
+  const app = new Hono<AppEnv>();
+  app.use(async (c, next) => {
+    c.set("waitUntil", (work) => deferred.push(work));
+    await next();
+  });
+  app.route("/", createTranslationRoutes());
+  try {
+    const cases = [
+      ["miss", "count", 1],
+      ["miss", "count", 2],
+      ["static", "static-count", 1],
+      ["cloudflare-kv", "static-count", 2],
+    ] as const;
+    for (const [index, [source, projectId, expected]] of cases.entries()) {
+      const key = { locale: "ru", type: "modrinth", projectId } as const;
+      globalThis.fetch = async () =>
+        source === "static"
+          ? Response.json({ content: "static" })
+          : new Response(null, { status: 404 });
+      const response = await app.request(
+        `/translation?type=modrinth&id=${projectId}`,
+        { headers: { "accept-language": "ru" } },
+        {
+          TRANSLATION_DB: db,
+          TRANSLATION_CACHE: source === "cloudflare-kv"
+            ? {
+              async get() {
+                return {
+                  ...key,
+                  version: 1,
+                  content: "edge",
+                  contentType: "text/html",
+                  updatedAt: new Date().toISOString(),
+                  validUntil: new Date(Date.now() + 60000).toISOString(),
+                };
+              },
+              async put() {},
+            }
+            : undefined,
+        },
+      );
+      if (source === "miss") {
+        assert.equal(response.status, 202);
+        assert.equal(response.headers.get("retry-after"), "300");
+        assert.equal(deferred.length, 0);
+      } else {
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("x-xmcl-translation-source"), source);
+        assert.equal(deferred.length, 1);
+      }
+      await Promise.all(deferred.splice(0));
+      assert.equal(writes.length, index + 1);
+      assert.match(writes[index], /RETURNING 1 AS ok\s*$/);
+      assert.equal((await store.get(key))?.accessCount, expected);
+    }
+  } finally {
+    globalThis.fetch = original;
+    close();
+  }
+});

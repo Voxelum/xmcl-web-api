@@ -1,5 +1,6 @@
 import { createMiddleware } from "hono/factory";
 import type { AppConfig } from "../config.ts";
+import type { OpenTiming } from "../readStage.ts";
 import type { Db } from "../db.ts";
 import { createProductionApp } from "../productionComposition.ts";
 import { createDbMiddleware } from "../middleware/db.ts";
@@ -12,10 +13,16 @@ export type CloudflareRouteSurface = "api" | "ai" | "signaling";
 type WorkerFactory = (
   config: AppConfig,
   waitUntil: (work: Promise<unknown>) => void,
+  timing?: OpenTiming,
 ) => Promise<Db>;
-export const getCloudflareDb: WorkerFactory = async (config, waitUntil) => {
+export const getCloudflareDb: WorkerFactory = async (
+  config,
+  waitUntil,
+  timing,
+) => {
   const { createDb } = await import("../db_npm.ts");
-  return createDb(config, waitUntil);
+  timing?.mark("connectorMs");
+  return createDb(config, waitUntil, timing);
 };
 
 export function workerDatabase(factory: WorkerFactory) {
@@ -27,8 +34,12 @@ export function workerDatabase(factory: WorkerFactory) {
       c.executionCtx.waitUntil(work);
     });
     try {
-      await createDbMiddleware((config) =>
-        connection = factory(config, (work) => c.executionCtx.waitUntil(work))
+      await createDbMiddleware((config, timing) =>
+        connection = factory(
+          config,
+          (work) => c.executionCtx.waitUntil(work),
+          timing,
+        )
       )(
         c,
         next,

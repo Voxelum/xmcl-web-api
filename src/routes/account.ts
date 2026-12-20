@@ -86,8 +86,11 @@ export function createAccountRoutes(
     requireAccountWrite(principal.scopes);
     const provider = providerFrom(c);
     const runtime = await resolve(c);
-    const body = await jsonBody(c);
     const adapter = runtime.oauth[provider];
+    if (!adapter.declaration.clientId) {
+      throw new AccountError(503, "provider_not_configured");
+    }
+    const body = await jsonBody(c);
     const transaction = await runtime.accounts.createAuthorization({
       provider,
       intent: "link",

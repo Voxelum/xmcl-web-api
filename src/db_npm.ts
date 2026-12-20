@@ -1,4 +1,5 @@
 // deno-lint-ignore-file no-explicit-any
+import type { OpenTiming } from "./readStage.ts";
 import type { AppConfig } from "./config.ts";
 import type { Db, DbFactory, MongoCollection } from "./db.ts";
 
@@ -48,6 +49,7 @@ export async function connectClient(
 async function connect(
   config: AppConfig,
   waitUntil?: (work: Promise<unknown>) => void,
+  timing?: OpenTiming,
 ): Promise<Db> {
   let clientUrl = config.MONGO_CONNECION_STRING;
   if (!clientUrl) {
@@ -73,13 +75,33 @@ async function connect(
     );
   }
   const { MongoClient } = await import("mongodb");
+  timing?.mark("driverMs");
   const client = new MongoClient(clientUrl, {
     retryWrites: false,
     connectTimeoutMS: DB_CONNECT_TIMEOUT_MS,
     serverSelectionTimeoutMS: DB_CONNECT_TIMEOUT_MS,
     socketTimeoutMS: DB_CONNECT_TIMEOUT_MS,
   });
-  await connectClient(client, waitUntil);
+  if (timing) {
+    const heartbeat = () => timing.mark("heartbeatMs");
+    const created = () => timing.mark("createdMs");
+    const ready = () => timing.mark("readyMs");
+    try {
+      client.once("serverHeartbeatSucceeded", heartbeat);
+      client.once("connectionCreated", created);
+      client.once("connectionReady", ready);
+      timing.mark("connectStartMs");
+      await connectClient(client, waitUntil);
+      timing.mark("connectedMs");
+    } finally {
+      // A timed-out handshake can still emit events during deferred cleanup.
+      client.off("serverHeartbeatSucceeded", heartbeat);
+      client.off("connectionCreated", created);
+      client.off("connectionReady", ready);
+    }
+  } else {
+    await connectClient(client, waitUntil);
+  }
   const database = client.db(configuredName || "coturn");
   return {
     close: () => client.close(),

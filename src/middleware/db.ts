@@ -1,6 +1,6 @@
-import { readEndpoint, readStage } from "../readStage.ts";
+import { OpenTiming, readEndpoint, readStage } from "../readStage.ts";
 import { createMiddleware } from "hono/factory";
-import { getConfig, type AppConfig } from "../config.ts";
+import { type AppConfig, getConfig } from "../config.ts";
 import type { Db, DbFactory } from "../db.ts";
 import type { AppEnv } from "../types.ts";
 
@@ -9,7 +9,7 @@ import type { AppEnv } from "../types.ts";
  * The `factory` parameter is the platform-specific DB connector.
  */
 export function createDbMiddleware(
-  factory: DbFactory,
+  factory: (config: AppConfig, timing?: OpenTiming) => ReturnType<DbFactory>,
   configResolver: (context: Parameters<typeof getConfig>[0]) => AppConfig =
     getConfig,
 ) {
@@ -21,9 +21,17 @@ export function createDbMiddleware(
     c.set("getDb", () => {
       if (!dbPromise) {
         const endpoint = readEndpoint(c.req.method, c.req.path);
-        dbPromise = endpoint
-          ? readStage(endpoint, "db_open", () => factory(config))
-          : factory(config);
+        if (endpoint) {
+          const timing = new OpenTiming();
+          dbPromise = readStage(
+            endpoint,
+            "db_open",
+            () => factory(config, timing),
+            timing,
+          );
+        } else {
+          dbPromise = factory(config);
+        }
       }
       return dbPromise;
     });

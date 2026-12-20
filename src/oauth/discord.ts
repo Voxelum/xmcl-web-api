@@ -1,11 +1,18 @@
 import { RemoteOAuthAdapter } from "./types.ts";
 
+// Worker bindings are runtime values. Never coerce numeric snowflakes (they
+// may already have lost precision), or let a bad binding break other providers.
+function binding(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
 export function createDiscordOAuth(options: {
-  clientId: string;
-  clientSecret?: string;
+  clientId: unknown;
+  clientSecret?: unknown;
   redirectUris: string[];
   fetch?: typeof globalThis.fetch;
 }) {
+  const clientId = binding(options.clientId);
   return new RemoteOAuthAdapter({
     declaration: {
       provider: "discord",
@@ -13,8 +20,8 @@ export function createDiscordOAuth(options: {
       authorizationEndpoint: "https://discord.com/oauth2/authorize",
       tokenEndpoint: "https://discord.com/api/oauth2/token",
       userInfoEndpoint: "https://discord.com/api/users/@me",
-      clientId: options.clientId,
-      audience: options.clientId,
+      clientId,
+      audience: clientId,
       subjectClaim: "id",
       scopes: ["identify"],
       redirectUris: options.redirectUris,
@@ -24,7 +31,7 @@ export function createDiscordOAuth(options: {
       // Microsoft and Modrinth credentials.
       launcherAvailable: false,
     },
-    clientSecret: options.clientSecret,
+    clientSecret: binding(options.clientSecret) || undefined,
     fetch: options.fetch,
     mapUser: (body) => ({
       subject: body.id,
