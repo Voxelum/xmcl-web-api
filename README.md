@@ -412,6 +412,20 @@ The same variables are used across every runtime (read via `hono/adapter`:
   unassigned/disabled on these VMs unless an equivalent reviewed IPv6 ingress
   design is deployed. The group ID is server-only configuration, never a browser
   request, cloud-init value, node command, or public API response.
+- Discord OAuth preflight (authorized operator only): confirm the target API
+  Worker and environment, a **text** `XMCL_DISCORD_CLIENT_ID` and, for a
+  confidential client, a secret binding `XMCL_DISCORD_CLIENT_SECRET` sourced
+  from the same Discord application and current rotation. Check binding names,
+  application/rotation metadata and registered callbacks, not secret values.
+  Surrounding whitespace is trimmed; missing, non-text or blank IDs disable
+  sign-in and linking. A missing, non-text or blank secret is omitted for
+  public clients; this is not a valid confidential-client configuration.
+  Never log or share credentials, callback URLs with codes, or token responses.
+  Presence and local tests cannot verify pairing: after an independently
+  authorized rollout use fresh PKCE authorizations for sign-in and linking
+  with a test account. Verify successful exchange and the expected identity;
+  a token endpoint 401 `invalid_client` (API 502 `provider_rejected`) still
+  requires configuration review. Never replay a code or transaction.
 - `XMCL_OAUTH_REDIRECT_URIS` - comma-separated exact HTTPS callbacks for website
   OAuth previews. Production always allows exactly
   `https://xmcl.app/oauth/callback` and

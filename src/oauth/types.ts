@@ -218,30 +218,42 @@ function logProviderNetworkFailure(
   endpoint: string,
   error: unknown,
 ) {
+  const name = error instanceof Error ? error.name : undefined;
   console.error("OAuth provider request failed", {
     provider,
     endpointHost: new URL(endpoint).host,
-    error: error instanceof Error ? error.name : typeof error,
+    error: name === "TimeoutError" || name === "AbortError"
+      ? name
+      : "NetworkError",
   });
 }
+
+// Providers can echo request values in both error and error_description.
+const providerErrors = new Set([
+  "invalid_request",
+  "invalid_client",
+  "invalid_grant",
+  "unauthorized_client",
+  "unsupported_grant_type",
+  "invalid_scope",
+  "invalid_token",
+  "insufficient_scope",
+  "access_denied",
+  "server_error",
+  "temporarily_unavailable",
+  "interaction_required",
+]);
 
 async function logProviderRejection(
   provider: OAuthProvider,
   endpoint: string,
   response: Response,
 ) {
-  let providerError: string | undefined;
-  let providerErrorCode: string | undefined;
-  let providerErrorSummary: string | undefined;
+  let providerError = "unknown";
   try {
-    const body = await response.clone().json() as Record<string, unknown>;
-    if (typeof body.error === "string") providerError = body.error;
-    if (typeof body.error_description === "string") {
-      providerErrorCode = body.error_description.match(/\bAADSTS\d+\b/)?.[0];
-      providerErrorSummary = body.error_description
-        .split(/\s+(?:Trace ID|Correlation ID|Timestamp):/i, 1)[0]
-        .trim()
-        .slice(0, 500);
+    const body = await response.json() as Record<string, unknown>;
+    if (typeof body.error === "string" && providerErrors.has(body.error)) {
+      providerError = body.error;
     }
   } catch {
     // Provider bodies are not guaranteed to be JSON.
@@ -251,7 +263,5 @@ async function logProviderRejection(
     endpointHost: new URL(endpoint).host,
     status: response.status,
     providerError,
-    providerErrorCode,
-    providerErrorSummary,
   });
 }
