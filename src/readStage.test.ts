@@ -27,3 +27,42 @@ Deno.test("read stages preserve failures and log only bounded fields", async () 
     console.warn = original;
   }
 });
+
+Deno.test("slow open records first offsets only; fast opens stay silent", async () => {
+  const { OpenTiming } = await import("./readStage.ts");
+  const now = Date.now, warn = console.warn;
+  const logs: unknown[][] = [];
+  let clock = 0;
+  Date.now = () => clock;
+  console.warn = (...args) => logs.push(args);
+  try {
+    for (const duration of [1999, 2000]) {
+      clock = 0;
+      const timing = new OpenTiming();
+      clock = 1;
+      timing.mark("private" as Parameters<typeof timing.mark>[0]);
+      await readStage("balance", "db_open", async () => {
+        clock = 10;
+        timing.mark("connectStartMs");
+        clock = 900;
+        timing.mark("createdMs");
+        clock = 1100;
+        timing.mark("createdMs");
+        clock = duration;
+        timing.mark("connectedMs");
+      }, timing);
+    }
+    assert.deepEqual(logs, [["api_read_stage", {
+      endpoint: "balance",
+      stage: "db_open",
+      failed: false,
+      elapsedMs: 2000,
+      connectStartMs: 10,
+      createdMs: 900,
+      connectedMs: 2000,
+    }]]);
+  } finally {
+    Date.now = now;
+    console.warn = warn;
+  }
+});

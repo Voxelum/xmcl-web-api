@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { Hono } from "hono";
 import type { AppEnv } from "../types.ts";
-import { workerDatabase } from "./runtime.ts";
+import { MongoClient } from "mongodb";
+import type { EventEmitter } from "node:events";
+import os from "node:os";
+import type { OpenTiming } from "../readStage.ts";
+import { getCloudflareDb, workerDatabase } from "./runtime.ts";
 
 Deno.test("Worker releases each request client only after settlement", async () => {
   const app = new Hono<AppEnv>();
@@ -116,3 +120,156 @@ for (const fail of [false, true]) {
     assert.deepEqual(events, ["work", "close"]);
   });
 }
+
+Deno.test("Worker db_open isolates overlapping requests and removes only its own Mongo listeners", async () => {
+  // Keep the real connector, driver construction and EventEmitter. Only replace
+  // the I/O boundary, so missing timing propagation or wrong event names fail.
+  const { connect, close } = MongoClient.prototype;
+  const { now } = Date;
+  const { warn } = console;
+  let clock = 0;
+  const logs: unknown[][] = [];
+  const jobs: Promise<unknown>[] = [];
+  const timings: (OpenTiming | undefined)[] = [];
+  const failure = new Error("private failure");
+  const payload = { address: "private host", reply: "private reply" };
+  const app = new Hono<AppEnv>();
+  app.use(workerDatabase((_, waitUntil, timing) => {
+    timings.push(timing);
+    return getCloudflareDb(
+      {
+        MONGO_CONNECION_STRING:
+          "mongodb://fixture:fixture@example.invalid/test",
+      },
+      waitUntil,
+      timing,
+    );
+  }));
+  app.all("*", async (c) => {
+    const pending = c.var.getDb();
+    assert.equal(c.var.getDb(), pending);
+    try {
+      await pending;
+      return c.text("ok");
+    } catch (error) {
+      assert.equal(error, failure);
+      return c.text("unavailable", 503);
+    }
+  });
+  const events = [
+    "serverHeartbeatSucceeded",
+    "connectionCreated",
+    "connectionReady",
+  ];
+  const counts = (client: EventEmitter) =>
+    events.map((name) => client.listenerCount(name));
+  async function start(path: string, method = "GET") {
+    const started = Promise.withResolvers<EventEmitter>();
+    const gate = Promise.withResolvers<void>();
+    MongoClient.prototype.connect = async function () {
+      started.resolve(this);
+      await gate.promise;
+      return this;
+    };
+    const response = app.request(
+      path,
+      { method },
+      {},
+      {
+        waitUntil(work: Promise<unknown>) {
+          jobs.push(work);
+        },
+      } as unknown as Parameters<typeof app.request>[3],
+    );
+    return { client: await started.promise, response, gate };
+  }
+
+  // Driver handshake metadata normally asks Deno for system permissions.
+  const release = os.release;
+  os.release = () => "fixture";
+  Date.now = () => clock;
+  console.warn = (...args) => logs.push(args);
+  MongoClient.prototype.close = async () => {};
+  try {
+    const balance = await start("/v1/billing/balance?ignored=private");
+    assert.deepEqual(counts(balance.client), [1, 1, 1]);
+    clock = 10;
+    balance.client.emit("serverHeartbeatSucceeded", payload);
+    clock = 20;
+    const services = await start("/v1/dedicated-rental/services");
+    assert.deepEqual(counts(services.client), [1, 1, 1]);
+    assert.notEqual(timings[0], timings[1]);
+    const unrelated = () => {};
+    services.client.on("connectionReady", unrelated);
+    clock = 30;
+    services.client.emit("connectionCreated", payload);
+    clock = 40;
+    balance.client.emit("connectionCreated", payload);
+    clock = 50;
+    balance.client.emit("connectionCreated", payload);
+    balance.client.emit("connectionReady", payload);
+    clock = 60;
+    services.gate.reject(failure);
+    assert.equal((await services.response).status, 503);
+    assert.deepEqual(counts(services.client), [0, 0, 1]);
+    assert.deepEqual(services.client.listeners("connectionReady"), [unrelated]);
+    services.client.emit("connectionReady", payload);
+    services.client.emit("serverHeartbeatSucceeded", payload);
+    assert.deepEqual(timings[1]?.snapshot(), {
+      connectorMs: 0,
+      driverMs: 0,
+      connectStartMs: 0,
+      createdMs: 10,
+    });
+    clock = 2000;
+    balance.gate.resolve();
+    assert.equal((await balance.response).status, 200);
+    assert.deepEqual(counts(balance.client), [0, 0, 0]);
+
+    for (
+      const [path, method] of [["/v1/billing/balance", "POST"], [
+        "/other",
+        "GET",
+      ]]
+    ) {
+      const other = await start(path, method);
+      assert.deepEqual(counts(other.client), [0, 0, 0]);
+      clock += 3000;
+      other.gate.resolve();
+      assert.equal((await other.response).status, 200);
+    }
+    await Promise.all(jobs);
+    assert.deepEqual(timings.slice(2), [undefined, undefined]);
+    const common = {
+      stage: "db_open",
+      connectorMs: 0,
+      driverMs: 0,
+      connectStartMs: 0,
+    };
+    assert.deepEqual(logs, [
+      ["api_read_stage", {
+        ...common,
+        endpoint: "services",
+        failed: true,
+        elapsedMs: 40,
+        createdMs: 10,
+      }],
+      ["api_read_stage", {
+        ...common,
+        endpoint: "balance",
+        failed: false,
+        elapsedMs: 2000,
+        heartbeatMs: 10,
+        createdMs: 40,
+        readyMs: 50,
+        connectedMs: 2000,
+      }],
+    ]);
+  } finally {
+    MongoClient.prototype.connect = connect;
+    MongoClient.prototype.close = close;
+    os.release = release;
+    Date.now = now;
+    console.warn = warn;
+  }
+});
