@@ -102,20 +102,14 @@ export function createTranslationRoutes(
 
       let store: TranslationStore | undefined;
       let resolutionFailed = false;
+      let readFailure: ReturnType<typeof storageFailure> | undefined;
       let dynamic: Awaited<ReturnType<TranslationStore["get"]>> = undefined;
       try {
         store = resolveStore(c);
         dynamic = store ? await store.get(key) : undefined;
       } catch (error) {
         resolutionFailed = !store;
-        console.error({
-          event: resolutionFailed
-            ? "translation.store.resolve_failed"
-            : "translation.store.read_failed",
-          locale: key.locale,
-          type: key.type,
-          ...storageFailure(error, store),
-        });
+        readFailure = storageFailure(error, store);
       }
       if (dynamic?.content) {
         deferAccess(c, store!, key);
@@ -132,14 +126,27 @@ export function createTranslationRoutes(
         staticTranslationBase?.replace(/\/+$/, "") ?? staticBase(getConfig(c)),
         key,
       );
-      if (
-        staticEntry && typeof staticEntry.content === "string" &&
-        (staticEntry.type === undefined || staticEntry.type === key.type)
-      ) {
-        if (store) deferAccess(c, store, key);
+      const staticContent = staticEntry?.content;
+      const staticHit = staticEntry && typeof staticContent === "string" &&
+        (staticEntry.type === undefined || staticEntry.type === key.type);
+      const d1Busy = readFailure?.backend === "d1" &&
+        readFailure.reason === "busy";
+      if (readFailure) {
+        console.error({
+          event: resolutionFailed
+            ? "translation.store.resolve_failed"
+            : "translation.store.read_failed",
+          locale: key.locale,
+          type: key.type,
+          ...readFailure,
+          ...(d1Busy ? { staticResult: staticHit ? "hit" : "miss" } : {}),
+        });
+      }
+      if (staticHit) {
+        if (store && !d1Busy) deferAccess(c, store, key);
         return translationResponse(
           c,
-          staticEntry.content,
+          staticContent,
           staticEntry.contentType === "text/html"
             ? "text/html"
             : key.type === "curseforge"
@@ -169,8 +176,20 @@ export function createTranslationRoutes(
         );
       }
 
+      // A busy read isn't a confirmed miss. Avoid a second operation on
+      // the overloaded database and never acknowledge unrecorded demand.
+      if (d1Busy) {
+        return c.json(
+          {
+            error: "translation_store_unavailable",
+            message: "Translation storage is busy",
+          },
+          503,
+          { "retry-after": String(TRANSLATION_RETRY_AFTER_SECONDS) },
+        );
+      }
       try {
-        await store.recordAccess(key);
+        await recordDemand(store, key);
       } catch (error) {
         console.error({
           event: "translation.access_record.failed",
@@ -333,12 +352,17 @@ function rememberStaticNotFound(url: string) {
   staticNotFoundUntil.set(url, now + STATIC_NOT_FOUND_TTL_MS);
 }
 
+async function recordDemand(store: TranslationStore, key: TranslationKey) {
+  if (store instanceof D1TranslationStore) await store.noteAccess(key);
+  else await store.recordAccess(key);
+}
+
 function deferAccess(
   c: Context<AppEnv>,
   store: TranslationStore,
   key: TranslationKey,
 ) {
-  const work = store.recordAccess(key).catch((error) => {
+  const work = recordDemand(store, key).catch((error) => {
     console.error({
       event: "translation.access_record.failed",
       phase: "deferred",
@@ -362,7 +386,7 @@ function deferResolvedAccess(
   const work = Promise.resolve()
     .then(() => {
       store = resolveStore(c);
-      return store?.recordAccess(key);
+      if (store) return recordDemand(store, key);
     })
     .catch((error) => {
       console.error({
@@ -472,7 +496,10 @@ function storageFailure(error: unknown, store?: TranslationStore) {
     : error instanceof Error
     ? "Error"
     : "UnknownError";
-  const base = { backend, errorName };
+  if (backend === "d1") {
+    return { backend, errorName, reason: d1Reason(error) } as const;
+  }
+  const base = { backend, errorName } as const;
   if (!(error instanceof Error) || typeof error.message !== "string") {
     return base;
   }
@@ -488,21 +515,27 @@ function storageFailure(error: unknown, store?: TranslationStore) {
       return { ...base, reason: "conflict" };
     }
   }
-  if (backend === "d1") {
-    const detail = message +
-      (error.cause instanceof Error && typeof error.cause.message === "string"
-        ? " " + error.cause.message
-        : "");
-    const reason = /no such (table|column)/i.test(detail)
-      ? "schema"
-      : /overloaded|SQLITE_BUSY|database is locked/i.test(detail)
-      ? "busy"
-      : /timeout|timed out/i.test(detail)
-      ? "timeout"
-      : /exceeded|quota/i.test(detail)
-      ? "limit"
-      : "unknown";
-    return { ...base, reason };
-  }
   return base;
+}
+
+// D1 may wrap the driver error or its string message. Bound both work and
+// depth (including cycles); raw messages never leave this classifier.
+function d1Reason(error: unknown) {
+  const messages: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const message = error instanceof Error ? error.message : error;
+    if (typeof message === "string") messages.push(message.slice(0, 2048));
+    if (!(error instanceof Error) || error.cause == null) break;
+    error = error.cause;
+  }
+  const detail = messages.join("\n");
+  if (/no such (table|column)/i.test(detail)) return "schema";
+  if (
+    /\boverloaded\b|\bSQLITE_BUSY(?:_\w+)?\b|database is locked/i.test(detail)
+  ) {
+    return "busy";
+  }
+  if (/timeout|timed out/i.test(detail)) return "timeout";
+  if (/exceeded|quota/i.test(detail)) return "limit";
+  return "unknown";
 }

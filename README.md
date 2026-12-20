@@ -78,12 +78,24 @@ signaling paths or incremental room events are retained.
 ### Translation cache pipeline
 
 `GET /translation` never calls Modrinth or CurseForge. The request path
-canonicalizes the requested locale and checks the Azure Table dynamic cache,
-then the community static cache. Static files use
+canonicalizes the requested locale and checks optional KV, then D1 when
+`TRANSLATION_DB` is bound (otherwise Azure Table), then community static
+content. Static files use
 `<locale>/<type>/<projectId>.json`; the original `<locale>/<projectId>.json`
 layout remains a type-checked migration fallback. A hit returns `200` and
 records demand in the background. A miss records the same demand synchronously
-and returns `202` with `Retry-After: 300`.
+and returns `202` with `Retry-After: 300` only after a confirmed write.
+
+On a busy D1 read, the Worker does **not** retry, write demand or switch
+stores. A static hit still serves `200` with normal caching (30 days); a
+static miss returns `503 translation_store_unavailable` with
+`Retry-After: 300`. Count `translation.store.read_failed` events with `backend=d1` and
+`reason=busy` by `staticResult` (`hit` or `miss`, including unavailable
+static content). This sheds writes at the cost of undercounting demand:
+first enqueue or crossing the 100-access refresh threshold may be delayed
+until a later uncached request. There is no automatic catch-up. Normal D1
+requests still perform an atomic demand UPSERT; returning only a confirmation
+reduces response size, not write load.
 
 Azure Table is partitioned by locale. Each entity uses:
 
@@ -113,21 +125,21 @@ workflow and is not used by the request path.
 Cloudflare can additionally bind a Workers KV namespace as `TRANSLATION_CACHE`.
 KV is only an edge copy of completed content:
 
-1. A request checks KV before Azure Table.
-2. A scheduled translation commits Azure Table first, then writes KV.
-3. A KV write failure does not roll back the authoritative Table result.
-4. A failed KV write advances the Table refresh time so Cron retries in about
+1. A request checks KV before the authoritative store (D1 or Azure Table).
+2. A scheduled translation commits to that store first, then writes KV.
+3. A KV write failure does not roll back the authoritative result.
+4. A failed KV write advances the refresh time so Cron retries in about
    five minutes.
 
-Each KV entry expires ten minutes after its next scheduled Table source refresh.
+Each KV entry expires ten minutes after its next scheduled source refresh.
 If propagation fails, the old edge value therefore becomes a miss shortly after
-refresh and requests fall back to the newer Table content. Access counts,
-leases, failures, and scheduling remain only in Azure Table. Request handling
-never writes KV, which prevents an older Table snapshot from racing with and
-overwriting a newer scheduled result.
+refresh and requests fall back to the newer content. Access counts, leases,
+failures, and scheduling remain only in the authoritative store. Request
+handling never writes KV, which prevents an older snapshot from racing with
+and overwriting a newer scheduled result.
 
 Provision the namespace, then add the returned ID to
-`apps/signaling/wrangler.toml`:
+`apps/api/wrangler.toml`:
 
 ```powershell
 npx wrangler kv namespace create TRANSLATION_CACHE `

@@ -49,6 +49,19 @@ export class D1TranslationStore implements TranslationStore {
     key: TranslationKey,
     now = new Date(),
   ): Promise<TranslationRecord> {
+    return fromRow(await this.upsertAccess<TranslationRow>(key, now, "*"));
+  }
+
+  // HTTP callers only need confirmation, not another copy of the translation.
+  async noteAccess(key: TranslationKey): Promise<void> {
+    await this.upsertAccess<{ ok: number }>(key, new Date(), "1 AS ok");
+  }
+
+  private async upsertAccess<T>(
+    key: TranslationKey,
+    now: Date,
+    projection: "*" | "1 AS ok",
+  ): Promise<T> {
     const timestamp = now.toISOString();
     const row = await this.db.prepare(`
       INSERT INTO translations (
@@ -63,7 +76,7 @@ export class D1TranslationStore implements TranslationStore {
           THEN status ELSE 'pending' END,
         next_process_at = CASE WHEN ${HAS_CONTENT}
           THEN next_process_at ELSE MIN(next_process_at, excluded.next_process_at) END
-      RETURNING *
+      RETURNING ${projection}
     `).bind(
       ...keyValues(key),
       key.type === "modrinth" ? "text/markdown" : "text/html",
@@ -71,11 +84,11 @@ export class D1TranslationStore implements TranslationStore {
       timestamp,
       timestamp,
       timestamp,
-    ).first<TranslationRow>();
+    ).first<T>();
     if (!row) {
       throw new Error("D1 translation access upsert did not return a row");
     }
-    return fromRow(row);
+    return row;
   }
 
   async listDue(now: Date, limit: number): Promise<TranslationRecord[]> {
