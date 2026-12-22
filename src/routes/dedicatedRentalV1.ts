@@ -333,14 +333,37 @@ export function createDedicatedRentalV1Routes(
       const principal = c.get("xmclPrincipal")!;
       const svc = await serviceFor(c, injected);
       const orch = orchestratorFor(c, svc, orchestratorDeps);
+      const source = c.req.query("source") ?? "canonical";
+      if (source !== "canonical" && source !== "recovery" && source !== "previous") {
+        throw new AccountError(400, "invalid_snapshot_source");
+      }
       return c.json(
         await orch.getWorldDownloadUrl({
           accountId: principal.accountId,
           serviceId: c.req.param("serviceId"),
+          source,
         }),
       );
     },
   );
+
+  app.post("/v1/dedicated-rental/services/:serviceId/world/recovery/select", async (c) => {
+    const principal = c.get("xmclPrincipal")!;
+    requireAccountWrite(principal.scopes);
+    const body = await jsonBody(c);
+    if (body.acknowledgeUnverifiedWorld !== true || typeof body.revisionId !== "string" ||
+      !body.revisionId || typeof body.expectedGeneration !== "number" ||
+      !Number.isSafeInteger(body.expectedGeneration)) {
+      throw new AccountError(400, "recovery_confirmation_required");
+    }
+    const svc = await serviceFor(c, injected);
+    return c.json(await orchestratorFor(c, svc, orchestratorDeps).selectRecoverySnapshot({
+      accountId: principal.accountId,
+      serviceId: c.req.param("serviceId"),
+      expectedGeneration: body.expectedGeneration,
+      revisionId: body.revisionId,
+    }));
+  });
 
   app.post(
     "/v1/dedicated-rental/services/:serviceId/world/reset",
@@ -659,15 +682,9 @@ export function createDedicatedRentalV1Routes(
     if (!activeAllocation) {
       throw new AccountError(409, "dedicated_no_active_allocation");
     }
-    const body = await c.req.json().catch(() => ({})) as {
-      forceEmergency?: boolean;
-    };
+    // Never accept a customer-supplied save bypass, including from older clients.
     const orch = orchestratorFor(c, svc, orchestratorDeps);
-    return c.json(
-      await orch.releaseAllocation(activeAllocation.allocationId, {
-        forceEmergency: body.forceEmergency === true,
-      }),
-    );
+    return c.json(await orch.releaseAllocation(activeAllocation.allocationId));
   });
 
   // Allowlisted / staging operator trigger for the scheduled orphan & expired-lease sweeper.
@@ -754,6 +771,16 @@ export function createDedicatedRentalV1Routes(
       );
     });
 
+    app.post(`${prefix}/stopping`, async (c) => {
+      const token = readAgentBearer(c);
+      const body = await jsonBody(c);
+      if (typeof body.stopReason !== "string" || !body.stopReason.trim()) {
+        throw new AccountError(400, "invalid_stop_reason");
+      }
+      const svc = await serviceFor(c, injected);
+      return c.json(await svc.reportAgentStopping(token, body.stopReason, body.saveFailed === true));
+    });
+
     app.post(`${prefix}/failed`, async (c) => {
       const token = readAgentBearer(c);
       const body = await c.req.json().catch(() => ({})) as Record<
@@ -763,6 +790,7 @@ export function createDedicatedRentalV1Routes(
       const svc = await serviceFor(c, injected);
       return c.json(
         await svc.reportAgentFailure(token, {
+          jvmNeverStarted: body.jvmNeverStarted === true,
           error: typeof body.error === "string"
             ? body.error
             : "agent_startup_failed",
@@ -805,7 +833,8 @@ export function createDedicatedRentalV1Routes(
       const body = await jsonBody(c);
       if (
         typeof body.sha256 !== "string" ||
-        typeof body.sizeBytes !== "number"
+        typeof body.sizeBytes !== "number" ||
+        (body.recoveryOnly !== undefined && typeof body.recoveryOnly !== "boolean")
       ) {
         throw new AccountError(400, "invalid_snapshot_metadata");
       }
@@ -816,6 +845,8 @@ export function createDedicatedRentalV1Routes(
           agentToken: token,
           sha256: body.sha256,
           sizeBytes: body.sizeBytes,
+          recoveryOnly: body.recoveryOnly,
+          stopReason: typeof body.stopReason === "string" ? body.stopReason : undefined,
         }),
       );
     });
@@ -826,7 +857,8 @@ export function createDedicatedRentalV1Routes(
       if (
         typeof body.revisionId !== "string" ||
         typeof body.sha256 !== "string" ||
-        typeof body.sizeBytes !== "number"
+        typeof body.sizeBytes !== "number" ||
+        (body.recoveryOnly !== undefined && typeof body.recoveryOnly !== "boolean")
       ) {
         throw new AccountError(400, "invalid_snapshot_metadata");
       }
@@ -837,11 +869,12 @@ export function createDedicatedRentalV1Routes(
         revisionId: body.revisionId,
         sha256: body.sha256,
         sizeBytes: body.sizeBytes,
+        recoveryOnly: body.recoveryOnly,
+        stopReason: typeof body.stopReason === "string" ? body.stopReason : undefined,
       });
-      return c.json({
-        ok: true,
-        canonicalRevisionId: result.canonicalRevisionId,
-      });
+      return c.json("recoveryOnly" in result
+        ? { ok: true, recoveryRevisionId: result.recoveryRevisionId, recoveryOnly: true }
+        : { ok: true, canonicalRevisionId: result.canonicalRevisionId });
     });
   }
 

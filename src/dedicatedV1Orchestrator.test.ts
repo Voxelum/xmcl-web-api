@@ -601,7 +601,7 @@ Deno.test("DedicatedV1Orchestrator syncs Cloudflare DNS on IP discovery, subdoma
     fqdn: "beta-smp.play-staging.xmcl.app",
   });
 
-  // 6. Release -> also deletes A record (idempotent) before releasing VM
+  // 6. Customer-provided emergency flags cannot bypass the save gate.
   const relRes = await app.request(
     `/v1/dedicated-rental/services/${svc.serviceId}/release`,
     {
@@ -611,7 +611,7 @@ Deno.test("DedicatedV1Orchestrator syncs Cloudflare DNS on IP discovery, subdoma
     },
     runtimeEnv,
   );
-  assert.equal(relRes.status, 200);
+  assert.equal(relRes.status, 409);
   assert.deepEqual(dnsOps[dnsOps.length - 1], {
     op: "delete",
     fqdn: "beta-smp.play-staging.xmcl.app",

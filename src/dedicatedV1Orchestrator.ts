@@ -397,6 +397,9 @@ export class DedicatedV1Orchestrator {
   async provisionAllocation(allocationId: string, requestOrigin?: string) {
     const alloc = await this.service.getAllocationInternal(allocationId);
     if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
+    if (!alloc.instanceId && (alloc.stage !== "creating" || alloc.desiredState !== "running")) {
+      throw new AccountError(409, "allocation_not_starting");
+    }
     if (alloc.instanceId) {
       return {
         allocationId: alloc.allocationId,
@@ -517,7 +520,7 @@ export class DedicatedV1Orchestrator {
           allocationId: alloc.allocationId,
           reachedReadiness: alloc.usage.reachedReadiness,
           actualSeconds,
-          terminalStage: "released",
+          terminalStage: alloc.releaseIntent === "unused_startup" ? "failed" : "released",
         });
         return {
           allocationId: alloc.allocationId,
@@ -545,7 +548,7 @@ export class DedicatedV1Orchestrator {
       status: found.status,
       ip: found.address,
     });
-    if (found.address) {
+    if (found.address && updated.desiredState === "running" && updated.stage !== "releasing") {
       await this.syncDnsUpsertForService(alloc.serviceId, found.address);
     }
     return {
@@ -638,65 +641,37 @@ export class DedicatedV1Orchestrator {
     };
   }
 
-  /**
-   * Releases the LightNode VM. Refuses before `stage === "saved"` unless
-   * `forceEmergency === true`. Automatically finalizes billing if provider
-   * immediately confirms the instance is absent.
-   */
+  /** Persist the validated release intent first. A failed DELETE can be retried from releasing. */
   async releaseAllocation(
     allocationId: string,
-    options: { forceEmergency?: boolean } = {},
+    options: { unusedStartup?: boolean } = {},
   ) {
-    const alloc = await this.service.getAllocationInternal(allocationId);
-    if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
-    if (alloc.stage !== "saved" && !options.forceEmergency) {
-      throw new AccountError(409, "refuse_release_before_save");
-    }
+    const observed = await this.service.getAllocationInternal(allocationId);
+    if (!observed) throw new AccountError(404, "dedicated_allocation_not_found");
+    const alloc = await this.service.beginRelease({
+      allocationId, instanceId: observed.instanceId, unusedStartup: options.unusedStartup,
+    });
 
     // Best-effort DNS cleanup before VM release so LightNode IP recycling cannot hijack the hostname.
     await this.syncDnsDeleteForService(alloc.serviceId);
 
-    if (!alloc.instanceId) {
-      const fin = await this.service.finalizeAllocation({
-        allocationId: alloc.allocationId,
-        reachedReadiness: false,
-        actualSeconds: 0,
-        terminalStage: "failed",
-      });
-      return {
-        ok: true,
-        allocationId: alloc.allocationId,
-        confirmedAbsent: true,
-        stage: fin.allocation.stage,
-        charged: fin.charged,
-        releasedReservation: fin.releasedReservation,
-      };
-    }
-
     const provider = await this.getComputeProvider(alloc.offer);
     let deleteTaskUUID = alloc.deleteTaskUUID;
-    const existing = await provider.getInstance(
-      alloc.instanceId,
-      alloc.offer.regionCode,
-    );
-    if (existing) {
-      const receipt = await provider.deleteInstance(
-        alloc.instanceId,
-        alloc.offer.regionCode,
-      );
+    const existing = alloc.instanceId
+      ? await provider.getInstance(alloc.instanceId, alloc.offer.regionCode)
+      : undefined;
+    if (alloc.instanceId && existing && existing.status !== "DELETING" && existing.pendingStatus !== "DELETING") {
+      const receipt = await provider.deleteInstance(alloc.instanceId, alloc.offer.regionCode);
       deleteTaskUUID = receipt.asyncTaskUUID;
     }
-    await this.service.beginRelease({
-      allocationId: alloc.allocationId,
-      deleteTaskUUID,
-      forceEmergency: options.forceEmergency,
-    });
 
     const remaining = await provider.listInstances(
       alloc.offer.regionCode,
       alloc.offer.zoneCode,
     );
-    const stillThere = remaining.some((i) => i.id === alloc.instanceId);
+    // A lost create receipt is not evidence of absence. Never delete by name alone.
+    const stillThere = remaining.some((i) => i.id === alloc.instanceId || i.name === alloc.instanceName);
+    if (stillThere && !alloc.instanceId) throw new AccountError(409, "release_instance_identity_unknown");
     if (!stillThere) {
       const actualSeconds = computeActualRuntimeSeconds(
         alloc.readyAt,
@@ -706,9 +681,7 @@ export class DedicatedV1Orchestrator {
         allocationId: alloc.allocationId,
         reachedReadiness: alloc.usage.reachedReadiness,
         actualSeconds,
-        terminalStage: options.forceEmergency && !alloc.usage.reachedReadiness
-          ? "failed"
-          : "released",
+        terminalStage: alloc.releaseIntent === "unused_startup" ? "failed" : "released",
       });
       return {
         ok: true,
@@ -742,7 +715,7 @@ export class DedicatedV1Orchestrator {
     try {
       const alloc = await this.service.getAllocationInternal(allocationId);
       if (!alloc) return;
-      if (alloc.ip) return;
+      if (alloc.ip || alloc.desiredState === "stop") return;
       if (!(await this.hasProvisioningConfigured())) return;
       const provider = await this.getComputeProvider(alloc.offer);
       let found = alloc.instanceId
@@ -783,7 +756,22 @@ export class DedicatedV1Orchestrator {
     enrollmentToken: string;
   }) {
     const enrolled = await this.service.enrollAgent(input);
-    await this.ensureAllocationIpAndDns(input.allocationId);
+    try {
+      return await this.buildEnrollmentResponse(input.allocationId, enrolled);
+    } catch (error) {
+      // One-shot enrollment was consumed but no client has received the launch payload.
+      await this.service.reportAgentFailure(enrolled.agentToken, {
+        error: "enrollment_payload_failed", jvmNeverStarted: true,
+      });
+      throw error;
+    }
+  }
+
+  private async buildEnrollmentResponse(
+    allocationId: string,
+    enrolled: Awaited<ReturnType<DedicatedRentalV1Service["enrollAgent"]>>,
+  ) {
+    await this.ensureAllocationIpAndDns(allocationId);
     let restoreUrl = "";
     let restoreSha256 = "";
     if (enrolled.canonical) {
@@ -883,31 +871,40 @@ export class DedicatedV1Orchestrator {
     return res;
   }
 
-  /** Issues a short-lived read-only Azure Blob SAS URL for downloading the service's canonical world snapshot. */
+  async selectRecoverySnapshot(input: {
+    accountId: string; serviceId: string; expectedGeneration: number; revisionId: string;
+  }) {
+    return await this.service.selectRecoverySnapshot({
+      ...input,
+      verify: async (s) => (await this.getBlobSigner(s.blobRegion)).verifyExact({
+        key: s.blobKey, sha256: s.sha256, sizeBytes: s.sizeBytes,
+      }),
+    });
+  }
+
+  /** Default remains canonical. An owner can inspect a rescue without promoting it. */
   async getWorldDownloadUrl(input: {
     accountId: string;
     serviceId: string;
+    source?: "canonical" | "recovery" | "previous";
     expiresInSeconds?: number;
   }) {
-    const { service } = await this.service.getService(
-      input.accountId,
-      input.serviceId,
-    );
-    if (!service.canonical) {
-      throw new AccountError(404, "dedicated_world_snapshot_not_found");
-    }
-    await this.service.recordWorldDownload(input.accountId, input.serviceId);
+    const { service } = await this.service.getService(input.accountId, input.serviceId);
+    const snapshot = input.source === "recovery" ? service.recoverySnapshot
+      : input.source === "previous" ? service.previousCanonical : service.canonical;
+    if (!snapshot) throw new AccountError(404, "dedicated_world_snapshot_not_found");
     const ttl = input.expiresInSeconds ?? 900;
-    const signer = await this.getBlobSigner(service.canonical.blobRegion);
-    const signed = await signer.presign(service.canonical.blobKey, "GET", ttl);
-    const expiresAt = new Date(this.now().getTime() + ttl * 1000).toISOString();
+    const signer = await this.getBlobSigner(snapshot.blobRegion);
+    const signed = await signer.presign(snapshot.blobKey, "GET", ttl);
+    await this.service.recordWorldDownload(input.accountId, input.serviceId);
     return {
       url: signed.url,
-      revisionId: service.canonical.revisionId,
-      sizeBytes: service.canonical.sizeBytes,
-      sha256: service.canonical.sha256,
-      committedAt: service.canonical.committedAt,
-      expiresAt,
+      source: input.source ?? "canonical",
+      revisionId: snapshot.revisionId,
+      sizeBytes: snapshot.sizeBytes,
+      sha256: snapshot.sha256,
+      committedAt: snapshot.committedAt,
+      expiresAt: new Date(this.now().getTime() + ttl * 1000).toISOString(),
     };
   }
 
@@ -965,8 +962,7 @@ export class DedicatedV1Orchestrator {
   }
 
   /**
-   * Verifies that a previously prepared world archive blob exists in Azure Blob Storage
-   * with the exact expected `contentLength`, then atomically commits it as `service.canonical`.
+   * Verify the complete archive length and SHA-256 before promoting the manual upload.
    */
   async commitWorldUpload(input: {
     accountId: string;
@@ -979,17 +975,11 @@ export class DedicatedV1Orchestrator {
       uploadId: input.uploadId,
     });
     const signer = await this.getBlobSigner(pending.blobRegion);
-    let verified = false;
-    if (typeof signer.headObject === "function") {
-      const head = await signer.headObject(pending.blobKey);
-      verified = head.exists && head.contentLength === pending.sizeBytes;
-    } else {
-      verified = await signer.verifyExact({
-        key: pending.blobKey,
-        sha256: pending.sha256,
-        sizeBytes: pending.sizeBytes,
-      });
-    }
+    const verified = await signer.verifyExact({
+      key: pending.blobKey,
+      sha256: pending.sha256,
+      sizeBytes: pending.sizeBytes,
+    });
     if (!verified) {
       throw new AccountError(422, "world_upload_missing_or_size_mismatch");
     }
@@ -1201,6 +1191,8 @@ export class DedicatedV1Orchestrator {
 
   async prepareAgentSnapshot(input: {
     agentToken: string;
+    recoveryOnly?: boolean;
+    stopReason?: string;
     sha256: string;
     sizeBytes: number;
   }) {
@@ -1220,6 +1212,7 @@ export class DedicatedV1Orchestrator {
       const signed = await signer.presign(prepared.blobKey, "PUT", 900);
       return {
         revisionId: prepared.revisionId,
+        recoveryOnly: prepared.recoveryOnly,
         uploadUrl: signed.url,
         headers: signed.headers ?? {},
       };
@@ -1234,6 +1227,8 @@ export class DedicatedV1Orchestrator {
 
   async commitAgentSnapshot(input: {
     agentToken: string;
+    recoveryOnly?: boolean;
+    stopReason?: string;
     revisionId: string;
     sha256: string;
     sizeBytes: number;

@@ -2,6 +2,7 @@ import type {
   DedicatedRentalV1Service,
   DedicatedV1AllocationRecord,
 } from "./dedicatedRentalV1.ts";
+import { computeActualRuntimeSeconds } from "./dedicatedV1Orchestrator.ts";
 import type {
   DedicatedV1Orchestrator,
   DedicatedV1RuntimeDeps,
@@ -10,15 +11,15 @@ import type {
 import type { DedicatedComputeProvider } from "./dedicatedComputeProvider.ts";
 
 export interface DedicatedV1SweepOptions {
-  /** Max time an allocation may stay in creating/bootstrapping/enrolled without reaching ready before forced cleanup (default: 15 min). */
+  /** Stop stalled startups; only unused ones are eligible for immediate cleanup. */
   startupTimeoutMs?: number;
-  /** Max time an allocation may stay stuck in `stopping` before emergency force-release (default: 30 min). */
+  /** Close usage and flag recovery without deleting the only world (default: 30 min). */
   stoppingTimeoutMs?: number;
   /** Hard maximum lifetime for any `ready` allocation before system stop is requested (default: 24 hours). */
   maxAllocationTtlMs?: number;
   /** Grace period after leaseExpiresAt before marking allocation stop (default: 0 ms). */
   leaseExpiryGraceMs?: number;
-  /** Minimum age before an untracked `xmcl-d1-*` LightNode VM is reaped as an orphan (default: 0 = reap immediately when absent from DB). */
+  /** Legacy name: enable orphan discovery only. A name prefix is not deletion authority. */
   reapUntrackedOrphans?: boolean;
   /** Allowed instance-name prefix for orphan reaping (strictly scoped to Dedicated v1 VMs). */
   orphanNamePrefix?: string;
@@ -40,6 +41,8 @@ export interface DedicatedV1SweepResult {
   replacedBrokenVms: string[];
   cleanedStuckStartups: string[];
   reapedOrphanInstances: string[];
+  unverifiedOrphans: string[];
+  heartbeatStops: string[];
   quarantinedUnsaved: string[];
   forceReleasedStuckStopping: string[];
   maxTtlStops: string[];
@@ -56,11 +59,9 @@ export interface DedicatedV1SweepResult {
  *    dropped client after stop never leaks a cloud VM.
  * 3. `releasing` allocations -> reconciles with LightNode until absent, then finalizes
  *    billing & refunds unused reservation.
- * 4. Stuck pre-ready allocations (`creating` / `bootstrapping` / `enrolled`, never
- *    reached `ready` and no world mutations) past `startupTimeoutMs` -> force-releases
- *    VM and refunds 100% of reservation.
- * 5. Untracked orphan LightNode VMs matching `xmcl-d1-` prefix that do not correspond
- *    to any non-terminal allocation in Mongo -> releases them to stop runaway billing.
+ * 4. Stuck pre-ready allocations: reconcile and fence before deleting an unused startup.
+ * 5. Unknown instances: report only, even after a second DB read. Missing ownership
+ *    metadata is NOT proof that the world is disposable.
  */
 export async function runDedicatedV1ScheduledSweep(
   service: DedicatedRentalV1Service,
@@ -90,6 +91,8 @@ export async function runDedicatedV1ScheduledSweep(
     replacedBrokenVms: [],
     cleanedStuckStartups: [],
     reapedOrphanInstances: [],
+    unverifiedOrphans: [],
+    heartbeatStops: [],
     quarantinedUnsaved: [],
     forceReleasedStuckStopping: [],
     maxTtlStops: [],
@@ -125,7 +128,7 @@ export async function runDedicatedV1ScheduledSweep(
     }
   }
 
-  // Reap untracked orphan compute instances strictly matching our Dedicated v1 prefix
+  // Discovery only. Re-read after enumeration to avoid paging on a concurrent start.
   if (options.reapUntrackedOrphans !== false) {
     let provider: DedicatedComputeProvider | undefined;
     try {
@@ -147,16 +150,17 @@ export async function runDedicatedV1ScheduledSweep(
         const instances = provider.listOrphanCandidates
           ? await provider.listOrphanCandidates()
           : await provider.listInstances("*");
+        const current = await service.listNonTerminalAllocations();
         for (const inst of instances) {
           if (!inst.name.startsWith(orphanPrefix)) continue;
+          if (current.some((a) => a.instanceId === inst.id || a.instanceName === inst.name)) continue;
           if (knownIds.has(inst.id) || knownNames.has(inst.name)) continue;
           if (
             inst.status === "DELETING" || inst.pendingStatus === "DELETING"
           ) {
             continue;
           }
-          await provider.deleteInstance(inst.id, inst.regionCode);
-          result.reapedOrphanInstances.push(inst.id);
+          result.unverifiedOrphans.push(inst.id);
         }
       } catch (err) {
         result.errors.push({
@@ -184,6 +188,17 @@ async function sweepSingleAllocation(
   orchestrator: DedicatedV1Orchestrator,
   result: DedicatedV1SweepResult,
 ): Promise<boolean> {
+  const neverEnrolled = alloc.enrollmentConsumed === false && !alloc.agentToken;
+  if ((alloc.stage === "saved" || alloc.stage === "releasing") && alloc.savedRevisionId &&
+    !alloc.usage.finalized && alloc.stoppedAt && nowMs - Date.parse(alloc.stoppedAt) >= stoppingTimeoutMs) {
+    // A provider outage must not keep the customer's reservation locked forever.
+    await service.finalizeAllocation({
+      allocationId: alloc.allocationId,
+      reachedReadiness: alloc.usage.reachedReadiness,
+      actualSeconds: computeActualRuntimeSeconds(alloc.readyAt, alloc.stoppedAt),
+      terminalStage: "close_usage",
+    });
+  }
   if (alloc.stage === "saved") {
     await orchestrator.releaseAllocation(alloc.allocationId);
     result.releasedSaved.push(alloc.allocationId);
@@ -191,7 +206,13 @@ async function sweepSingleAllocation(
   }
 
   if (alloc.stage === "releasing") {
-    await orchestrator.reconcileAllocation(alloc.allocationId);
+    if (alloc.releaseIntent || alloc.savedRevisionId) {
+      await orchestrator.releaseAllocation(alloc.allocationId);
+    } else {
+      // Pre-migration forced deletion may be in flight. Do not reissue without save evidence.
+      await service.requestStopBySystem(alloc.allocationId, "legacy_release_unverified", alloc);
+      result.quarantinedUnsaved.push(alloc.allocationId);
+    }
     result.reconciledReleasing.push(alloc.allocationId);
     return false;
   }
@@ -204,11 +225,13 @@ async function sweepSingleAllocation(
   ) {
     const createdMs = Date.parse(alloc.createdAt);
     if (Number.isFinite(createdMs) && nowMs - createdMs >= startupTimeoutMs) {
-      // First reconcile in case LightNode created an instance whose create receipt was lost
+      // Enrollment can race this scan: the transaction in beginRelease must recheck.
+      if (!neverEnrolled) {
+        await service.requestStopBySystem(alloc.allocationId, "startup_timeout", alloc);
+        return false;
+      }
       await orchestrator.reconcileAllocation(alloc.allocationId);
-      await orchestrator.releaseAllocation(alloc.allocationId, {
-        forceEmergency: true,
-      });
+      await orchestrator.releaseAllocation(alloc.allocationId, { unusedStartup: true });
       result.cleanedStuckStartups.push(alloc.allocationId);
       return false;
     }
@@ -281,55 +304,51 @@ async function sweepSingleAllocation(
     return false;
   }
 
-  if (canAdvanceStartup && alloc.stage === "ready" && !alloc.ip) {
+  const leaseExpired = nowMs >= Date.parse(alloc.leaseExpiresAt) + leaseGraceMs;
+  if (alloc.stage === "stopping") {
+    if (!alloc.usage.reachedReadiness && !alloc.pendingUpload && !alloc.readyAt &&
+      (neverEnrolled || alloc.startupFailed)) {
+      if (!alloc.instanceId) await orchestrator.reconcileAllocation(alloc.allocationId);
+      await orchestrator.releaseAllocation(alloc.allocationId, { unusedStartup: true });
+      result.cleanedStuckStartups.push(alloc.allocationId);
+      return false;
+    }
+    if (!alloc.stoppedAt) {
+      await service.requestStopBySystem(alloc.allocationId, "legacy_stop", alloc);
+      return false;
+    }
+    if (alloc.quarantinedAt || nowMs - Date.parse(alloc.stoppedAt) >= stoppingTimeoutMs) {
+      if (!alloc.quarantinedAt) {
+        await service.finalizeAllocation({
+          allocationId: alloc.allocationId,
+          reachedReadiness: alloc.usage.reachedReadiness,
+          actualSeconds: computeActualRuntimeSeconds(alloc.readyAt, alloc.stoppedAt),
+          terminalStage: "quarantine",
+        });
+      }
+      result.quarantinedUnsaved.push(alloc.allocationId);
+    } else if (leaseExpired) {
+      result.quarantinedUnsaved.push(alloc.allocationId);
+    }
+    return false;
+  }
+
+  if (alloc.stage !== "ready") return false;
+  const ttlExpired = nowMs - Date.parse(alloc.createdAt) >= maxAllocationTtlMs;
+  const lost = nowMs - Date.parse(alloc.lastHeartbeatAt ?? alloc.readyAt ?? alloc.createdAt) >= 5 * 60_000;
+  if (alloc.desiredState === "stop" || ttlExpired || leaseExpired || lost) {
+    const reason = alloc.desiredState === "stop" ? "legacy_stop"
+      : lost ? "heartbeat_lost" : ttlExpired ? "max_ttl_reached" : "lease_expired_scheduled_stop";
+    const current = await service.requestStopBySystem(alloc.allocationId, reason, alloc);
+    if (current.stage !== "stopping") return false;
+    if (ttlExpired) result.maxTtlStops.push(alloc.allocationId);
+    if (leaseExpired) result.expiredLeaseStops.push(alloc.allocationId);
+    if (lost) result.heartbeatStops.push(alloc.allocationId);
+    await orchestrator.syncDnsDeleteForService(alloc.serviceId);
+  } else if (canAdvanceStartup && !alloc.ip) {
     const rec = await orchestrator.reconcileAllocation(alloc.allocationId);
     if ("ip" in rec && typeof rec.ip === "string" && rec.ip) {
       result.advancedStartups.push(alloc.allocationId);
-    }
-  }
-
-  if (alloc.stage === "stopping") {
-    const stopAnchorMs = Date.parse(alloc.stoppedAt || alloc.updatedAt);
-    if (
-      Number.isFinite(stopAnchorMs) &&
-      nowMs - stopAnchorMs >= stoppingTimeoutMs
-    ) {
-      await orchestrator.releaseAllocation(alloc.allocationId, {
-        forceEmergency: true,
-      });
-      result.quarantinedUnsaved.push(alloc.allocationId);
-      result.forceReleasedStuckStopping.push(alloc.allocationId);
-      return false;
-    }
-  }
-
-  if (alloc.stage === "ready" && alloc.desiredState !== "stop") {
-    const createdMs = Date.parse(alloc.createdAt);
-    if (
-      Number.isFinite(createdMs) &&
-      nowMs - createdMs >= maxAllocationTtlMs
-    ) {
-      await service.requestStopBySystem(alloc.allocationId, "max_ttl_reached");
-      await orchestrator.syncDnsDeleteForService(alloc.serviceId);
-      result.maxTtlStops.push(alloc.allocationId);
-      return false;
-    }
-  }
-
-  const leaseMs = Date.parse(alloc.leaseExpiresAt);
-  if (Number.isFinite(leaseMs) && nowMs >= leaseMs + leaseGraceMs) {
-    if (alloc.stage === "ready" && alloc.desiredState !== "stop") {
-      await service.requestStopBySystem(
-        alloc.allocationId,
-        "lease_expired_scheduled_stop",
-      );
-      await orchestrator.syncDnsDeleteForService(alloc.serviceId);
-      result.expiredLeaseStops.push(alloc.allocationId);
-      return false;
-    }
-    if (alloc.stage === "stopping") {
-      // Within stoppingTimeoutMs: do not force-delete unsaved world yet; flag for recovery
-      result.quarantinedUnsaved.push(alloc.allocationId);
     }
   }
   return false;
