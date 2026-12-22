@@ -348,7 +348,7 @@ Deno.test("DedicatedV1 Azure ACI container-env end-to-end lifecycle & orphan swe
   ]);
   assertEquals(sshCalls, 0);
 
-  // 6. Orphan sweeper reaps stray xmcl-d1-* container group in any region, ignores non-xmcl groups
+  // 6. Report unverified groups without assigning deletion rights based on the prefix.
   groups.set("xmcl-d1-orphan-999", {
     name: "xmcl-d1-orphan-999",
     location: "germanywestcentral",
@@ -373,8 +373,9 @@ Deno.test("DedicatedV1 Azure ACI container-env end-to-end lifecycle & orphan swe
   const sweep = await runDedicatedV1ScheduledSweep(service, orch, env, deps, {
     now,
   });
-  assertEquals(sweep.reapedOrphanInstances, ["xmcl-d1-orphan-999"]);
-  assertEquals(groups.has("xmcl-d1-orphan-999"), false);
+  assertEquals(sweep.reapedOrphanInstances, []);
+  assertEquals(sweep.unverifiedOrphans, ["xmcl-d1-orphan-999"]);
+  assertEquals(groups.has("xmcl-d1-orphan-999"), true);
   assertEquals(groups.has("unrelated-service-1"), true);
 });
 
@@ -623,6 +624,7 @@ Deno.test("Per-region Azure Blob routing writes new snapshots/bundles to regiona
     "xmclcampstaging.blob.core.windows.net",
   );
 
+  await service.markAgentReady(enrolled.agentToken);
   const snapPrep = await orchRealSas.prepareAgentSnapshot({
     agentToken: enrolled.agentToken,
     sha256: "d".repeat(64),

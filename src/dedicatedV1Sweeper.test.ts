@@ -9,6 +9,7 @@ import {
   type DedicatedV1RuntimeEnv,
 } from "./dedicatedV1Orchestrator.ts";
 import { runDedicatedV1ScheduledSweep } from "./dedicatedV1Sweeper.ts";
+import { createDedicatedRentalV1Routes } from "./routes/dedicatedRentalV1.ts";
 
 function createSweepFixture() {
   let clock = Date.parse("2026-12-10T10:00:00.000Z");
@@ -119,6 +120,7 @@ function createSweepFixture() {
   const orchestrator = new DedicatedV1Orchestrator(service, env, deps);
 
   return {
+    store,
     billing,
     service,
     orchestrator,
@@ -217,7 +219,7 @@ Deno.test("DedicatedV1Sweeper: expired lease requests stop (never force-deletes 
   assert.equal(finalAlloc.usage.finalized, true);
 });
 
-Deno.test("DedicatedV1Sweeper: legacy Taipei profile still enables orphan reaping without region profiles JSON", async () => {
+Deno.test("DedicatedV1Sweeper: legacy Taipei profile still enables orphan reporting without region profiles JSON", async () => {
   const f = createSweepFixture();
   // no active allocations; add one Taipei orphan and one Frankfurt orphan
   f.instances.set("ecs-orphan-tpe", {
@@ -247,7 +249,9 @@ Deno.test("DedicatedV1Sweeper: legacy Taipei profile still enables orphan reapin
     { now: f.now },
   );
 
-  assert.deepEqual(res.reapedOrphanInstances, ["ecs-orphan-tpe"]);
+  assert.deepEqual(res.reapedOrphanInstances, []);
+  assert.deepEqual(res.unverifiedOrphans, ["ecs-orphan-tpe"]);
+  assert.equal(f.instances.has("ecs-orphan-tpe"), true);
   assert.ok(
     f.listCalls.some((c) =>
       c.regionCode === "cn-taiwan-2" && c.zoneCode === "cn-taiwan-2-a"
@@ -261,7 +265,7 @@ Deno.test("DedicatedV1Sweeper: legacy Taipei profile still enables orphan reapin
   assert.equal(f.instances.has("ecs-orphan-fra"), true);
 });
 
-Deno.test("DedicatedV1Sweeper: cleans stuck pre-ready startup with 100% refund and reaps untracked xmcl-d1-* orphans only", async () => {
+Deno.test("DedicatedV1Sweeper: cleans unused startup with 100% refund and only reports untracked xmcl-d1-* orphans", async () => {
   const f = createSweepFixture();
   await f.billing.applyAdminOperation({
     operationId: "fund-sw-2",
@@ -310,12 +314,309 @@ Deno.test("DedicatedV1Sweeper: cleans stuck pre-ready startup with 100% refund a
   );
 
   assert.deepEqual(res.cleanedStuckStartups, [alloc.allocationId]);
-  assert.deepEqual(res.reapedOrphanInstances, ["ecs-orphan-1"]);
-  // Unrelated VM is untouched
+  assert.deepEqual(res.reapedOrphanInstances, []);
+  assert.deepEqual(res.unverifiedOrphans, ["ecs-orphan-1"]);
   assert.equal(f.instances.has("ecs-foreign-1"), true);
-  assert.equal(f.instances.has("ecs-orphan-1"), false);
+  assert.equal(f.instances.has("ecs-orphan-1"), true);
   // 100% of start reservation refunded (1000 - 399 base = 601)
   const bal = await f.billing.balance("acc-sw-2");
   assert.equal(bal.available.amountMinor, 601);
   assert.equal(bal.reserved.amountMinor, 0);
+});
+
+// Regressions for the December save audit. No network, cloud credentials or wall-clock waits.
+async function runFixture(f = createSweepFixture(), ready = true) {
+  const accountId = "save-test";
+  await f.billing.applyAdminOperation({
+    operationId: "seed", action: "balance_adjust", accountId, amountMinor: 5000, reason: "test",
+  });
+  const { serviceId } = await f.service.createService({
+    accountId, offerId: "together-camp-tpe", offerVersion: 1, idempotencyKey: "create",
+  });
+  const { allocationId } = await f.service.startService({ accountId, serviceId, idempotencyKey: "start" });
+  await f.orchestrator.provisionAllocation(allocationId);
+  const allocation = async () => (await f.service.getAllocationInternal(allocationId))!;
+  const service = async () => (await f.service.getService(accountId, serviceId)).service;
+  const raw = await allocation();
+  const { agentToken } = await f.orchestrator.enrollAgent({
+    allocationId, instanceId: raw.instanceId!, enrollmentToken: raw.enrollmentToken!,
+  });
+  if (ready) await f.service.markAgentReady(agentToken);
+  return {
+    ...f, accountId, serviceId, allocationId, agentToken, allocation, owner: service,
+    meta: { agentToken, sizeBytes: 2048, sha256: "a".repeat(64) },
+    stop: () => f.service.stopService({ accountId, serviceId, idempotencyKey: "stop" }),
+    tick: () => runDedicatedV1ScheduledSweep(f.service, f.orchestrator, f.env, f.deps, { now: f.now }),
+  };
+}
+
+for (const idle of [false, true]) {
+  Deno.test(`${idle ? "F: idle" : "A: manual"} signing failure fences world and bills only until stop`, async () => {
+    const f = await runFixture();
+    f.advanceMs(20 * 60_000);
+    if (idle) await f.service.agentHeartbeat(f.agentToken, { stopReason: "idle_auto_stop", onlinePlayers: 0 });
+    else await f.stop();
+    const cutoff = f.now().toISOString();
+    f.deps.blob!.presign = async () => { throw new Error("synthetic signing failure"); };
+    await assert.rejects(f.orchestrator.prepareAgentSnapshot(f.meta), /synthetic signing failure/);
+    f.advanceMs(29 * 60_000);
+    await f.tick();
+    assert.equal((await f.allocation()).usage.finalized, false);
+    f.advanceMs(2 * 60_000);
+    const swept = await f.tick();
+    assert.deepEqual(swept.errors, []);
+    assert.deepEqual(swept.quarantinedUnsaved, [f.allocationId]);
+    assert.equal((await f.owner()).canonical, undefined);
+    assert.equal((await f.owner()).saveStatus, "recovery_required");
+    assert.equal((await f.owner()).activeAllocationId, f.allocationId);
+    const held = await f.allocation();
+    assert.ok(held.pendingUpload);
+    assert.equal(held.stoppedAt, cutoff);
+    assert.equal(held.usage.actualSeconds, 1200);
+    assert.equal(held.usage.chargedMinor, 26);
+    assert.equal(held.reservedMinor, 0);
+    assert.equal((await f.billing.balance(f.accountId)).reserved.amountMinor, 0);
+    f.advanceMs(99 * 60_000);
+    await f.tick();
+    assert.deepEqual((await f.allocation()).usage, held.usage);
+    assert.equal(f.instances.size, 1);
+    await assert.rejects(f.orchestrator.releaseAllocation(f.allocationId, { unusedStartup: true }));
+    await assert.rejects(f.service.startService({ accountId: f.accountId, serviceId: f.serviceId, idempotencyKey: "again" }));
+    const before = await f.billing.balance(f.accountId);
+    // A legitimate same-generation retry can rescue the world after billing has closed.
+    await f.orchestrator.commitAgentSnapshot({ ...f.meta, revisionId: held.pendingUpload.revisionId });
+    await f.tick();
+    assert.equal(f.instances.size, 0);
+    assert.equal((await f.allocation()).stage, "released");
+    assert.equal((await f.owner()).saveStatus, "saved");
+    assert.deepEqual(await f.billing.balance(f.accountId), before);
+  });
+}
+
+Deno.test("B: old verification completing after a newer generation cannot move canonical backwards", async () => {
+  const f = await runFixture();
+  const { revisionId } = await f.orchestrator.prepareAgentSnapshot(f.meta);
+  // Reproduce the legacy forced release interleaving, even though the new release gate refuses it.
+  const newer = { revisionId: "g2", generation: 2, allocationId: "new", blobKey: "g2.tar.gz",
+    sizeBytes: 2048, sha256: "b".repeat(64), committedAt: f.now().toISOString() };
+  await assert.rejects(f.service.commitAgentSnapshot({ ...f.meta, revisionId, verifyBlobExact: async () => {
+    await f.store.transaction((state) => {
+      const s = state.dedicatedV1Services.get(f.serviceId)!;
+      s.activeAllocationId = newer.allocationId;
+      s.generation = newer.generation;
+      s.canonical = newer;
+      const old = state.dedicatedV1Allocations.get(f.allocationId)!;
+      old.stage = "released";
+      old.usage.finalized = true;
+    });
+    return true;
+  } }), /snapshot_allocation_inactive/);
+  assert.deepEqual((await f.owner()).canonical, newer);
+  assert.equal((await f.allocation()).stage, "released");
+  await assert.rejects(f.service.markAgentReady(f.agentToken));
+  await assert.rejects(f.service.agentHeartbeat(f.agentToken));
+});
+
+Deno.test("C: stop during enrollment wins over delayed ready and settles even when signing fails", async () => {
+  const f = await runFixture(createSweepFixture(), false);
+  await f.stop();
+  await f.service.markAgentReady(f.agentToken);
+  assert.equal((await f.allocation()).stage, "stopping");
+  assert.equal((await f.service.agentHeartbeat(f.agentToken)).desiredState, "stop");
+  f.deps.blob!.presign = async () => { throw new Error("signing failed"); };
+  await assert.rejects(f.orchestrator.prepareAgentSnapshot(f.meta));
+  f.advanceMs(48 * 3600_000);
+  await f.tick();
+  const held = await f.allocation();
+  assert.ok(held.quarantinedAt);
+  assert.equal(held.usage.finalized, true);
+  assert.equal(held.usage.chargedMinor, 0);
+  assert.equal(held.reservedMinor, 0);
+  assert.equal(f.instances.size, 1);
+});
+
+Deno.test("D: checksum mismatch, DB rejection and lost commit acknowledgment have distinct outcomes", async () => {
+  const f = await runFixture();
+  const { revisionId } = await f.orchestrator.prepareAgentSnapshot(f.meta);
+  const commit = { ...f.meta, revisionId };
+  await assert.rejects(f.service.commitAgentSnapshot({ ...commit, verifyBlobExact: async () => false }), /snapshot_blob_verification_failed/);
+  const transact = f.store.transaction.bind(f.store);
+  f.store.transaction = async () => { throw new Error("db unavailable"); };
+  await assert.rejects(f.orchestrator.commitAgentSnapshot(commit), /db unavailable/);
+  assert.equal((await f.owner()).canonical, undefined);
+  assert.equal((await f.allocation()).stage, "stopping");
+  f.store.transaction = async (cb) => { await transact(cb); throw new Error("ack lost"); };
+  await assert.rejects(f.orchestrator.commitAgentSnapshot(commit), /ack lost/);
+  f.store.transaction = transact;
+  assert.equal((await f.owner()).canonical?.revisionId, revisionId);
+  const receipt = await f.orchestrator.commitAgentSnapshot(commit);
+  assert.ok("canonicalRevisionId" in receipt && receipt.canonicalRevisionId === revisionId);
+  await f.tick();
+  assert.equal((await f.allocation()).stage, "released");
+  assert.equal(f.releasedIds.length, 1);
+});
+
+Deno.test("E: a concurrent legitimate start between DB scan and provider list is never reaped", async () => {
+  const f = createSweepFixture();
+  const list = f.service.listNonTerminalAllocations.bind(f.service);
+  let reads = 0;
+  f.service.listNonTerminalAllocations = async () => {
+    const snapshot = await list();
+    if (++reads === 2) await runFixture(f);
+    return snapshot;
+  };
+  const result = await runDedicatedV1ScheduledSweep(f.service, f.orchestrator, f.env, f.deps, { now: f.now });
+  assert.equal((await list())[0].stage, "ready");
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.unverifiedOrphans, []);
+  assert.equal(f.instances.size, 1);
+  assert.deepEqual(f.releasedIds, []);
+});
+
+Deno.test("only explicit JVM-never-started proof permits cleanup after enrollment", async () => {
+  for (const jvmNeverStarted of [undefined, true]) {
+    const f = await runFixture(createSweepFixture(), false);
+    await f.service.reportAgentFailure(f.agentToken, { error: "test", jvmNeverStarted });
+    f.advanceMs(31 * 60_000);
+    const result = await f.tick();
+    assert.deepEqual(result.errors, []);
+    assert.equal(f.instances.size, jvmNeverStarted ? 0 : 1);
+    assert.equal((await f.allocation()).stage, jvmNeverStarted ? "failed" : "stopping");
+    assert.equal((await f.allocation()).usage.chargedMinor, 0);
+    assert.equal((await f.billing.balance(f.accountId)).reserved.amountMinor, 0);
+  }
+});
+
+Deno.test("crash save remains a rescue; selection requires owner, exact version, offline state and re-verification", async () => {
+  const f = await runFixture();
+  await f.service.reportAgentStopping(f.agentToken, "process_exited");
+  const prep = await f.orchestrator.prepareAgentSnapshot(f.meta);
+  assert.equal(prep.recoveryOnly, true);
+  const { revisionId } = prep;
+  await f.orchestrator.commitAgentSnapshot({ ...f.meta, revisionId });
+  const owner = { serviceId: f.serviceId, accountId: f.accountId };
+  const choice = { ...owner, expectedGeneration: 1, revisionId };
+  await assert.rejects(f.orchestrator.selectRecoverySnapshot(choice), /recovery_state_changed/);
+  await f.tick();
+  assert.equal((await f.owner()).canonical, undefined);
+  assert.equal((await f.owner()).saveStatus, "recovery_required");
+  assert.equal(f.instances.size, 0);
+  await assert.rejects(f.orchestrator.getWorldDownloadUrl(owner), /snapshot_not_found/);
+  const rescue = await f.orchestrator.getWorldDownloadUrl({ ...owner, source: "recovery" });
+  assert.equal(rescue.revisionId, revisionId);
+  await assert.rejects(f.service.resetServiceWorld(owner), /recovery_required/);
+  await assert.rejects(f.orchestrator.selectRecoverySnapshot({ ...choice, accountId: "other" }), /service_not_found/);
+  await assert.rejects(f.orchestrator.selectRecoverySnapshot({ ...choice, expectedGeneration: 0 }), /recovery_state_changed/);
+  await assert.rejects(f.orchestrator.selectRecoverySnapshot({ ...choice, revisionId: "unknown" }), /revision_unknown/);
+  f.deps.blob!.verifyExact = async () => false;
+  await assert.rejects(f.orchestrator.selectRecoverySnapshot(choice), /verification_failed/);
+  assert.equal((await f.owner()).canonical, undefined);
+  f.deps.blob!.verifyExact = async () => true;
+  const selected = await f.orchestrator.selectRecoverySnapshot(choice);
+  assert.equal(selected.canonical?.revisionId, revisionId);
+  assert.equal(selected.saveStatus, undefined);
+  assert.deepEqual(await f.orchestrator.selectRecoverySnapshot(choice), selected);
+});
+
+Deno.test("provider failure after release intent cannot extend charges or prevent retries", async () => {
+  const f = await runFixture();
+  f.advanceMs(61 * 60_000);
+  await f.stop();
+  const { revisionId } = await f.orchestrator.prepareAgentSnapshot(f.meta);
+  await f.orchestrator.commitAgentSnapshot({ ...f.meta, revisionId });
+  const remove = f.deps.lightnode!.submitReleaseInstance;
+  f.deps.lightnode!.submitReleaseInstance = async () => {
+    assert.equal((await f.allocation()).releaseIntent, "saved");
+    throw new Error("provider offline");
+  };
+  assert.equal((await f.tick()).errors.length, 1);
+  assert.equal((await f.allocation()).stage, "releasing");
+  f.advanceMs(31 * 60_000);
+  assert.equal((await f.tick()).errors.length, 1);
+  const held = await f.allocation();
+  assert.equal(held.usage.actualSeconds, 3660);
+  assert.equal(held.reservedMinor, 0);
+  const before = await f.billing.balance(f.accountId);
+  f.deps.lightnode!.submitReleaseInstance = remove;
+  assert.deepEqual((await f.tick()).errors, []);
+  assert.equal((await f.allocation()).stage, "released");
+  assert.deepEqual(await f.billing.balance(f.accountId), before);
+});
+
+Deno.test("legacy release with no save proof and missing provider receipt stays fenced", async () => {
+  const f = await runFixture();
+  await f.store.transaction((state) => {
+    const a = state.dedicatedV1Allocations.get(f.allocationId)!;
+    a.stage = "releasing";
+    delete a.instanceId;
+  });
+  await f.tick();
+  assert.equal((await f.allocation()).stage, "stopping");
+  assert.equal((await f.owner()).saveStatus, "recovery_required");
+  assert.equal(f.instances.size, 1);
+});
+
+Deno.test("heartbeat stop uses last confirmed time and cannot override a concurrent renewal", async () => {
+  const f = await runFixture();
+  const first = await f.allocation();
+  f.advanceMs(70 * 60_000);
+  await f.service.agentHeartbeat(f.agentToken);
+  await f.service.requestStopBySystem(f.allocationId, "heartbeat_lost", first);
+  assert.equal((await f.allocation()).stage, "ready");
+  const last = f.now().toISOString();
+  f.advanceMs(6 * 60_000);
+  assert.deepEqual((await f.tick()).heartbeatStops, [f.allocationId]);
+  assert.equal((await f.allocation()).stoppedAt, last);
+  f.advanceMs(31 * 60_000);
+  await f.tick();
+  assert.equal((await f.allocation()).usage.actualSeconds, 4200);
+  assert.equal(f.instances.size, 1);
+});
+
+Deno.test("HTTP stopping, rescue acknowledgment, export and owner-confirmed selection", async () => {
+  const f = await runFixture();
+  const auth = async () => ({ sessions: { verify: async () => ({
+    accountId: f.accountId, sessionId: "synthetic", scopes: ["account:read", "account:write"],
+  }) } }) as never;
+  const app = createDedicatedRentalV1Routes(f.service, auth, f.deps);
+  const base = `/v1/dedicated-rental/services/${f.serviceId}`;
+  const headers = { authorization: "Bearer synthetic", "content-type": "application/json" };
+  const agent = (path: string, payload: unknown) => app.request(`/internal/dedicated-v1/${path}`, {
+    method: "POST", headers: { ...headers, authorization: `Bearer ${f.agentToken}` }, body: JSON.stringify(payload),
+  });
+  assert.equal((await agent("stopping", { stopReason: "process_exited" })).status, 200);
+  const meta = { sha256: f.meta.sha256, sizeBytes: f.meta.sizeBytes, recoveryOnly: true };
+  const prep = await agent("snapshot/prepare", meta);
+  assert.equal(prep.status, 200);
+  const grant = await prep.json();
+  assert.equal(grant.recoveryOnly, true);
+  const revisionId = grant.revisionId;
+  for (let i = 0; i < 2; i++) {
+    const commit = await agent("snapshot/commit", { ...meta, revisionId });
+    assert.deepEqual(await commit.json(), { ok: true, recoveryOnly: true, recoveryRevisionId: revisionId });
+  }
+  await f.tick();
+  const dl = await app.request(`${base}/world/download?source=recovery`, { headers });
+  assert.equal((await dl.json()).revisionId, revisionId);
+  const select = (acknowledgeUnverifiedWorld: boolean) => app.request(`${base}/world/recovery/select`, {
+    headers, method: "POST", body: JSON.stringify({ expectedGeneration: 1, revisionId, acknowledgeUnverifiedWorld }),
+  });
+  assert.equal((await select(false)).status, 400);
+  assert.equal((await select(true)).status, 200);
+  assert.equal((await f.owner()).canonical?.revisionId, revisionId);
+});
+
+Deno.test("lost instance receipt cannot assert absence from metadata, retry settles the original duration", async () => {
+  const f = await runFixture();
+  f.advanceMs(62 * 60_000);
+  const { revisionId } = await f.orchestrator.prepareAgentSnapshot(f.meta);
+  await f.orchestrator.commitAgentSnapshot({ ...f.meta, revisionId });
+  await f.store.transaction((state) => { delete state.dedicatedV1Allocations.get(f.allocationId)!.instanceId; });
+  await assert.rejects(f.orchestrator.releaseAllocation(f.allocationId), /identity_unknown/);
+  assert.equal(f.instances.size, 1);
+  assert.equal((await f.allocation()).usage.finalized, false);
+  f.instances.clear();
+  await f.tick();
+  assert.equal((await f.allocation()).usage.actualSeconds, 3720);
+  assert.equal((await f.allocation()).stage, "released");
 });

@@ -57,6 +57,8 @@ export const events = [
   "snapshot_prepare_failed",
   "world_committed",
   "snapshot_committed",
+  "snapshot_recovery_saved",
+  "snapshot_save_failed",
 ] as const;
 function key(domain: string, id: string) {
   return createHash("sha256").update(`lodge:v1:${domain}:${id}`).digest("hex")

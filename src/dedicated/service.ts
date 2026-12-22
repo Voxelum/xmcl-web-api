@@ -131,6 +131,10 @@ export interface DedicatedV1ServiceRecord {
   generation: number;
   activeAllocationId?: string;
   canonical?: DedicatedV1CanonicalSnapshot;
+  previousCanonical?: DedicatedV1CanonicalSnapshot;
+  recoverySnapshot?: DedicatedV1CanonicalSnapshot;
+  lastRecoverySelection?: { generation: number; revisionId: string; selectedAt: string };
+  saveStatus?: "saving" | "saved" | "recovery_required";
   modpack?: DedicatedV1ModpackConfig;
   serverSettings?: DedicatedV1ServerSettings;
   /** Idle auto-stop timeout in minutes (default 20; 0 disables). */
@@ -179,6 +183,7 @@ export interface DedicatedV1Usage {
 }
 
 export interface DedicatedV1PendingUpload {
+  recoveryOnly?: boolean;
   revisionId: string;
   blobKey: string;
   blobRegion?: string;
@@ -213,6 +218,13 @@ export interface DedicatedV1AllocationRecord {
   agentToken?: string;
   pendingUpload?: DedicatedV1PendingUpload;
   savedRevisionId?: string;
+  savedSnapshot?: DedicatedV1CanonicalSnapshot;
+  recoveryOnly?: boolean;
+  /** Compute and world remain fenced; usage can already be settled. */
+  quarantinedAt?: string;
+  startupFailed?: boolean;
+  /** Authorized in the DB before any provider delete. */
+  releaseIntent?: "saved" | "unused_startup";
   lastError?: string;
   lastHeartbeatAt?: string;
   leaseExpiresAt: string;
@@ -747,6 +759,9 @@ export class DedicatedRentalV1Service {
       if (service.status !== "active") {
         throw new AccountError(409, "dedicated_service_not_active");
       }
+      if (service.saveStatus === "recovery_required" || service.saveStatus === "saving") {
+        throw new AccountError(409, "dedicated_world_recovery_required");
+      }
       if (service.offer.availabilityStatus === "coming_soon") {
         throw new AccountError(409, "dedicated_region_unavailable");
       }
@@ -888,6 +903,8 @@ export class DedicatedRentalV1Service {
       };
 
       service.generation = generation;
+      delete service.pendingWorldUpload; // An earlier manual upload cannot supersede this generation.
+      delete service.saveStatus;
       service.activeAllocationId = allocationId;
       service.updatedAt = nowIso;
       state.dedicatedV1Allocations.set(allocationId, allocation);
@@ -941,17 +958,7 @@ export class DedicatedRentalV1Service {
         throw new AccountError(409, "dedicated_no_active_allocation");
       }
 
-      const nowIso = this.now().toISOString();
-      allocation.desiredState = "stop";
-      if (
-        allocation.stage === "ready" ||
-        allocation.stage === "enrolled" ||
-        allocation.stage === "bootstrapping"
-      ) {
-        allocation.stage = "stopping";
-      }
-      allocation.updatedAt = nowIso;
-      service.updatedAt = nowIso;
+      this.markStopping(state, allocation, this.now().toISOString());
 
       const publicAlloc = sanitizeAllocationForPublic(allocation);
       state.idempotencies.set(idempKey, {
@@ -971,27 +978,80 @@ export class DedicatedRentalV1Service {
     );
   }
 
-  /** Marks an active allocation as desiredState="stop" from scheduled lease expiry. */
+  private currentOwner(state: BillingState, alloc: DedicatedV1AllocationRecord) {
+    const service = state.dedicatedV1Services.get(alloc.serviceId);
+    if (!service || service.activeAllocationId !== alloc.allocationId ||
+      service.generation !== alloc.generation || alloc.stage === "released" || alloc.stage === "failed") {
+      throw new AccountError(409, "stale_allocation");
+    }
+    return service;
+  }
+
+  /** Freeze the first billable cutoff, independently of save, DELETE and reconciliation. */
+  private markStopping(state: BillingState, alloc: DedicatedV1AllocationRecord, nowIso: string) {
+    const service = this.currentOwner(state, alloc);
+    if (alloc.stage === "saved" || alloc.stage === "releasing") return;
+    alloc.desiredState = "stop";
+    alloc.stoppedAt ??= nowIso;
+    alloc.stage = "stopping";
+    alloc.updatedAt = nowIso;
+    if (alloc.usage.reachedReadiness || alloc.enrollmentConsumed) {
+      if (service.saveStatus !== "recovery_required") service.saveStatus = "saving";
+    }
+    service.updatedAt = nowIso;
+  }
+
+  async reportAgentStopping(agentToken: string, reason: string, saveFailed = false) {
+    const failure = await this.store.transaction((state) => {
+      const alloc = this.findAllocationByAgentToken(state, agentToken);
+      const service = this.currentOwner(state, alloc);
+      if (alloc.stage === "saved" || alloc.stage === "releasing") return;
+      this.markStopping(state, alloc, this.now().toISOString());
+      alloc.stopReason ??= sanitizeConsoleLine(reason).slice(0, 120);
+      if (reason === "process_exited") alloc.recoveryOnly = true;
+      if (saveFailed) {
+        service.saveStatus = "recovery_required";
+        alloc.lastError = "snapshot_save_failed";
+        return { service: service.serviceId, run: alloc.allocationId };
+      }
+    });
+    if (failure) lodge("snapshot_save_failed", failure);
+    return { ok: true };
+  }
+
   async requestStopBySystem(
     allocationId: string,
     reason: string,
+    observed?: DedicatedV1AllocationRecord,
   ): Promise<DedicatedV1AllocationRecord> {
     return await this.store.transaction((state) => {
       const alloc = state.dedicatedV1Allocations.get(allocationId);
       if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
-      const nowIso = this.now().toISOString();
-      alloc.desiredState = "stop";
-      if (
-        alloc.stage === "ready" ||
-        alloc.stage === "enrolled" ||
-        alloc.stage === "bootstrapping"
-      ) {
-        alloc.stage = "stopping";
+      this.currentOwner(state, alloc);
+      // A successful heartbeat/renewal or save can race a stale scheduled scan.
+      if (observed && (alloc.stage !== observed.stage ||
+        (reason === "heartbeat_lost" && alloc.lastHeartbeatAt !== observed.lastHeartbeatAt) ||
+        (reason === "lease_expired_scheduled_stop" && alloc.leaseExpiresAt !== observed.leaseExpiresAt))) {
+        return sanitizeAllocationForPublic(alloc);
       }
-      alloc.lastError = reason;
-      alloc.updatedAt = nowIso;
-      const service = state.dedicatedV1Services.get(alloc.serviceId);
-      if (service) service.updatedAt = nowIso;
+      if (reason === "legacy_release_unverified" && alloc.stage === "releasing" &&
+        !alloc.releaseIntent && !alloc.savedRevisionId) {
+        alloc.stage = "stopping";
+        alloc.desiredState = "stop";
+        alloc.recoveryOnly = true;
+        this.currentOwner(state, alloc).saveStatus = "recovery_required";
+      }
+      if (alloc.stage !== "saved" && alloc.stage !== "releasing") {
+        const now = this.now();
+        const anchor = reason === "heartbeat_lost" ? alloc.lastHeartbeatAt ?? alloc.readyAt
+          : reason === "lease_expired_scheduled_stop" ? alloc.leaseExpiresAt
+          : alloc.desiredState === "stop" ? alloc.updatedAt : undefined;
+        const cutoff = anchor && Number.isFinite(Date.parse(anchor))
+          ? new Date(Math.min(Date.parse(anchor), now.getTime())) : now;
+        this.markStopping(state, alloc, cutoff.toISOString());
+        alloc.updatedAt = now.toISOString();
+        alloc.lastError = reason;
+      }
       return sanitizeAllocationForPublic(alloc);
     });
   }
@@ -1016,6 +1076,11 @@ export class DedicatedRentalV1Service {
     return await this.store.transaction((state) => {
       const alloc = state.dedicatedV1Allocations.get(input.allocationId);
       if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
+      this.currentOwner(state, alloc);
+      if (alloc.stage === "releasing" || alloc.stage === "saved" ||
+        (input.instanceId && alloc.instanceId && alloc.instanceId !== input.instanceId)) {
+        throw new AccountError(409, "instance_changed");
+      }
       if (input.instanceId) alloc.instanceId = input.instanceId;
       if (input.createTaskUUID) alloc.createTaskUUID = input.createTaskUUID;
       alloc.lastError = input.lastError;
@@ -1036,13 +1101,13 @@ export class DedicatedRentalV1Service {
       const alloc = state.dedicatedV1Allocations.get(input.allocationId);
       if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
       const nowIso = this.now().toISOString();
-      if (!input.providerFound) {
-        if (alloc.stage === "releasing") {
-          alloc.stage = "released";
-          alloc.releasedAt = nowIso;
-        }
-        alloc.updatedAt = nowIso;
+      // Absence alone must not bypass finalization (or race a newly acquired release intent).
+      this.currentOwner(state, alloc);
+      if (!input.providerFound || alloc.stage === "releasing" || alloc.stage === "saved") {
         return sanitizeAllocationForPublic(alloc);
+      }
+      if (input.instanceId && alloc.instanceId && input.instanceId !== alloc.instanceId) {
+        throw new AccountError(409, "instance_changed");
       }
       if (input.instanceId) alloc.instanceId = input.instanceId;
       if (input.ip) alloc.ip = input.ip;
@@ -1118,20 +1183,29 @@ export class DedicatedRentalV1Service {
     });
   }
 
-  /** Marks an allocation as releasing (refuses before saved unless forceEmergency=true). */
+  /** Authorize a specific instance before DELETE. No caller can waive the save proof. */
   async beginRelease(input: {
     allocationId: string;
-    deleteTaskUUID?: string;
-    forceEmergency?: boolean;
+    instanceId?: string;
+    unusedStartup?: boolean;
   }): Promise<DedicatedV1AllocationRecord> {
     return await this.store.transaction((state) => {
       const alloc = state.dedicatedV1Allocations.get(input.allocationId);
       if (!alloc) throw new AccountError(404, "dedicated_allocation_not_found");
-      if (alloc.stage !== "saved" && !input.forceEmergency) {
-        throw new AccountError(409, "refuse_release_before_save");
-      }
+      const service = this.currentOwner(state, alloc);
+      if (alloc.instanceId !== input.instanceId) throw new AccountError(409, "instance_changed");
+      const retry = alloc.stage === "releasing";
+      const unused = (retry ? alloc.releaseIntent === "unused_startup" : input.unusedStartup) &&
+        !alloc.usage.reachedReadiness && !alloc.readyAt && !alloc.pendingUpload &&
+        ((alloc.enrollmentConsumed === false && !alloc.agentToken) || alloc.startupFailed === true);
+      const saved = (alloc.stage === "saved" || retry) && !!alloc.savedRevisionId &&
+        [service.canonical, service.recoverySnapshot].some((s) => s &&
+          s.revisionId === alloc.savedRevisionId && s.allocationId === alloc.allocationId &&
+          s.generation === alloc.generation);
+      if (!unused && !saved) throw new AccountError(409, "refuse_release_before_save");
+      alloc.releaseIntent = saved ? "saved" : "unused_startup";
       alloc.stage = "releasing";
-      if (input.deleteTaskUUID) alloc.deleteTaskUUID = input.deleteTaskUUID;
+      alloc.desiredState = "stop";
       alloc.updatedAt = this.now().toISOString();
       return sanitizeAllocationForPublic(alloc);
     });
@@ -1163,6 +1237,10 @@ export class DedicatedRentalV1Service {
       }
       if (alloc.enrollmentConsumed) {
         throw new AccountError(409, "enrollment_already_consumed");
+      }
+      this.currentOwner(state, alloc);
+      if (alloc.desiredState !== "running" || (alloc.stage !== "creating" && alloc.stage !== "bootstrapping")) {
+        throw new AccountError(409, "allocation_not_starting");
       }
       const nowIso = this.now().toISOString();
       alloc.enrollmentConsumed = true;
@@ -1306,6 +1384,9 @@ export class DedicatedRentalV1Service {
       if (service.activeAllocationId) {
         throw new AccountError(409, "dedicated_service_running");
       }
+      if (service.saveStatus === "recovery_required" || service.saveStatus === "saving") {
+        throw new AccountError(409, "dedicated_world_recovery_required");
+      }
       service.modpack = structuredClone(input.modpack);
       // Give the user a fresh chance after updating/fixing a broken modpack.
       service.recentPreReadyFailures = [];
@@ -1336,6 +1417,15 @@ export class DedicatedRentalV1Service {
     const result = await this.store.transaction((state) => {
       const alloc = this.findAllocationByAgentToken(state, agentToken);
       const nowIso = this.now().toISOString();
+      this.currentOwner(state, alloc);
+      if (alloc.stage === "stopping" || (alloc.stage === "ready" && alloc.desiredState === "stop")) {
+        // Acknowledge so an already running JVM can fetch stop and upload, but never reopen billing.
+        this.markStopping(state, alloc, nowIso);
+        return { allocationId: alloc.allocationId };
+      }
+      if (alloc.stage !== "enrolled" && alloc.stage !== "ready") {
+        throw new AccountError(409, "allocation_not_starting");
+      }
       serviceId = alloc.readyAt ? undefined : alloc.serviceId;
       alloc.stage = "ready";
       alloc.readyAt ??= nowIso;
@@ -1373,7 +1463,10 @@ export class DedicatedRentalV1Service {
     let positive: { service: string; run: string } | undefined;
     const result = await this.store.transaction((state) => {
       const alloc = this.findAllocationByAgentToken(state, agentToken);
-      const service = state.dedicatedV1Services.get(alloc.serviceId);
+      const service = this.currentOwner(state, alloc);
+      if (alloc.stage === "saved" || alloc.stage === "releasing") {
+        throw new AccountError(409, "allocation_already_stopped");
+      }
       const nowDate = this.now();
       const nowMs = nowDate.getTime();
       const nowIso = nowDate.toISOString();
@@ -1423,7 +1516,9 @@ export class DedicatedRentalV1Service {
           .map((n) => n.slice(0, 64));
       }
       if (typeof telemetry?.stopReason === "string" && telemetry.stopReason.trim()) {
-        alloc.stopReason = telemetry.stopReason.trim().slice(0, 120);
+        alloc.stopReason = sanitizeConsoleLine(telemetry.stopReason).slice(0, 120);
+        if (alloc.stopReason === "process_exited") alloc.recoveryOnly = true;
+        this.markStopping(state, alloc, nowIso);
       }
 
       // 4. Rolling lease renewal, low-balance grace period & pool-first reservation top-up
@@ -1606,6 +1701,7 @@ export class DedicatedRentalV1Service {
         }
       }
 
+      if (alloc.desiredState === "stop") this.markStopping(state, alloc, nowIso);
       alloc.updatedAt = nowIso;
       return {
         desiredState: alloc.desiredState,
@@ -1623,6 +1719,7 @@ export class DedicatedRentalV1Service {
   async reportAgentFailure(
     agentToken: string,
     input: {
+      jvmNeverStarted?: boolean;
       error: string;
       consoleLines?: readonly string[];
       diagnostics?: unknown;
@@ -1631,6 +1728,10 @@ export class DedicatedRentalV1Service {
     return await this.store.transaction((state) => {
       const alloc = this.findAllocationByAgentToken(state, agentToken);
       const nowIso = this.now().toISOString();
+      this.currentOwner(state, alloc);
+      if (alloc.stage === "saved" || alloc.stage === "releasing") {
+        throw new AccountError(409, "allocation_already_stopped");
+      }
       alloc.lastError = sanitizeConsoleLine(input.error || "agent_startup_failed");
       if (input.consoleLines && input.consoleLines.length > 0) {
         alloc.consoleTail = appendConsoleTail(
@@ -1638,12 +1739,12 @@ export class DedicatedRentalV1Service {
           input.consoleLines,
         );
       }
-      alloc.desiredState = "stop";
-      alloc.stopReason = "startup_failed";
-      alloc.stoppedAt ??= nowIso;
-      if (!alloc.usage.reachedReadiness && alloc.stage !== "released" && alloc.stage !== "failed") {
-        alloc.stage = "stopping";
-      }
+      this.markStopping(state, alloc, nowIso);
+      // Older agents call /failed even after starting Java. Lack of ready is NOT proof of no writes.
+      alloc.startupFailed = input.jvmNeverStarted === true && !alloc.usage.reachedReadiness &&
+        !alloc.pendingUpload && !alloc.readyAt && !alloc.quarantinedAt && !alloc.recoveryOnly;
+      alloc.stopReason = alloc.usage.reachedReadiness ? "runtime_failed" : "startup_failed";
+      if (!alloc.startupFailed) alloc.recoveryOnly = true;
       const snapshot = sanitizeDiagnosticsInput(input.diagnostics, {
         allocationId: alloc.allocationId,
         capturedAt: nowIso,
@@ -1684,6 +1785,15 @@ export class DedicatedRentalV1Service {
         throw new AccountError(403, "agent_allocation_mismatch");
       }
       const nowIso = this.now().toISOString();
+      this.currentOwner(state, alloc);
+      if (alloc.stage === "saved" || alloc.stage === "releasing") {
+        throw new AccountError(409, "allocation_already_stopped");
+      }
+      if (input.reason === "process_exited") {
+        this.markStopping(state, alloc, nowIso);
+        alloc.recoveryOnly = true;
+        alloc.stopReason = input.reason;
+      }
       if (typeof input.error === "string" && input.error.trim().length > 0) {
         alloc.lastError = sanitizeConsoleLine(input.error);
       }
@@ -2010,6 +2120,50 @@ export class DedicatedRentalV1Service {
     });
   }
 
+  /** Only an explicit, verified owner choice may unblock a completed rescue. No object is deleted. */
+  async selectRecoverySnapshot(input: {
+    accountId: string;
+    serviceId: string;
+    expectedGeneration: number;
+    revisionId: string;
+    verify: (snapshot: DedicatedV1CanonicalSnapshot) => Promise<boolean>;
+  }) {
+    const inspect = (state: BillingState) => {
+      const s = state.dedicatedV1Services.get(input.serviceId);
+      if (!s || s.accountId !== input.accountId) throw new AccountError(404, "dedicated_service_not_found");
+      if (s.activeAllocationId || s.generation !== input.expectedGeneration || s.status !== "active") {
+        throw new AccountError(409, "recovery_state_changed");
+      }
+      const selected = [s.canonical, s.recoverySnapshot, s.previousCanonical]
+        .find((candidate) => candidate?.revisionId === input.revisionId);
+      if (!selected) throw new AccountError(409, "recovery_revision_unknown");
+      const replay = s.lastRecoverySelection?.generation === s.generation &&
+        s.lastRecoverySelection.revisionId === selected.revisionId && s.canonical?.revisionId === selected.revisionId;
+      if (!replay && s.saveStatus !== "recovery_required") throw new AccountError(409, "recovery_state_changed");
+      return { s, selected, replay };
+    };
+    const before = await this.store.read(inspect);
+    if (before.replay) return this.hydrateServiceRecord(before.s);
+    if (!await input.verify(before.selected)) throw new AccountError(409, "snapshot_blob_verification_failed");
+    return await this.store.transaction((state) => {
+      const { s, selected, replay } = inspect(state);
+      if (replay) return this.hydrateServiceRecord(s);
+      if (stableFingerprint(selected) !== stableFingerprint(before.selected) ||
+        s.canonical?.revisionId !== before.s.canonical?.revisionId ||
+        s.recoverySnapshot?.revisionId !== before.s.recoverySnapshot?.revisionId) {
+        throw new AccountError(409, "recovery_state_changed");
+      }
+      if (s.canonical && selected.revisionId !== s.canonical.revisionId) s.previousCanonical = s.canonical;
+      s.canonical = selected;
+      delete s.pendingWorldUpload;
+      // This is a selected restore point, not evidence of a clean stop in this generation.
+      delete s.saveStatus;
+      s.updatedAt = this.now().toISOString();
+      s.lastRecoverySelection = { generation: s.generation, revisionId: selected.revisionId, selectedAt: s.updatedAt };
+      return this.hydrateServiceRecord(s);
+    });
+  }
+
   /** Resets the service's canonical world snapshot so next start generates a fresh world. */
   async resetServiceWorld(input: {
     accountId: string;
@@ -2033,7 +2187,13 @@ export class DedicatedRentalV1Service {
           throw new AccountError(409, "dedicated_service_running");
         }
       }
+      if (service.saveStatus === "recovery_required" || service.saveStatus === "saving") {
+        throw new AccountError(409, "dedicated_world_recovery_required");
+      }
+      if (service.canonical) service.previousCanonical = service.canonical;
       delete service.canonical;
+      delete service.pendingWorldUpload;
+      delete service.saveStatus;
       service.updatedAt = this.now().toISOString();
       return this.hydrateServiceRecord(service);
     });
@@ -2082,7 +2242,10 @@ export class DedicatedRentalV1Service {
         }
       }
       const maxStorageBytes = service.offer.maxStorageGiB * 1024 * 1024 * 1024;
-      if (input.sizeBytes > maxStorageBytes) {
+      if (service.saveStatus === "recovery_required" || service.saveStatus === "saving") {
+        throw new AccountError(409, "dedicated_world_recovery_required");
+      }
+      if (input.sizeBytes > Math.min(maxStorageBytes, 5000 * 1024 * 1024)) {
         throw new AccountError(422, "world_upload_exceeds_quota");
       }
       const nowDate = this.now();
@@ -2187,6 +2350,11 @@ export class DedicatedRentalV1Service {
         throw new AccountError(404, "world_upload_not_found");
       }
       const nowIso = this.now().toISOString();
+      if (service.saveStatus === "recovery_required" || service.saveStatus === "saving") {
+        throw new AccountError(409, "dedicated_world_recovery_required");
+      }
+      if (service.canonical) service.previousCanonical = service.canonical;
+      service.saveStatus = "saved";
       service.canonical = {
         revisionId: this.createId("rev"),
         allocationId: "manual_upload",
@@ -2342,6 +2510,8 @@ export class DedicatedRentalV1Service {
 
   async prepareAgentSnapshot(input: {
     agentToken: string;
+    recoveryOnly?: boolean;
+    stopReason?: string;
     onResolvedService?: (id: string) => void;
     sha256: string;
     sizeBytes: number;
@@ -2354,6 +2524,7 @@ export class DedicatedRentalV1Service {
     regionCode: string;
     allocationId: string;
     serviceId: string;
+    recoveryOnly: boolean;
   }> {
     if (
       !/^[a-f0-9]{64}$/.test(input.sha256) ||
@@ -2365,27 +2536,44 @@ export class DedicatedRentalV1Service {
     return await this.store.transaction((state) => {
       const alloc = this.findAllocationByAgentToken(state, input.agentToken);
       input.onResolvedService?.(alloc.serviceId);
-      const maxStorageBytes = alloc.offer.maxStorageGiB * 1024 * 1024 * 1024;
-      if (input.sizeBytes > maxStorageBytes) {
+      const service = state.dedicatedV1Services.get(alloc.serviceId);
+      if (
+        !service || service.activeAllocationId !== alloc.allocationId ||
+        service.generation !== alloc.generation || alloc.releasedAt ||
+        alloc.savedRevisionId || (service.canonical?.generation ?? -1) > alloc.generation ||
+        (alloc.stage !== "ready" && alloc.stage !== "stopping") ||
+        (alloc.usage.finalized && !(alloc.quarantinedAt && alloc.stage === "stopping"))
+      ) throw new AccountError(409, "snapshot_allocation_inactive");
+      if (input.sizeBytes > Math.min(5000 * 2 ** 20, alloc.offer.maxStorageGiB * 2 ** 30)) {
         throw new AccountError(422, "storage_quota_exceeded");
       }
+      const pending = alloc.pendingUpload;
+      if (pending && (pending.sha256 !== input.sha256 || pending.sizeBytes !== input.sizeBytes)) {
+        throw new AccountError(409, "snapshot_metadata_mismatch");
+      }
+      const recoveryOnly = Boolean(input.recoveryOnly || alloc.recoveryOnly ||
+        pending?.recoveryOnly || alloc.stopReason === "process_exited" ||
+        input.stopReason?.trim() === "process_exited");
       const nowIso = this.now().toISOString();
-      const revisionId = this.createId(`rev_g${alloc.generation}`);
-      const blobKey =
+      const revisionId = pending?.revisionId ?? this.createId(`rev_g${alloc.generation}`);
+      const blobKey = pending?.blobKey ??
         `${input.blobPrefix}/worlds/${alloc.serviceId}/${revisionId}.tar.gz`;
-      const blobRegion = input.resolveBlobRegion
-        ? input.resolveBlobRegion(alloc.offer.regionCode)?.trim() || undefined
-        : undefined;
+      const blobRegion = pending ? pending.blobRegion :
+        input.resolveBlobRegion?.(alloc.offer.regionCode)?.trim() || undefined;
+      this.markStopping(state, alloc, nowIso);
+      alloc.recoveryOnly = recoveryOnly;
       alloc.pendingUpload = {
         revisionId,
         blobKey,
         ...(blobRegion ? { blobRegion } : {}),
         sha256: input.sha256,
         sizeBytes: input.sizeBytes,
-        createdAt: nowIso,
+        recoveryOnly,
+        createdAt: pending?.createdAt ?? nowIso,
       };
       alloc.updatedAt = nowIso;
       return {
+        recoveryOnly,
         revisionId,
         blobKey,
         ...(blobRegion ? { blobRegion } : {}),
@@ -2399,10 +2587,12 @@ export class DedicatedRentalV1Service {
   /**
    * Manifest-last snapshot commit: verifies metadata against pendingUpload,
    * delegates exact Azure Blob byte/SHA-256 verification outside the transaction,
-   * then atomically promotes `service.canonical` and transitions stage -> "saved".
+   * then atomically publishes the canonical or recovery snapshot.
    */
   async commitAgentSnapshot(input: {
     agentToken: string;
+    recoveryOnly?: boolean;
+    stopReason?: string;
     revisionId: string;
     sha256: string;
     sizeBytes: number;
@@ -2412,14 +2602,40 @@ export class DedicatedRentalV1Service {
       sha256: string;
       sizeBytes: number;
     }) => Promise<boolean>;
-  }): Promise<{
-    canonicalRevisionId: string;
-    allocationId: string;
-    serviceId: string;
-  }> {
-    // 1. Read pending upload outside lock before network I/O
-    const preflight = await this.store.read((state) => {
+  }) {
+    const requestedRecovery = input.recoveryOnly === true ||
+      input.stopReason?.trim() === "process_exited";
+    const receipt = (alloc: DedicatedV1AllocationRecord, revisionId: string) => ({
+      allocationId: alloc.allocationId,
+      serviceId: alloc.serviceId,
+      ...(alloc.recoveryOnly
+        ? { recoveryOnly: true as const, recoveryRevisionId: revisionId }
+        : { canonicalRevisionId: revisionId }),
+    });
+    const inspect = (state: BillingState) => {
       const alloc = this.findAllocationByAgentToken(state, input.agentToken);
+      const service = state.dedicatedV1Services.get(alloc.serviceId);
+      if (alloc.savedRevisionId) {
+        const saved = alloc.savedSnapshot ?? (alloc.recoveryOnly
+          ? service?.recoverySnapshot : service?.canonical);
+        if (!saved || saved.allocationId !== alloc.allocationId ||
+          saved.generation !== alloc.generation || saved.revisionId !== input.revisionId ||
+          alloc.savedRevisionId !== input.revisionId || saved.sha256 !== input.sha256 ||
+          saved.sizeBytes !== input.sizeBytes || (requestedRecovery && !alloc.recoveryOnly)) {
+          throw new AccountError(409, "snapshot_metadata_mismatch");
+        }
+        return { replay: receipt(alloc, saved.revisionId) };
+      }
+      if (
+        !service || service.activeAllocationId !== alloc.allocationId ||
+        service.generation !== alloc.generation || alloc.releasedAt ||
+        (service.canonical?.generation ?? -1) > alloc.generation ||
+        (alloc.stage !== "ready" && alloc.stage !== "stopping") ||
+        (alloc.usage.finalized && !(alloc.quarantinedAt && alloc.stage === "stopping"))
+      ) throw new AccountError(409, "snapshot_allocation_inactive");
+      if (input.sizeBytes > Math.min(5000 * 2 ** 20, alloc.offer.maxStorageGiB * 2 ** 30)) {
+        throw new AccountError(422, "storage_quota_exceeded");
+      }
       const pending = alloc.pendingUpload;
       if (!pending || pending.revisionId !== input.revisionId) {
         throw new AccountError(409, "snapshot_pending_not_found");
@@ -2431,11 +2647,14 @@ export class DedicatedRentalV1Service {
         throw new AccountError(409, "snapshot_metadata_mismatch");
       }
       return {
-        allocationId: alloc.allocationId,
-        serviceId: alloc.serviceId,
+        alloc, service, allocationId: alloc.allocationId,
+        generation: alloc.generation, serviceId: alloc.serviceId,
+        recoveryOnly: Boolean(alloc.recoveryOnly || alloc.stopReason === "process_exited"),
         pending: structuredClone(pending),
       };
-    });
+    };
+    const preflight = await this.store.read(inspect);
+    if (preflight.replay) return preflight.replay;
 
     // 2. Streaming SHA-256 verification of Azure Blob bytes BEFORE committing canonical pointer
     const verified = await input.verifyBlobExact({
@@ -2452,21 +2671,27 @@ export class DedicatedRentalV1Service {
 
     // 3. Atomic commit in MongoBillingStore
     const result = await this.store.transaction((state) => {
-      const alloc = this.findAllocationByAgentToken(state, input.agentToken);
-      const pending = alloc.pendingUpload;
+      const current = inspect(state);
+      if (current.replay) return current.replay;
+      const { alloc, service, pending } = current;
       if (
-        !pending ||
+        current.allocationId !== preflight.allocationId ||
+        current.serviceId !== preflight.serviceId ||
+        current.generation !== preflight.generation ||
+        pending.blobKey !== preflight.pending.blobKey ||
+        pending.blobRegion !== preflight.pending.blobRegion ||
+        pending.createdAt !== preflight.pending.createdAt ||
+        pending.recoveryOnly !== preflight.pending.recoveryOnly ||
         pending.revisionId !== preflight.pending.revisionId ||
         pending.sha256 !== preflight.pending.sha256 ||
         pending.sizeBytes !== preflight.pending.sizeBytes
       ) {
         throw new AccountError(409, "snapshot_pending_not_found");
       }
-      const service = state.dedicatedV1Services.get(alloc.serviceId);
-      if (!service) throw new AccountError(404, "dedicated_service_not_found");
-
       const nowIso = this.now().toISOString();
-      service.canonical = {
+      alloc.recoveryOnly = requestedRecovery || current.recoveryOnly ||
+        preflight.recoveryOnly || Boolean(pending.recoveryOnly);
+      const snapshot: DedicatedV1CanonicalSnapshot = {
         revisionId: pending.revisionId,
         allocationId: alloc.allocationId,
         generation: alloc.generation,
@@ -2476,24 +2701,28 @@ export class DedicatedRentalV1Service {
         sizeBytes: pending.sizeBytes,
         committedAt: nowIso,
       };
+      if (alloc.recoveryOnly) {
+        service.recoverySnapshot = snapshot;
+        service.saveStatus = "recovery_required";
+      } else {
+        if (service.canonical) service.previousCanonical = service.canonical;
+        service.canonical = snapshot;
+        service.saveStatus = "saved";
+      }
       service.updatedAt = nowIso;
-
+      alloc.savedSnapshot = structuredClone(snapshot);
       alloc.pendingUpload = undefined;
       alloc.savedRevisionId = pending.revisionId;
       alloc.stage = "saved";
       alloc.stoppedAt ??= nowIso;
       alloc.updatedAt = nowIso;
 
-      return {
-        canonicalRevisionId: pending.revisionId,
-        allocationId: alloc.allocationId,
-        serviceId: alloc.serviceId,
-      };
+      return receipt(alloc, pending.revisionId);
     });
-    lodge("snapshot_committed", {
+    lodge("recoveryOnly" in result ? "snapshot_recovery_saved" : "snapshot_committed", {
       service: result.serviceId,
       run: result.allocationId,
-      revision: result.canonicalRevisionId,
+      revision: input.revisionId,
     });
     return result;
   }
@@ -2512,7 +2741,8 @@ export class DedicatedRentalV1Service {
     allocationId: string;
     reachedReadiness: boolean;
     actualSeconds: number;
-    terminalStage: "released" | "failed";
+    /** Quarantine closes only the running charge, NEVER the active world or provider. */
+    terminalStage: "released" | "failed" | "quarantine" | "close_usage";
   }): Promise<{
     allocation: DedicatedV1AllocationRecord;
     charged: Money;
@@ -2526,7 +2756,33 @@ export class DedicatedRentalV1Service {
         throw new AccountError(404, "dedicated_allocation_not_found");
       }
       const nowIso = this.now().toISOString();
+      if (input.terminalStage === "quarantine") {
+        const owner = this.currentOwner(state, allocation);
+        if (allocation.stage !== "stopping" || !allocation.stoppedAt) {
+          throw new AccountError(409, "quarantine_state_changed");
+        }
+        owner.saveStatus = "recovery_required";
+        owner.updatedAt = nowIso;
+        allocation.quarantinedAt ??= nowIso;
+        allocation.lastError ??= "snapshot_recovery_required";
+      }
+      if (input.terminalStage === "close_usage") {
+        this.currentOwner(state, allocation);
+        if ((allocation.stage !== "saved" && allocation.stage !== "releasing") ||
+          !allocation.stoppedAt || !allocation.savedRevisionId) {
+          throw new AccountError(409, "settlement_state_changed");
+        }
+      }
       if (allocation.usage.finalized) {
+        // A verified late save or delayed provider confirmation must not settle twice.
+        if (allocation.stage === "releasing" &&
+          allocation.releaseIntent === "saved" && input.terminalStage === "released") {
+          const owner = this.currentOwner(state, allocation);
+          allocation.stage = "released";
+          allocation.releasedAt = allocation.updatedAt = nowIso;
+          owner.activeAllocationId = undefined;
+          owner.updatedAt = nowIso;
+        }
         return {
           allocation: structuredClone(allocation),
           charged: {
@@ -2717,12 +2973,27 @@ export class DedicatedRentalV1Service {
         finalized: true,
       };
       allocation.reservedMinor = 0;
+      allocation.updatedAt = nowIso;
+      if (input.terminalStage === "quarantine" || input.terminalStage === "close_usage") {
+        return {
+          allocation: sanitizeAllocationForPublic(allocation),
+          charged: { currency: allocation.offer.currency, amountMinor: settledChargeMinor },
+          releasedReservation: { currency: allocation.offer.currency, amountMinor: unusedMinor },
+        };
+      }
       allocation.stage = input.terminalStage;
       allocation.releasedAt = nowIso;
-      allocation.updatedAt = nowIso;
 
       const service = state.dedicatedV1Services.get(allocation.serviceId);
       if (service) {
+        if (service.activeAllocationId === allocation.allocationId) {
+          if (allocation.releaseIntent === "unused_startup" && service.saveStatus === "saving") {
+            delete service.saveStatus;
+          } else if (reached && allocation.readyAt && !allocation.savedRevisionId) {
+            // Legacy in-flight release: never advertise an unverified generation as safe.
+            service.saveStatus = "recovery_required";
+          }
+        }
         if (
           allocation.diagnostics ||
           allocation.lastError ||

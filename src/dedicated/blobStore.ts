@@ -121,6 +121,9 @@ export function resolveConfiguredBlobRegion(
   return regions[normalized] ? normalized : undefined;
 }
 
+// Keep full-object verification bounded below the Agent's 120s control-plane timeout.
+const DEDICATED_BLOB_TIMEOUT_MS = 90_000;
+
 export async function resolveBlobSigner(
   env: DedicatedV1BlobEnv,
   deps: DedicatedV1BlobDeps,
@@ -153,7 +156,7 @@ export async function resolveBlobSigner(
         container: regionConfig.container,
         accountName: regionConfig.accountName,
         accountKey,
-      });
+      }, DEDICATED_BLOB_TIMEOUT_MS);
       if (!signer) {
         throw new AccountError(
           503,
@@ -178,7 +181,7 @@ export async function resolveBlobSigner(
     container,
     accountName,
     accountKey,
-  });
+  }, DEDICATED_BLOB_TIMEOUT_MS);
   if (!signer) {
     throw new AccountError(503, "azure_blob_not_configured");
   }

@@ -126,20 +126,23 @@ export default {
           if (env.MONGO_CONNECION_STRING) {
             await withScheduledDb(await getCloudflareDb(env, (work) => ctx.waitUntil(work)), async (db) => {
               const billingStore = new MongoBillingStore(db);
-              const plusResult = await new XmclPlusService(
-                billingStore,
-                { currency: env.BILLING_CURRENCY ?? "USD" },
-              ).renewDue(new Date(controller.scheduledTime));
-              console.log({
-                event: "xmcl_plus.renewal.completed",
-                ...plusResult,
-              });
+              let plusFailed = false;
+              try {
+                const plusResult = await new XmclPlusService(
+                  billingStore,
+                  { currency: env.BILLING_CURRENCY ?? "USD" },
+                ).renewDue(new Date(controller.scheduledTime));
+                console.log({ event: "xmcl_plus.renewal.completed", ...plusResult });
+              } catch (error) {
+                plusFailed = true;
+                console.error({ event: "xmcl_plus.renewal.failed", ...workerErrorFields(error) });
+              }
               if (env.MOT_V1_ENABLED === "true") {
+                const { service: dedicatedService, orchestrator: dedicatedOrch } =
+                  createDedicatedRentalRuntime(billingStore, env, {
+                    currency: env.BILLING_CURRENCY ?? "USD",
+                  });
                 try {
-                  const { service: dedicatedService, orchestrator: dedicatedOrch } =
-                    createDedicatedRentalRuntime(billingStore, env, {
-                      currency: env.BILLING_CURRENCY ?? "USD",
-                    });
                   const renewalResult = await dedicatedService.renewDueServices(
                     new Date(controller.scheduledTime),
                   );
@@ -154,11 +157,25 @@ export default {
                     event: "dedicated_v1.monthly_renewal.completed",
                     ...renewalResult,
                   });
+                } catch (error) {
+                  console.error({ event: "dedicated_v1.monthly_renewal.failed", ...workerErrorFields(error) });
+                }
+                try {
                   const sweepResult = await runDedicatedV1ScheduledSweep(
                     dedicatedService,
                     dedicatedOrch,
                     env,
                   );
+                  if (sweepResult.quarantinedUnsaved.length || sweepResult.unverifiedOrphans.length ||
+                    sweepResult.heartbeatStops.length || sweepResult.errors.length) {
+                    console.error({
+                      event: "dedicated_v1.scheduled_sweep.attention_required",
+                      unsaved: sweepResult.quarantinedUnsaved.length,
+                      unknownInstances: sweepResult.unverifiedOrphans.length,
+                      heartbeatStops: sweepResult.heartbeatStops.length,
+                      failures: sweepResult.errors.length,
+                    });
+                  }
                   console.log({
                     event: "dedicated_v1.scheduled_sweep.completed",
                     ...sweepResult,
@@ -170,6 +187,7 @@ export default {
                   });
                 }
               }
+              if (plusFailed) throw new Error("Scheduled Plus renewal failed");
             });
           }
         } catch (error) {

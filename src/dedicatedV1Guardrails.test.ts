@@ -242,7 +242,7 @@ Deno.test("Guardrail 2: world-download egress rate limit (429 on 4th call in 24h
   assert.ok(nextDay.url.includes("world-g2.tar.gz"));
 });
 
-Deno.test("Guardrail 3: sweeper force-releases stuck stopping past 30m and stops ready past 24h TTL", async () => {
+Deno.test("Guardrail 3: quarantine and settle unsaved stops without DELETE; stop ready past 24h TTL", async () => {
   const f = createGuardrailFixture();
   await f.billing.applyAdminOperation({
     operationId: "fund-g3",
@@ -271,7 +271,7 @@ Deno.test("Guardrail 3: sweeper force-releases stuck stopping past 30m and stops
   });
   await f.service.markAgentReady(enrolled1.agentToken);
 
-  // Request stop and advance 31 minutes -> sweeper must force-release stuck stopping
+  // Request stop and advance 31 minutes -> settle usage, but retain world ownership
   await f.service.requestStopBySystem(alloc1.allocationId, "test_stop");
   f.advanceMs(31 * 60_000);
   const resStop = await runDedicatedV1ScheduledSweep(
@@ -281,9 +281,14 @@ Deno.test("Guardrail 3: sweeper force-releases stuck stopping past 30m and stops
     f.deps,
     { now: f.now },
   );
-  assert.deepEqual(resStop.forceReleasedStuckStopping, [alloc1.allocationId]);
+  assert.deepEqual(resStop.forceReleasedStuckStopping, []);
   assert.deepEqual(resStop.quarantinedUnsaved, [alloc1.allocationId]);
-  assert.equal(f.releasedIds.includes(raw1.instanceId!), true);
+  assert.equal(f.releasedIds.includes(raw1.instanceId!), false);
+  const held = await f.service.getAllocationInternal(alloc1.allocationId);
+  assert.equal(held?.stage, "stopping");
+  assert.ok(held?.quarantinedAt);
+  assert.equal(held.usage.finalized, true);
+  assert.equal(held.reservedMinor, 0);
 
   // Second service: ready allocation past 24h maxAllocationTtlMs -> system stop
   const svc2 = await f.service.createService({

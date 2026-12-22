@@ -32,7 +32,7 @@ function createWorldUploadFixture(opts?: {
     createId: (p) => `${p}_${++seq}`,
   });
 
-  const blobs = new Map<string, { sizeBytes: number; region?: string }>();
+  const blobs = new Map<string, { sizeBytes: number; region?: string; sha256?: string }>();
   const presignedCalls: Array<{
     region?: string;
     key: string;
@@ -58,7 +58,8 @@ function createWorldUploadFixture(opts?: {
     verifyExact: (input: { key: string; sha256: string; sizeBytes: number }) => {
       const found = blobs.get(input.key);
       return Promise.resolve(
-        Boolean(found && found.sizeBytes === input.sizeBytes),
+        Boolean(found && found.sizeBytes === input.sizeBytes &&
+          (!found.sha256 || found.sha256 === input.sha256)),
       );
     },
     headObject: (key: string) => {
@@ -462,4 +463,18 @@ Deno.test("dedicated v1 world upload HTTP routes: prepare + commit end-to-end", 
   assert.equal(commitJson.canonical?.sha256, VALID_SHA256);
   assert.equal(commitJson.canonical?.sizeBytes, 8192);
   assert.equal(commitJson.pendingWorldUpload, undefined);
+});
+
+Deno.test("manual upload: equal length cannot substitute for a digest match; reject unrepresentable PUTs", async () => {
+  const f = createWorldUploadFixture();
+  const { serviceId } = await f.createFundedService();
+  const owner = { serviceId, accountId: "acct_upload" };
+  await assert.rejects(f.orchestrator.prepareWorldUpload({
+    ...owner, sha256: VALID_SHA256, sizeBytes: 5000 * 1024 ** 2 + 1,
+  }), /world_upload_exceeds_quota/);
+  const { uploadId } = await f.orchestrator.prepareWorldUpload({ ...owner, sha256: VALID_SHA256, sizeBytes: 100 });
+  const s = (await f.service.getServiceInternal(serviceId))!;
+  f.blobs.set(s.pendingWorldUpload!.blobKey, { sizeBytes: 100, sha256: "f".repeat(64) });
+  await assert.rejects(f.orchestrator.commitWorldUpload({ ...owner, uploadId }), /world_upload_missing_or_size_mismatch/);
+  assert.equal((await f.service.getServiceInternal(serviceId))?.canonical, undefined);
 });

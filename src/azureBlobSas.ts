@@ -312,6 +312,7 @@ function azureTimestamp(value: Date) {
 
 export function createAzureBlobSasSigner(
   config?: Partial<AzureBlobSasConfig>,
+  requestTimeoutMs?: number,
 ): AzureBlobSasSigner | undefined {
   if (
     !config?.endpoint || !config.container || !config.accountName ||
@@ -319,7 +320,7 @@ export function createAzureBlobSasSigner(
   ) {
     return undefined;
   }
-  return new AzureBlobSasSigner(config as AzureBlobSasConfig);
+  return new AzureBlobSasSigner(config as AzureBlobSasConfig, undefined, requestTimeoutMs);
 }
 
 function validateConfig(config: AzureBlobSasConfig) {
