@@ -39,3 +39,24 @@ export function generateKeys(bySuffix) {
   validate(regions(), keys)
   return JSON.stringify(keys)
 }
+
+// Validate the serialized pair in memory before handing it to a secret writer.
+export function validateDeployment(configJson, keysJson) {
+  const parse = (raw, label) => {
+    if (typeof raw !== 'string' || !raw.trim()) throw new Error(`Missing ${label}`)
+    try { return JSON.parse(raw) } catch { throw new Error(`Malformed ${label}`) }
+  }
+  const config = parse(configJson, 'Blob regions')
+  const keys = parse(keysJson, 'Blob region keys')
+  for (const code of Object.values(codes)) {
+    if (!keys?.[code]) throw new Error(`Missing Blob key: ${code}`)
+  }
+  validate(config, keys)
+}
+
+export function generateDeployment(bySuffix) {
+  const config = JSON.stringify(regions())
+  const keys = generateKeys(bySuffix)
+  validateDeployment(config, keys)
+  return { MOT_V1_AZURE_BLOB_REGIONS_JSON: config, MOT_V1_AZURE_BLOB_REGION_KEYS_JSON: keys }
+}

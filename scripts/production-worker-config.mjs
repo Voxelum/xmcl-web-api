@@ -174,6 +174,7 @@ export function validateApiBindingNames(bindings) {
 export function validateWorkerBindingNames(bindings, surface) {
   const requirements = {
     api: REQUIRED_API_BINDINGS,
+    "production-api": [...REQUIRED_API_BINDINGS, "MOT_V1_AZURE_BLOB_REGION_KEYS_JSON"],
     ai: REQUIRED_AI_BINDINGS,
     signaling: REQUIRED_SIGNALING_BINDINGS,
   };

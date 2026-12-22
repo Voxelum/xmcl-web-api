@@ -53,7 +53,7 @@ jobs:
 
       - name: Test Worker config, smoke harness & staging isolation
         run: |
-          node --test scripts/production-worker-config.test.mjs scripts/smoke-workers.test.mjs
+          node --test scripts/prod_blob.test.mjs scripts/production-worker-config.test.mjs scripts/smoke-workers.test.mjs
           node scripts/production-worker-config.mjs --validate-wrangler-isolation
 
       - name: Setup Deno
@@ -241,7 +241,7 @@ jobs:
         run: node scripts/production-worker-config.mjs --env=production --database-only | npx wrangler secret bulk --config apps/signaling/wrangler.toml --env ""
 
       - name: Verify API production bindings
-        run: npx wrangler secret list --config apps/api/wrangler.toml --env "" | node scripts/production-worker-config.mjs --validate-bindings --surface=api
+        run: npx wrangler secret list --config apps/api/wrangler.toml --env "" | node scripts/production-worker-config.mjs --validate-bindings --surface=production-api
 
       - name: Verify AI production bindings
         run: npx wrangler secret list --config apps/ai/wrangler.toml --env "" | node scripts/production-worker-config.mjs --validate-bindings --surface=ai
