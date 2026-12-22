@@ -114,9 +114,10 @@ type HeartbeatResponse struct {
 }
 
 type SaveUploadGrant struct {
-	RevisionID string            `json:"revisionId"`
-	UploadURL  string            `json:"uploadUrl"`
-	Headers    map[string]string `json:"headers,omitempty"`
+	RecoveryOnly bool              `json:"recoveryOnly"`
+	RevisionID   string            `json:"revisionId"`
+	UploadURL    string            `json:"uploadUrl"`
+	Headers      map[string]string `json:"headers,omitempty"`
 }
 
 type Agent struct {
@@ -136,6 +137,9 @@ type Agent struct {
 	mcOOMKilled         bool
 	leaseExpiresAt      int64
 	saveConfirmed       chan struct{}
+	exited              chan struct{}
+	flushStarted        bool
+	flushAfter          time.Time
 	consoleLines        []string
 	unsentConsoleLines  []string
 	ackedCommandIDs     []string
@@ -228,7 +232,7 @@ func main() {
 				ForceAttemptHTTP2:     true,
 			},
 		},
-		saveConfirmed: make(chan struct{}, 8),
+
 		onlinePlayers: make(map[string]struct{}),
 		serverJarPath: filepath.Join(cfg.WorkDir, "server.jar"),
 		worldDir:      filepath.Join(cfg.WorkDir, "game"),
@@ -263,7 +267,9 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	reportPreReadyFailure := func(phaseErr error) error {
 		log.Printf("[agent] pre-ready failure: %v; reporting to control plane and exiting cleanly to avoid restart loop", phaseErr)
-		_ = a.reportFailure(ctx, phaseErr.Error())
+		failureCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = a.reportFailure(failureCtx, phaseErr.Error())
 		return nil
 	}
 
@@ -350,6 +356,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		return reportPreReadyFailure(err)
 	}
 
+	if ctx.Err() != nil {
+		return reportPreReadyFailure(ctx.Err())
+	}
 	// 6. Start Minecraft server process
 	mcStart := time.Now()
 	if err := a.startMinecraft(launchCmd); err != nil {
@@ -362,8 +371,12 @@ func (a *Agent) Run(ctx context.Context) error {
 		readyTimeout = 300 * time.Second
 	}
 	if err := a.waitReady(ctx, readyTimeout); err != nil {
-		_ = a.stopMinecraftGracefully()
-		return reportPreReadyFailure(fmt.Errorf("wait minecraft ready: %w", err))
+		log.Printf("[agent] not ready: %v", err)
+		reason := "process_exited"
+		if ctx.Err() != nil {
+			reason = "signal"
+		}
+		return a.finish(reason, enrollResp.Modpack != nil, true)
 	}
 	log.Printf("[agent] phase=minecraft_boot_to_ready duration=%s port=%d", time.Since(mcStart).Round(time.Millisecond), a.cfg.ServerPort)
 
@@ -374,36 +387,19 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.mu.Unlock()
 
 	if enrollResp.ContinuityNote != "" {
-		a.sendConsole(enrollResp.ContinuityNote)
+		if !a.sendBounded(ctx, enrollResp.ContinuityNote) {
+			return a.finish("signal", enrollResp.Modpack != nil, true)
+		}
 	}
 
 	if err := a.reportReady(ctx); err != nil {
-		return fmt.Errorf("report ready: %w", err)
-	}
-
-	// 8. Heartbeat + local lease watchdog loop
-	stopReason := a.runWatchdogLoop(ctx, 2*time.Second)
-
-	if stopReason == "process_exited" {
-		diagCtx, cancelDiag := context.WithTimeout(ctx, 15*time.Second)
-		if err := a.reportDiagnostics(diagCtx, stopReason); err != nil {
-			log.Printf("[agent] report diagnostics warning: %v", err)
+		reason := "requested_stop"
+		if ctx.Err() != nil {
+			reason = "signal"
 		}
-		cancelDiag()
+		return a.finish(reason, enrollResp.Modpack != nil, true)
 	}
-
-	// 9. Graceful save-all + stop
-	if err := a.stopMinecraftGracefully(); err != nil {
-		log.Printf("[agent] graceful stop warning: %v", err)
-	}
-
-	// 10. Snapshot world/state (excluding re-downloadable runtime jars/libraries/mods when modpack is active)
-	excludeRuntime := enrollResp.Modpack != nil
-	if err := a.saveAndCommitSnapshot(ctx, stopReason, excludeRuntime); err != nil {
-		return fmt.Errorf("save snapshot: %w", err)
-	}
-	log.Printf("[agent] snapshot committed (manifest-last); ready for VM release")
-	return nil
+	return a.finish(a.runWatchdogLoop(ctx, 2*time.Second), enrollResp.Modpack != nil, false)
 }
 
 type LaunchSpec struct {
@@ -769,10 +765,12 @@ func (a *Agent) runWatchdogLoop(ctx context.Context, interval time.Duration) str
 		select {
 		case <-ctx.Done():
 			return "signal"
+		case <-a.exited:
+			return "process_exited"
 		case <-ticker.C:
 			if time.Since(startedAt) >= maxUptime {
 				log.Printf("[agent] hard max uptime (%s) reached; initiating autonomous save-and-exit", maxUptime)
-				_, _ = a.heartbeatWithStopReason(ctx, "max_uptime_reached")
+
 				return "max_uptime_reached"
 			}
 			if time.Now().UnixMilli() >= a.getLeaseExpiresAt() {
@@ -782,10 +780,12 @@ func (a *Agent) runWatchdogLoop(ctx context.Context, interval time.Duration) str
 			// Check idle auto-stop condition
 			if a.shouldIdleAutoStop(time.Now()) {
 				log.Printf("[agent] server idle for %d minutes with 0 players; initiating idle_auto_stop", a.getIdleAutoStopMinutes())
-				_, _ = a.heartbeatWithStopReason(ctx, "idle_auto_stop")
+
 				return "idle_auto_stop"
 			}
-			hb, err := a.heartbeat(ctx)
+			hbCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			hb, err := a.heartbeat(hbCtx)
+			cancel()
 			if err != nil {
 				log.Printf("[agent] heartbeat warning: %v", err)
 				continue
@@ -803,7 +803,12 @@ func (a *Agent) runWatchdogLoop(ctx context.Context, interval time.Duration) str
 				for _, pending := range hb.PendingCommands {
 					cleaned := sanitizeCommandForConsole(pending.Command)
 					if cleaned != "" {
-						a.sendConsole(cleaned)
+						if !a.sendBounded(ctx, cleaned) {
+							if ctx.Err() != nil {
+								return "signal"
+							}
+							return "process_exited"
+						}
 					}
 					if pending.CommandID != "" {
 						acks = append(acks, pending.CommandID)
@@ -847,8 +852,7 @@ func (a *Agent) enroll(ctx context.Context) (*EnrollResponse, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
 	var out EnrollResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -915,12 +919,19 @@ func (a *Agent) heartbeatWithStopReason(ctx context.Context, stopReason string) 
 
 func (a *Agent) reportFailure(ctx context.Context, errMsg string) error {
 	linesCopy, diag := a.snapshotDiagnostics("startup_failed")
-	return a.postAuthedJSON(ctx, "/internal/dedicated-v1/failed", map[string]any{
+	payload := map[string]any{
 		"allocationId": a.cfg.AllocationID,
 		"error":        errMsg,
 		"consoleLines": linesCopy,
 		"diagnostics":  diag,
-	}, nil)
+	}
+	// cmd is assigned only after successful Start and retained through Wait.
+	a.mu.Lock()
+	if a.cmd == nil && !a.mcReady && !a.mcExited && a.mcExitCode == nil && a.mcExitErr == "" && a.mcExitSignal == "" && !a.mcOOMKilled {
+		payload["jvmNeverStarted"] = true
+	}
+	a.mu.Unlock()
+	return a.postAuthedJSON(ctx, "/internal/dedicated-v1/failed", payload, nil)
 }
 
 func (a *Agent) reportDiagnostics(ctx context.Context, reason string) error {
@@ -1213,32 +1224,15 @@ func listModJars(modsDir string, maxEntries int) []string {
 	return names
 }
 
-func (a *Agent) saveAndCommitSnapshot(ctx context.Context, stopReason string, excludeRuntime bool) error {
-	archivePath := filepath.Join(a.cfg.WorkDir, "snapshot.tar.gz")
-	archiveSHA, archiveSize, err := createTarGz(a.worldDir, archivePath, excludeRuntime)
-	if err != nil {
-		return err
-	}
-	defer os.Remove(archivePath)
-
-	var grant SaveUploadGrant
-	if err := a.postAuthedJSON(ctx, "/internal/dedicated-v1/snapshot/prepare", map[string]any{
-		"allocationId": a.cfg.AllocationID,
-		"sha256":       archiveSHA,
-		"sizeBytes":    archiveSize,
-	}, &grant); err != nil {
-		return err
-	}
-
+func (a *Agent) putSnapshot(ctx context.Context, grant SaveUploadGrant, archivePath string, archiveSize int64) error {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-
 	putReq, err := http.NewRequestWithContext(ctx, http.MethodPut, grant.UploadURL, f)
 	if err != nil {
-		return err
+		return errors.New("invalid upload grant")
 	}
 	putReq.ContentLength = archiveSize
 	putReq.Header.Set("Content-Type", "application/gzip")
@@ -1250,21 +1244,16 @@ func (a *Agent) saveAndCommitSnapshot(ctx context.Context, stopReason string, ex
 	}
 	resp, err := a.getDownloadClient().Do(putReq)
 	if err != nil {
-		return fmt.Errorf("upload snapshot: %w", err)
+		return errors.New("upload snapshot transport error")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("upload snapshot status %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		if resp.StatusCode == 401 || resp.StatusCode == 403 {
+			return errExpired
+		}
+		return fmt.Errorf("upload status %d", resp.StatusCode)
 	}
-
-	return a.postAuthedJSON(ctx, "/internal/dedicated-v1/snapshot/commit", map[string]any{
-		"allocationId": a.cfg.AllocationID,
-		"revisionId":   grant.RevisionID,
-		"sha256":       archiveSHA,
-		"sizeBytes":    archiveSize,
-		"stopReason":   stopReason,
-	}, nil)
+	return nil
 }
 
 func (a *Agent) postAuthedJSON(ctx context.Context, path string, payload any, out any) error {
@@ -1284,8 +1273,13 @@ func (a *Agent) postAuthedJSON(ctx context.Context, path string, payload any, ou
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("%s status %d: %s", path, resp.StatusCode, strings.TrimSpace(string(msg)))
+		if path == "/internal/dedicated-v1/snapshot/commit" && resp.StatusCode == http.StatusConflict {
+			data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			if bytes.Contains(data, []byte("snapshot_blob_verification_failed")) {
+				return errBlobMissing
+			}
+		}
+		return fmt.Errorf("%s status %d", path, resp.StatusCode)
 	}
 	if out != nil {
 		return json.NewDecoder(resp.Body).Decode(out)
@@ -1368,7 +1362,7 @@ func (a *Agent) downloadVerified(ctx context.Context, url, dest string, expect H
 func (a *Agent) downloadVerifiedOnce(ctx context.Context, url, dest string, expect HashExpect) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return errors.New("download request failed")
 	}
 	req.Header.Set("User-Agent", "XMCL-Dedicated-Agent/1.0")
 	if a.agentToken != "" && strings.HasPrefix(url, a.cfg.ControlPlaneURL) {
@@ -1376,11 +1370,11 @@ func (a *Agent) downloadVerifiedOnce(ctx context.Context, url, dest string, expe
 	}
 	resp, err := a.getDownloadClient().Do(req)
 	if err != nil {
-		return err
+		return errors.New("download request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GET %s status %d", url, resp.StatusCode)
+		return fmt.Errorf("GET status %d", resp.StatusCode)
 	}
 	tmp := dest + ".tmp"
 	f, err := os.Create(tmp)
@@ -1480,10 +1474,17 @@ func (a *Agent) processConsoleLine(line string, now time.Time) {
 	if strings.Contains(line, ")! For help, type") {
 		a.mcReady = true
 	}
-	if strings.Contains(line, "Saved the game") {
-		select {
-		case a.saveConfirmed <- struct{}{}:
-		default:
+	if a.saveConfirmed != nil && !now.Before(a.flushAfter) {
+		// Vanilla [Server thread/INFO]: and Paper [HH:mm:ss INFO]: share the same messages.
+		line = strings.TrimSpace(line)
+		if strings.HasSuffix(line, ": Saving the game (this may take a moment!)") {
+			a.flushStarted = true
+		}
+		if a.flushStarted && strings.HasSuffix(line, ": Saved the game") {
+			select {
+			case a.saveConfirmed <- struct{}{}:
+			default:
+			}
 		}
 	}
 	if a.onlinePlayers == nil {
@@ -1641,6 +1642,7 @@ func (a *Agent) startMinecraft(spec LaunchSpec) error {
 		return err
 	}
 	a.mu.Lock()
+	a.exited = make(chan struct{})
 	a.cmd = cmd
 	a.stdin = stdin
 	a.mu.Unlock()
@@ -1649,14 +1651,16 @@ func (a *Agent) startMinecraft(spec LaunchSpec) error {
 		scanner := bufio.NewScanner(stdout)
 		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		for scanner.Scan() {
+			observed := time.Now()
 			line := scanner.Text()
 			log.Printf("[mc] %s", line)
-			a.processConsoleLine(line, time.Now())
+			a.processConsoleLine(line, observed)
 		}
 		err := cmd.Wait()
 		exitCode, exitSignal, oomKilled := extractExitStatus(err)
 		a.mu.Lock()
 		a.mcExited = true
+		close(a.exited)
 		a.mcExitCode = exitCode
 		a.mcExitSignal = exitSignal
 		a.mcOOMKilled = oomKilled
@@ -1714,48 +1718,27 @@ func (a *Agent) waitReady(ctx context.Context, timeout time.Duration) error {
 	return errors.New("timed out waiting for minecraft server readiness")
 }
 
-func (a *Agent) sendConsole(cmd string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.stdin != nil {
-		_, _ = io.WriteString(a.stdin, cmd+"\n")
-	}
-}
-
-func (a *Agent) stopMinecraftGracefully() error {
-	a.mu.Lock()
-	exited := a.mcExited
-	cmd := a.cmd
-	a.mu.Unlock()
-	if exited || cmd == nil {
-		return nil
-	}
-
-	a.sendConsole("save-all flush")
+func (a *Agent) sendBounded(ctx context.Context, cmd string) bool {
+	done := make(chan bool, 1)
+	go func() { done <- a.sendConsole(cmd) }()
 	select {
-	case <-a.saveConfirmed:
-		log.Printf("[agent] observed Minecraft 'Saved the game'")
-	case <-time.After(15 * time.Second):
-		log.Printf("[agent] save-all flush confirmation timeout; proceeding with stop")
+	case ok := <-done:
+		return ok
+	case <-ctx.Done():
+	case <-a.exited:
+	case <-time.After(3 * time.Second):
 	}
-
-	a.sendConsole("stop")
-	deadline := time.Now().Add(45 * time.Second)
-	for time.Now().Before(deadline) {
-		a.mu.Lock()
-		done := a.mcExited
-		a.mu.Unlock()
-		if done {
-			return nil
-		}
-		time.Sleep(250 * time.Millisecond)
+	return false
+}
+func (a *Agent) sendConsole(cmd string) bool {
+	a.mu.Lock()
+	in := a.stdin
+	a.mu.Unlock()
+	if in != nil {
+		_, err := io.WriteString(in, cmd+"\n")
+		return err == nil
 	}
-	if cmd.Process != nil {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		time.Sleep(5 * time.Second)
-		_ = cmd.Process.Kill()
-	}
-	return errors.New("forced minecraft shutdown after timeout")
+	return false
 }
 
 func (a *Agent) getLeaseExpiresAt() int64 {
@@ -1794,12 +1777,15 @@ func shouldSkipSnapshotEntry(rel string, excludeRuntime bool) bool {
 }
 
 func createTarGz(srcDir, outPath string, excludeRuntime bool) (string, int64, error) {
+	return archive(context.Background(), srcDir, outPath, excludeRuntime)
+}
+func archive(ctx context.Context, srcDir, outPath string, excludeRuntime bool) (string, int64, error) {
 	f, err := os.Create(outPath)
 	if err != nil {
 		return "", 0, err
 	}
 	h := sha256.New()
-	mw := io.MultiWriter(f, h)
+	mw := io.MultiWriter(contextWriter{ctx, f}, h)
 	gz := gzip.NewWriter(mw)
 	tw := tar.NewWriter(gz)
 
@@ -1818,7 +1804,10 @@ func createTarGz(srcDir, outPath string, excludeRuntime bool) (string, int64, er
 			}
 			return nil
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
 			return nil
 		}
 		hdr, err := tar.FileInfoHeader(info, "")
