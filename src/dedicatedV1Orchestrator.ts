@@ -353,9 +353,19 @@ export class DedicatedV1Orchestrator {
     await syncDnsUpsertForHostname(this.env, this.deps, service?.hostname, ip);
   }
 
-  async syncDnsDeleteForService(serviceId: string): Promise<void> {
-    const service = await this.service.getServiceInternal(serviceId);
-    await syncDnsDeleteForHostname(this.env, this.deps, service?.hostname);
+  async syncDnsDeleteForService(serviceId: string, allocationId?: string): Promise<void> {
+    // The renewal worker supplies only a reclaimed service ID, after release.
+    if (!allocationId) return;
+    try {
+      const hostname = await this.service.beginDnsCleanup(serviceId, allocationId);
+      if (!hostname) return;
+      await syncDnsDeleteForHostname(this.env, this.deps, hostname);
+      await this.service.finishDnsCleanup(serviceId);
+    } catch {
+      // Leave ambiguous names reserved, but don't strand a billable VM or
+      // prevent settlement. Provider errors may contain sensitive details.
+      console.warn(`[dedicated-v1] DNS cleanup incomplete for ${serviceId}`);
+    }
   }
 
   private resolveRegionProfiles() {
@@ -511,7 +521,7 @@ export class DedicatedV1Orchestrator {
 
     if (!found) {
       if (alloc.stage === "releasing") {
-        await this.syncDnsDeleteForService(alloc.serviceId);
+        await this.syncDnsDeleteForService(alloc.serviceId, alloc.allocationId);
         const actualSeconds = computeActualRuntimeSeconds(
           alloc.readyAt,
           alloc.stoppedAt ?? this.now().toISOString(),
@@ -652,8 +662,8 @@ export class DedicatedV1Orchestrator {
       allocationId, instanceId: observed.instanceId, unusedStartup: options.unusedStartup,
     });
 
-    // Best-effort DNS cleanup before VM release so LightNode IP recycling cannot hijack the hostname.
-    await this.syncDnsDeleteForService(alloc.serviceId);
+    // Reserved DNS cleanup before VM release so LightNode IP recycling cannot hijack the hostname.
+    await this.syncDnsDeleteForService(alloc.serviceId, alloc.allocationId);
 
     const provider = await this.getComputeProvider(alloc.offer);
     let deleteTaskUUID = alloc.deleteTaskUUID;
@@ -1007,7 +1017,7 @@ export class DedicatedV1Orchestrator {
     if (!prepared.replaced) {
       return { replaced: false as const, allocation: prepared.allocation };
     }
-    await this.syncDnsDeleteForService(alloc.serviceId);
+    await this.syncDnsDeleteForService(alloc.serviceId, alloc.allocationId);
     if (oldInstanceId) {
       try {
         const provider = await this.getComputeProvider(alloc.offer);

@@ -56,14 +56,8 @@ export async function syncDnsDeleteForHostname(
   if (!hostname) return;
   const dns = await resolveDnsProvider(env, deps);
   if (!dns) return;
-  try {
-    await dns.deleteARecord(hostname);
-  } catch (err) {
-    console.warn(
-      `[dedicated-v1] best-effort DNS delete failed for ${hostname}:`,
-      err instanceof Error ? err.message : String(err),
-    );
-  }
+  // An ambiguous DELETE must not release the label reservation.
+  await dns.deleteARecord(hostname);
 }
 
 export async function syncDnsSubdomainTransition(
@@ -91,13 +85,7 @@ export async function syncDnsSubdomainTransition(
     input.previousHostname &&
     input.previousHostname !== input.nextHostname
   ) {
-    try {
-      await dns.deleteARecord(input.previousHostname);
-    } catch (err) {
-      console.warn(
-        `[dedicated-v1] best-effort DNS delete failed for ${input.previousHostname}:`,
-        err instanceof Error ? err.message : String(err),
-      );
-    }
+    // An ambiguous DELETE must not release the label reservation.
+    await dns.deleteARecord(input.previousHostname);
   }
 }

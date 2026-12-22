@@ -44,6 +44,34 @@ function setupService() {
   };
 }
 
+Deno.test("stop verifies lost commit acknowledgment and concurrent retries freeze cutoff", async () => {
+  const { store, billing, dedicated, advanceSeconds } = setupService();
+  const accountId = "stop-test";
+  await billing.applyAdminOperation({
+    accountId, operationId: "credit", action: "balance_adjust", amountMinor: 1000, reason: "test",
+  });
+  const { serviceId } = await dedicated.createService({
+    accountId, offerId: "dedicated-tpe-4g", offerVersion: 1, name: "SMP", idempotencyKey: "sub",
+  });
+  const { generation } = await dedicated.startService({ accountId, serviceId, idempotencyKey: "start" });
+  const input = { accountId, serviceId, generation, idempotencyKey: "stop" };
+  const transaction = store.transaction.bind(store);
+  store.transaction = async () => { throw new Error("not committed"); };
+  await assert.rejects(dedicated.stopService(input), /not committed/);
+  store.transaction = async (callback) => {
+    await transaction(callback);
+    throw new Error("ack lost");
+  };
+  const first = await dedicated.stopService(input);
+  assert.ok(first.stoppedAt);
+  store.transaction = transaction;
+  advanceSeconds(90);
+  const retries = await Promise.all(["stop", "other", "other"].map((idempotencyKey) =>
+    dedicated.stopService({ ...input, idempotencyKey })
+  ));
+  for (const result of retries) assert.deepEqual(result, first);
+});
+
 Deno.test("DedicatedRentalV1Service: subscribe -> reserve on start -> stop -> 1h minimum settlement & refund", async () => {
   const { billing, dedicated } = setupService();
 

@@ -126,6 +126,7 @@ export interface DedicatedV1ServiceRecord {
   name: string;
   subdomain?: string;
   hostname?: string;
+  dnsCleanupLabel?: string;
   offer: DedicatedV1Offer;
   status: DedicatedV1ServiceStatus;
   generation: number;
@@ -354,6 +355,7 @@ export class DedicatedRentalV1Service {
     state?: BillingState,
   ): DedicatedV1ServiceRecord {
     const cloned = structuredClone(service);
+    delete cloned.dnsCleanupLabel;
     if (cloned.subdomain && this.dnsBaseDomain) {
       cloned.hostname = buildServiceHostname(
         cloned.subdomain,
@@ -372,12 +374,41 @@ export class DedicatedRentalV1Service {
     excludeServiceId?: string,
   ) {
     for (const existing of state.dedicatedV1Services.values()) {
+      // A provider request can outlive cancellation, rename or finalization.
+      if (existing.dnsCleanupLabel === subdomain) {
+        throw new AccountError(409, "subdomain_taken");
+      }
       if (existing.serviceId === excludeServiceId) continue;
       if (existing.status === "cancelled") continue;
       if (existing.subdomain === subdomain) {
         throw new AccountError(409, "subdomain_taken");
       }
     }
+  }
+
+  // Persist the reservation across workers; never expire it on a timer while
+  // an old hostname-only DELETE could still be in flight.
+  async beginDnsCleanup(serviceId: string, allocationId: string) {
+    return await this.store.transaction((state) => {
+      const owner = state.dedicatedV1Services.get(serviceId);
+      if (!owner?.subdomain || owner.status === "cancelled" ||
+        owner.activeAllocationId !== allocationId) return;
+      const hostname = this.hydrateServiceRecord(owner).hostname;
+      if (!hostname || !hostname.startsWith(`${owner.subdomain}.`)) return;
+      // A release retry can settle compute independently. Never issue a
+      // second DELETE or clear the original caller's reservation.
+      if (owner.dnsCleanupLabel) return;
+      this.assertSubdomainAvailable(state, owner.subdomain, serviceId);
+      owner.dnsCleanupLabel = owner.subdomain;
+      return hostname;
+    });
+  }
+
+  async finishDnsCleanup(serviceId: string) {
+    await this.store.transaction((state) => {
+      const owner = state.dedicatedV1Services.get(serviceId);
+      if (owner) delete owner.dnsCleanupLabel;
+    });
   }
 
   listOffers(): { offers: DedicatedV1Offer[]; dnsBaseDomain?: string } {
@@ -658,11 +689,13 @@ export class DedicatedRentalV1Service {
   }
 
   async updateServiceSubdomain(input: {
+    reserveDnsCleanup?: boolean;
     accountId: string;
     serviceId: string;
     subdomain: string;
   }): Promise<{
     service: DedicatedV1ServiceRecord;
+    cleanupReserved?: boolean;
     previousHostname?: string;
     nextHostname?: string;
     activeAllocation?: DedicatedV1AllocationRecord;
@@ -706,6 +739,14 @@ export class DedicatedRentalV1Service {
 
       this.assertSubdomainAvailable(state, nextSubdomain, service.serviceId);
 
+      const cleanupReserved = Boolean(input.reserveDnsCleanup && activeAllocation?.ip &&
+        service.subdomain && previousHostname?.startsWith(`${service.subdomain}.`) &&
+        ["bootstrapping", "enrolled", "ready"].includes(activeAllocation.stage));
+      if (service.dnsCleanupLabel) throw new AccountError(409, "dns_cleanup_pending");
+      if (cleanupReserved && service.subdomain) {
+        this.assertSubdomainAvailable(state, service.subdomain, service.serviceId);
+        service.dnsCleanupLabel = service.subdomain;
+      }
       service.subdomain = nextSubdomain;
       if (nextHostname) {
         service.hostname = nextHostname;
@@ -716,6 +757,7 @@ export class DedicatedRentalV1Service {
 
       return {
         service: this.hydrateServiceRecord(service),
+        cleanupReserved,
         previousHostname,
         nextHostname,
         ...(activeAllocation
@@ -759,6 +801,7 @@ export class DedicatedRentalV1Service {
       if (service.status !== "active") {
         throw new AccountError(409, "dedicated_service_not_active");
       }
+      if (service.dnsCleanupLabel) throw new AccountError(409, "dns_cleanup_pending");
       if (service.saveStatus === "recovery_required" || service.saveStatus === "saving") {
         throw new AccountError(409, "dedicated_world_recovery_required");
       }
@@ -924,6 +967,7 @@ export class DedicatedRentalV1Service {
   async stopService(input: {
     accountId: string;
     serviceId: string;
+    generation?: number;
     idempotencyKey: string;
   }): Promise<DedicatedV1AllocationRecord> {
     const idempKey = scopeKey(
@@ -931,9 +975,12 @@ export class DedicatedRentalV1Service {
       `stop:${input.serviceId}`,
       input.idempotencyKey,
     );
-    const fingerprint = stableFingerprint({ serviceId: input.serviceId });
+    const fingerprint = stableFingerprint({
+      serviceId: input.serviceId,
+      ...(input.generation === undefined ? {} : { generation: input.generation }),
+    });
 
-    return await this.store.transaction((state) => {
+    const replay = (state: BillingState) => {
       const existingIdemp = state.idempotencies.get(idempKey);
       if (existingIdemp) {
         if (existingIdemp.fingerprint !== fingerprint) {
@@ -944,9 +991,17 @@ export class DedicatedRentalV1Service {
         );
       }
 
+    };
+
+    const commit = (state: BillingState) => {
+      const previous = replay(state);
+      if (previous) return previous;
       const service = state.dedicatedV1Services.get(input.serviceId);
       if (!service || service.accountId !== input.accountId) {
         throw new AccountError(404, "dedicated_service_not_found");
+      }
+      if (input.generation !== undefined && service.generation !== input.generation) {
+        throw new AccountError(409, "stale_allocation");
       }
       const allocation = service.activeAllocationId
         ? state.dedicatedV1Allocations.get(service.activeAllocationId)
@@ -958,7 +1013,10 @@ export class DedicatedRentalV1Service {
         throw new AccountError(409, "dedicated_no_active_allocation");
       }
 
-      this.markStopping(state, allocation, this.now().toISOString());
+      this.currentOwner(state, allocation);
+      if (allocation.stage !== "stopping" || !allocation.stoppedAt || allocation.desiredState !== "stop") {
+        this.markStopping(state, allocation, this.now().toISOString());
+      }
 
       const publicAlloc = sanitizeAllocationForPublic(allocation);
       state.idempotencies.set(idempKey, {
@@ -966,7 +1024,16 @@ export class DedicatedRentalV1Service {
         response: publicAlloc,
       });
       return structuredClone(publicAlloc);
-    });
+    };
+    try {
+      return await this.store.transaction(commit);
+    } catch (error) {
+      if (error instanceof AccountError) throw error;
+      // Unknown commit outcome: verify only the durable receipt, never re-target a new run.
+      const receipt = await this.store.read(replay).catch(() => undefined);
+      if (!receipt) throw error;
+      return receipt;
+    }
   }
 
   /** Internal list of all non-terminal allocations (for scheduled orphan & lease sweeper). */
@@ -1405,11 +1472,10 @@ export class DedicatedRentalV1Service {
     state: BillingState,
     token: string,
   ): DedicatedV1AllocationRecord {
-    const alloc = [...state.dedicatedV1Allocations.values()].find(
-      (a) => a.agentToken && safeTokenEqual(a.agentToken, token),
-    );
-    if (!alloc) throw new AccountError(401, "unauthorized");
-    return alloc;
+    for (const alloc of state.dedicatedV1Allocations.values()) {
+      if (alloc.agentToken && safeTokenEqual(alloc.agentToken, token)) return alloc;
+    }
+    throw new AccountError(401, "unauthorized");
   }
 
   async markAgentReady(agentToken: string): Promise<{ allocationId: string }> {
@@ -2009,12 +2075,14 @@ export class DedicatedRentalV1Service {
     serviceId: string;
   }): Promise<{
     service: DedicatedV1ServiceRecord;
-    previousHostname?: string;
   }> {
     return await this.store.transaction((state) => {
       const service = state.dedicatedV1Services.get(input.serviceId);
       if (!service || service.accountId !== input.accountId) {
         throw new AccountError(404, "dedicated_service_not_found");
+      }
+      if (service.status === "cancelled") {
+        return { service: this.hydrateServiceRecord(service) };
       }
       if (service.activeAllocationId) {
         const current = state.dedicatedV1Allocations.get(
@@ -2026,12 +2094,10 @@ export class DedicatedRentalV1Service {
           throw new AccountError(409, "dedicated_service_running");
         }
       }
-      const previousHostname = service.hostname;
       service.status = "cancelled";
       service.updatedAt = this.now().toISOString();
       return {
         service: this.hydrateServiceRecord(service),
-        previousHostname,
       };
     });
   }

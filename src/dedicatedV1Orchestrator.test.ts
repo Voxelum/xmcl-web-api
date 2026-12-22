@@ -48,6 +48,7 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
     createId: (p) => `${p}_${++seq}`,
   });
   const dedicated = new DedicatedRentalV1Service(store, {
+    dnsBaseDomain: "play.test",
     currency: "USD",
     now: () => new Date(clock),
     createId: (p) => `${p}_${++seq}`,
@@ -72,7 +73,18 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
   const blobs = new Map<string, Uint8Array>();
   let lastBootstrapConfig: Record<string, unknown> | undefined;
 
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const deleted: string[] = [];
   const deps: DedicatedV1RuntimeDeps = {
+    dns: {
+      async upsertARecord() {},
+      async deleteARecord(name) {
+        entered.resolve();
+        await resume.promise;
+        deleted.push(name);
+      },
+    },
     now: () => new Date(clock),
     lightnode: {
       submitCreateInstance(input) {
@@ -185,7 +197,7 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
     {
       method: "POST",
       headers: authHeaders("sub-1"),
-      body: JSON.stringify({ offerId: "dedicated-tpe-4g", offerVersion: 1 }),
+      body: JSON.stringify({ offerId: "dedicated-tpe-4g", offerVersion: 1, subdomain: "save-race" }),
     },
     runtimeEnv,
   );
@@ -369,17 +381,40 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
   assert.equal(okCommit.status, 200);
 
   // 9. Release Gen1 -> deletes VM & settles billing (1h minimum = 26 minor, refund 26 minor)
-  const relRes = await app.request(
+  const release = app.request(
     `/v1/dedicated-rental/services/${svc.serviceId}/release`,
     { method: "POST", headers: authHeaders(), body: "{}" },
     runtimeEnv,
   );
+  await Promise.race([entered.promise, Promise.resolve(release).then(() => { throw Error("release skipped DNS"); })]);
+  const concurrent = (action: string) => app.request(
+    `/v1/dedicated-rental/services/${svc.serviceId}/${action}`,
+    { method: "POST", headers: authHeaders("stop-g1"), body: "{}" }, runtimeEnv,
+  );
+  assert.equal((await concurrent("stop")).status, 202);
+  const retry = await concurrent("release");
+  assert.equal(retry.status, 200);
+  const settled = await retry.json();
+  assert.equal(settled.stage, "released");
+  assert.equal(settled.releasedReservation.amountMinor, 26);
+  // Starting the next generation is fenced even after compute has settled.
+  assert.equal((await concurrent("start")).status, 409);
+  const reuse = await app.request("/v1/dedicated-rental/services", {
+    method: "POST", headers: authHeaders("race-reuse"),
+    body: JSON.stringify({ offerId: "dedicated-tpe-4g", offerVersion: 1, subdomain: "save-race" }),
+  }, runtimeEnv);
+  assert.equal(reuse.status, 409);
+  assert.equal(instances.length, 0);
+  assert.deepEqual(deleted, []);
+  resume.resolve();
+  const relRes = await release;
+  assert.deepEqual(deleted, ["save-race.play.test"]);
   assert.equal(relRes.status, 200);
   const rel = await relRes.json();
   assert.equal(rel.stage, "released");
   assert.equal(rel.confirmedAbsent, true);
   assert.equal(rel.charged.amountMinor, 26);
-  assert.equal(rel.releasedReservation.amountMinor, 26);
+  assert.equal(rel.releasedReservation.amountMinor, 0);
   assert.equal((await billing.balance("acc-s2")).available.amountMinor, 575);
 
   // 10. Start Gen2 -> reconcile -> bootstrap -> enroll receives Gen1 restoreUrl + restoreSha256!
@@ -390,6 +425,18 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
   );
   assert.equal(g2Res.status, 202);
   const g2 = await g2Res.json();
+  for (const [query, key, status] of [
+    ["", "stop-g1", 202],
+    ["?generation=1", "late-stop", 409],
+    ["?generation=2", "stop-g1", 409],
+    ["?generation=1&generation=2", "bad-stop", 400],
+  ] as const) {
+    const response = await app.request(
+      `/v1/dedicated-rental/services/${svc.serviceId}/stop${query}`,
+      { method: "POST", headers: authHeaders(key) }, runtimeEnv,
+    );
+    assert.equal(response.status, status);
+  }
 
   await app.request(
     `/v1/dedicated-rental/services/${svc.serviceId}/reconcile`,
@@ -421,7 +468,7 @@ Deno.test("Slice 2 full orchestrated lifecycle (subscribe -> start/create -> rec
   assert.ok(g2Enrolled.restoreUrl.includes(encodeURIComponent(blobKey)));
 });
 
-Deno.test("DedicatedV1Orchestrator syncs Cloudflare DNS on IP discovery, subdomain update, stop, and release", async () => {
+Deno.test("DedicatedV1Orchestrator syncs Cloudflare DNS on IP discovery, subdomain update and defers cleanup until permitted release", async () => {
   let clock = Date.parse("2026-12-12T10:00:00.000Z");
   let seq = 0;
   const store = new MemoryBillingStore();
@@ -589,17 +636,14 @@ Deno.test("DedicatedV1Orchestrator syncs Cloudflare DNS on IP discovery, subdoma
     { op: "delete", fqdn: "alpha-smp.play-staging.xmcl.app" },
   ]);
 
-  // 5. Stop -> deletes A record for beta-smp.play-staging.xmcl.app
+  // 5. Stop must not touch DNS before release
   const stopRes = await app.request(
     `/v1/dedicated-rental/services/${svc.serviceId}/stop`,
     { method: "POST", headers: authHeaders("dns-stop-1") },
     runtimeEnv,
   );
   assert.equal(stopRes.status, 202);
-  assert.deepEqual(dnsOps[dnsOps.length - 1], {
-    op: "delete",
-    fqdn: "beta-smp.play-staging.xmcl.app",
-  });
+  assert.equal(dnsOps.length, 3);
 
   // 6. Customer-provided emergency flags cannot bypass the save gate.
   const relRes = await app.request(
@@ -612,8 +656,5 @@ Deno.test("DedicatedV1Orchestrator syncs Cloudflare DNS on IP discovery, subdoma
     runtimeEnv,
   );
   assert.equal(relRes.status, 409);
-  assert.deepEqual(dnsOps[dnsOps.length - 1], {
-    op: "delete",
-    fqdn: "beta-smp.play-staging.xmcl.app",
-  });
+  assert.equal(dnsOps.length, 3);
 });
