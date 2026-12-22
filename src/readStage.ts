@@ -1,4 +1,18 @@
 export function readEndpoint(method: string, path: string) {
+  if (method === "POST") {
+    if (/^\/v1\/dedicated-rental\/services\/[^/]+\/stop$/.test(path)) {
+      return "stop";
+    }
+    for (const action of ["enroll", "ready", "heartbeat"] as const) {
+      if (path === `/internal/dedicated-v1/${action}`) return action;
+    }
+    if (
+      /^\/v1\/dedicated-rental\/services\/[^/]+\/world\/upload\/(prepare|commit)$/
+        .test(path)
+    ) {
+      return "worldUpload";
+    }
+  }
   if (method !== "GET") return;
   if (path === "/v1/billing/balance") return "balance";
   if (path === "/v1/dedicated-rental/services") return "services";
@@ -12,6 +26,8 @@ const openMilestones = [
   "createdMs",
   "readyMs",
   "connectedMs",
+  "deadlineMs",
+  "connectFailedMs",
 ] as const;
 type Milestone = typeof openMilestones[number];
 type Offsets = Partial<Record<Milestone, number>>;

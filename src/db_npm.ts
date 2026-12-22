@@ -11,6 +11,8 @@ import type { Db, DbFactory, MongoCollection } from "./db.ts";
 let dbPromise: Promise<Db> | undefined;
 const DB_CONNECT_TIMEOUT_MS = 10_000;
 
+class OpenDeadlineError extends Error {}
+
 function withConnectionTimeout<T>(
   operation: Promise<T>,
   timeoutMs: number,
@@ -19,7 +21,11 @@ function withConnectionTimeout<T>(
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(
       () =>
-        reject(new Error(`Mongo connection timed out after ${timeoutMs}ms`)),
+        reject(
+          new OpenDeadlineError(
+            `Mongo connection timed out after ${timeoutMs}ms`,
+          ),
+        ),
       timeoutMs,
     );
   });
@@ -93,6 +99,11 @@ async function connect(
       timing.mark("connectStartMs");
       await connectClient(client, waitUntil);
       timing.mark("connectedMs");
+    } catch (error) {
+      timing.mark(
+        error instanceof OpenDeadlineError ? "deadlineMs" : "connectFailedMs",
+      );
+      throw error;
     } finally {
       // A timed-out handshake can still emit events during deferred cleanup.
       client.off("serverHeartbeatSucceeded", heartbeat);
