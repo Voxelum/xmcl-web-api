@@ -573,6 +573,37 @@ Deno.test("heartbeat stop uses last confirmed time and cannot override a concurr
   assert.equal(f.instances.size, 1);
 });
 
+Deno.test("manual stop with a forced JVM exit settles once and retains a downloadable rescue after cancellation", async () => {
+  const f = await runFixture();
+  const owner = { serviceId: f.serviceId, accountId: f.accountId };
+  f.advanceMs(249_000);
+  await f.stop();
+  f.advanceMs(50_000);
+  const meta = { ...f.meta, recoveryOnly: true };
+  const { revisionId } = await f.orchestrator.prepareAgentSnapshot(meta);
+  await f.orchestrator.commitAgentSnapshot({ ...meta, revisionId });
+  const before = (await f.service.listServices(f.accountId)).services.find((s) => s.serviceId === f.serviceId)!;
+  assert.equal(before.activeAllocation?.stage, "saved");
+  assert.equal(before.activeAllocation?.savedRevisionId, revisionId);
+  assert.equal(before.recoverySnapshot?.allocationId, f.allocationId);
+  assert.equal(before.saveStatus, "recovery_required");
+  await f.tick();
+  await f.tick();
+  assert.equal(f.releasedIds.length, 1);
+  assert.equal((await f.allocation()).usage.actualSeconds, 249);
+  assert.equal((await f.billing.balance(f.accountId)).reserved.amountMinor, 0);
+  await f.service.cancelService(owner);
+  const after = (await f.service.listServices(f.accountId)).services.find((s) => s.serviceId === f.serviceId)!;
+  assert.equal(after.status, "cancelled");
+  assert.equal(after.recoverySnapshot?.revisionId, revisionId);
+  assert.equal(after.canonical, undefined);
+  const rescue = await f.orchestrator.getWorldDownloadUrl({ ...owner, source: "recovery" });
+  assert.equal(rescue.source, "recovery");
+  assert.equal(rescue.revisionId, revisionId);
+  await assert.rejects(f.orchestrator.getWorldDownloadUrl(owner), /snapshot_not_found/);
+  await assert.rejects(f.orchestrator.selectRecoverySnapshot({ ...owner, expectedGeneration: 1, revisionId }), /recovery_state_changed/);
+});
+
 Deno.test("HTTP stopping, rescue acknowledgment, export and owner-confirmed selection", async () => {
   const f = await runFixture();
   const auth = async () => ({ sessions: { verify: async () => ({

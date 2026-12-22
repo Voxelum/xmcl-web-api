@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -319,5 +321,144 @@ func TestNoNeverStartedAfterWait(t *testing.T) {
 	a.mcExited = true
 	if err := a.reportFailure(context.Background(), "exit"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestConsoleOversizeAndBlockedMirror(t *testing.T) {
+	a := &Agent{saveConfirmed: make(chan struct{}, 1), flushStarted: true}
+	s := &consoleSink{agent: a}
+	io.WriteString(s, strings.Repeat("x", 1<<20))
+	io.WriteString(s, "server: Saved the game\n")
+	if len(a.saveConfirmed) != 0 || s.oversized != 1 {
+		t.Fatal("oversize tail accepted")
+	}
+	io.WriteString(s, "server: Saved the game\r\n")
+	if len(a.saveConfirmed) != 1 || s.dropped != 1 {
+		t.Fatal("drain stopped")
+	}
+}
+
+func TestLogQueueBounds(t *testing.T) {
+	q := make(logQueue, 1)
+	io.WriteString(q, strings.Repeat("x", 64*1024+1))
+	io.WriteString(q, "first")
+	io.WriteString(q, "dropped")
+	if len(q) != 1 || string(<-q) != "first" {
+		t.Fatal("expected only the first bounded log entry")
+	}
+}
+
+func TestSlowStopAndEscalation(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		a := &Agent{cfg: Config{WorkDir: t.TempDir()}, worldDir: t.TempDir()}
+		script := `trap 'exit 0' TERM
+ read cmd
+ echo 'server: Saving the game (this may take a moment!)'
+ echo 'server: Saved the game' >&2
+ read cmd
+ echo 'Saving chunks for level overworld'
+ sleep 0.2`
+		grace := 2 * time.Second
+		if force {
+			grace = 20 * time.Millisecond
+			script += "; exit 9"
+		}
+		if err := a.startMinecraft(LaunchSpec{Command: "/bin/sh", Args: []string{"-c", script}}); err != nil {
+			t.Fatal(err)
+		}
+		clean, err := a.stopWithGrace(time.Second, grace, time.Second)
+		if err != nil || clean == force || !a.mcExited || a.mcExitCode == nil || *a.mcExitCode != 0 {
+			t.Fatal(clean, err, a.mcExitCode)
+		}
+	}
+}
+
+func TestLateFlushAndForcedExit(t *testing.T) {
+	for _, mode := range []string{"late", "kill", "inherited"} {
+		t.Run(mode, func(t *testing.T) {
+			a := &Agent{cfg: Config{WorkDir: t.TempDir()}, worldDir: t.TempDir()}
+			script := `trap '' TERM
+ read cmd
+ echo 'server: Saving the game (this may take a moment!)'
+ read cmd
+ echo 'server: Saved the game'
+ `
+			grace := 4 * time.Second
+			switch mode {
+			case "kill":
+				script += "while :; do :; done"
+				grace = 100 * time.Millisecond
+			case "inherited":
+				script += "sleep 3 & exit 0"
+			}
+			if err := a.startMinecraft(LaunchSpec{Command: "/bin/sh", Args: []string{"-c", script}}); err != nil {
+				t.Fatal(err)
+			}
+			clean, err := a.stopWithGrace(10*time.Millisecond, grace, 20*time.Millisecond)
+			if err != nil || clean != (mode == "late") || !a.mcExited {
+				t.Fatal(clean, err)
+			}
+			if mode == "kill" {
+				_, diag := a.snapshotDiagnostics("signal")
+				if !a.agentKilled || a.mcOOMKilled || diag.OOMKilled || *a.mcExitCode != 137 {
+					t.Fatal("kill attribution")
+				}
+			}
+			if mode == "inherited" && a.mcExitErr != exec.ErrWaitDelay.Error() {
+				t.Fatal(a.mcExitErr)
+			}
+		})
+	}
+}
+
+type stalledLog struct{ entered, release chan struct{} }
+
+func (w stalledLog) Write(p []byte) (int, error) {
+	select {
+	case w.entered <- struct{}{}:
+	default:
+	}
+	<-w.release
+	return len(p), nil
+}
+
+func TestPublishWithStalledLogs(t *testing.T) {
+	var attempts atomic.Int32
+	a := testAgent(t, func(w http.ResponseWriter, r *http.Request) {
+		switch filepath.Base(r.URL.Path) {
+		case "prepare":
+			if attempts.Add(1) == 1 {
+				http.Error(w, "retry", 503)
+				return
+			}
+			fmt.Fprintf(w, `{"revisionId":"r","uploadUrl":"http://%s/upload","recoveryOnly":true}`, r.Host)
+		case "commit":
+			fmt.Fprint(w, `{"ok":true,"recoveryRevisionId":"r","recoveryOnly":true}`)
+		}
+	})
+	a.mcExited = true
+	dst := stalledLog{make(chan struct{}, 1), make(chan struct{})}
+	old := log.Writer()
+	defer log.SetOutput(old)
+	defer close(dst.release)
+	drain := installLogs(dst)
+	done := make(chan error, 1)
+	go func() {
+		log.Print("blocked")
+		<-dst.entered
+		for i := 0; i < 256; i++ {
+			log.Print("fill")
+		}
+		err := a.finish("signal", false, false)
+		drain()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil || attempts.Load() != 2 {
+			t.Fatal(err, attempts.Load())
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("logging blocked finish")
 	}
 }

@@ -3,7 +3,6 @@ package main
 import (
 	"archive/tar"
 	"archive/zip"
-	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -136,6 +135,7 @@ type Agent struct {
 	mcExitCode          *int
 	mcExitSignal        string
 	mcOOMKilled         bool
+	agentKilled         bool
 	leaseExpiresAt      int64
 	saveConfirmed       chan struct{}
 	exited              chan struct{}
@@ -210,13 +210,52 @@ func loadAgentConfig(cfgPath string) (Config, error) {
 	return cfg, nil
 }
 
+// The sole consumer can block in stderr without holding the standard logger lock.
+// Bound queued bytes as well as the number of lines. The console parser runs separately.
+type logQueue chan []byte
+
+func (q logQueue) Write(p []byte) (int, error) {
+	if len(p) <= 64*1024 && len(q) < cap(q) {
+		select {
+		case q <- bytes.Clone(p):
+		default:
+		}
+	}
+	return len(p), nil
+}
+
+func installLogs(dst io.Writer) func() {
+	q := make(logQueue, 128)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for p := range q {
+			_, _ = dst.Write(p)
+		}
+	}()
+	log.SetOutput(q)
+	return func() {
+		// SetOutput synchronizes with the logger's writes, not the blocking stderr consumer.
+		log.SetOutput(io.Discard)
+		close(q)
+		select {
+		case <-done:
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
 func main() {
+	drain := installLogs(os.Stderr)
+
 	cfgPath := flag.String("config", "/etc/xmcl-dedicated/agent.json", "agent config path")
 	flag.Parse()
 
 	cfg, err := loadAgentConfig(*cfgPath)
 	if err != nil {
-		log.Fatalf("%v", err)
+		log.Printf("%v", err)
+		drain()
+		os.Exit(1)
 	}
 
 	agent := &Agent{
@@ -243,9 +282,12 @@ func main() {
 	defer stop()
 
 	if err := agent.Run(ctx); err != nil {
-		log.Fatalf("agent failed: %v", err)
+		log.Printf("agent failed: %v", err)
+		drain()
+		os.Exit(1)
 	}
 	log.Printf("agent exited cleanly")
+	drain()
 }
 
 func (a *Agent) Run(ctx context.Context) error {
@@ -1052,6 +1094,7 @@ func (a *Agent) snapshotDiagnostics(reason string) ([]string, *DiagnosticsPayloa
 	}
 	exitSignal := a.mcExitSignal
 	oomKilled := a.mcOOMKilled
+	agentKilled := a.agentKilled
 	a.mu.Unlock()
 
 	tail := allLines
@@ -1060,6 +1103,9 @@ func (a *Agent) snapshotDiagnostics(reason string) ([]string, *DiagnosticsPayloa
 	}
 	linesCopy := append([]string(nil), tail...)
 	diag := collectDiagnostics(a.worldDir, allLines, exitCode, exitSignal, oomKilled)
+	if diag != nil && agentKilled {
+		diag.OOMKilled = false
+	}
 	if diag != nil && reason != "" {
 		diag.Reason = reason
 	}
@@ -1713,6 +1759,51 @@ func (a *Agent) prepareMinecraftFiles(pack *ModpackSpec, settings *ServerSetting
 	return os.WriteFile(propsPath, []byte(merged), 0o644)
 }
 
+// Never let an oversized line stop drainage or parse its tail as a save ACK.
+type consoleSink struct {
+	agent              *Agent
+	line               []byte
+	skipping           bool
+	mirror             chan string
+	oversized, dropped int
+}
+
+func (s *consoleSink) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		part, rest, end := bytes.Cut(p, []byte{'\n'})
+		if !s.skipping {
+			if len(s.line)+len(part) >= 1<<20 {
+				s.skipping = true
+				s.oversized++
+				s.line = nil
+			} else {
+				s.line = append(s.line, part...)
+			}
+		}
+		if end {
+			if !s.skipping {
+				s.emit()
+			}
+			s.skipping = false
+		}
+		p = rest
+	}
+	return n, nil
+}
+
+func (s *consoleSink) emit() {
+	line := strings.TrimSuffix(string(s.line), "\r")
+	s.line = s.line[:0]
+	s.agent.processConsoleLine(line, time.Now())
+	// Local logging is best effort; console state and ACKs are not.
+	select {
+	case s.mirror <- line:
+	default:
+		s.dropped++
+	}
+}
+
 func (a *Agent) startMinecraft(spec LaunchSpec) error {
 	log.Printf("[agent] starting minecraft: %s %s", spec.Command, strings.Join(spec.Args, " "))
 	cmd := exec.Command(spec.Command, spec.Args...)
@@ -1724,11 +1815,11 @@ func (a *Agent) startMinecraft(spec LaunchSpec) error {
 	if err != nil {
 		return err
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	cmd.Stderr = cmd.Stdout
+	// os/exec serializes writes to this shared sink and reaps the JVM
+	// independently of pipe EOF. Bound inherited descriptors after exit.
+	sink := &consoleSink{agent: a, mirror: make(chan string, 64)}
+	cmd.Stdout, cmd.Stderr = sink, sink
+	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -1739,25 +1830,28 @@ func (a *Agent) startMinecraft(spec LaunchSpec) error {
 	a.mu.Unlock()
 
 	go func() {
-		scanner := bufio.NewScanner(stdout)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for scanner.Scan() {
-			observed := time.Now()
-			line := scanner.Text()
+		for line := range sink.mirror {
 			log.Printf("[mc] %s", line)
-			a.processConsoleLine(line, observed)
 		}
+		log.Printf("[agent] console oversized=%d mirror_dropped=%d", sink.oversized, sink.dropped)
+	}()
+	go func() {
 		err := cmd.Wait()
+		if len(sink.line) > 0 && err == nil {
+			sink.emit()
+		}
+		close(sink.mirror)
 		exitCode, exitSignal, oomKilled := extractExitStatus(err)
 		a.mu.Lock()
 		a.mcExited = true
-		close(a.exited)
 		a.mcExitCode = exitCode
 		a.mcExitSignal = exitSignal
+		oomKilled = oomKilled && !a.agentKilled
 		a.mcOOMKilled = oomKilled
 		if err != nil {
 			a.mcExitErr = err.Error()
 		}
+		close(a.exited)
 		a.mu.Unlock()
 		log.Printf("[agent] minecraft process exited (err=%v, exitCode=%v, signal=%s, oom=%v)", err, exitCode, exitSignal, oomKilled)
 	}()
