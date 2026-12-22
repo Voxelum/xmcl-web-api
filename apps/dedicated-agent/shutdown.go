@@ -28,7 +28,7 @@ func (w contextWriter) Write(p []byte) (int, error) {
 }
 
 func (a *Agent) stopping(parent context.Context, reason string, failed bool) {
-	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	ctx, cancel := context.WithTimeout(parent, controlBudget)
 	defer cancel()
 	payload := map[string]any{"stopReason": reason}
 	if failed {
@@ -40,14 +40,16 @@ func (a *Agent) stopping(parent context.Context, reason string, failed bool) {
 }
 
 func (a *Agent) finish(reason string, exclude, unsafe bool) (err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute-3*time.Second)
+	outer, release := context.WithTimeout(context.Background(), 20*time.Minute)
+	defer release()
+	ctx, cancel := context.WithTimeout(outer, 20*time.Minute-3*time.Second)
 	defer cancel()
 	notified := make(chan struct{})
 	go func() { defer close(notified); a.stopping(ctx, reason, false) }()
 	defer func() {
 		<-notified
 		if err != nil {
-			a.stopping(context.Background(), reason, true)
+			a.stopping(outer, reason, true)
 		}
 	}()
 	clean, err := a.stopMinecraftGracefully()

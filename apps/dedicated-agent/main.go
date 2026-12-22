@@ -19,6 +19,7 @@ import (
 	"hash"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"os/exec"
@@ -755,76 +756,36 @@ func (a *Agent) maxUptime() time.Duration {
 	return defaultMaxUptime
 }
 
-func (a *Agent) runWatchdogLoop(ctx context.Context, interval time.Duration) string {
-	startedAt := time.Now()
-	maxUptime := a.maxUptime()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+const controlBudget = 20 * time.Second
 
-	for {
-		select {
-		case <-ctx.Done():
+// Equal jitter, bounded even over long outages. Schedule from completion,
+// not a ticker that accumulates a pending request during slow responses.
+func heartbeatDelay(interval time.Duration, failures int) time.Duration {
+	if failures == 0 {
+		return interval
+	}
+	ceiling := min(30*time.Second, interval<<min(failures, 5))
+	return ceiling/2 + rand.N(ceiling/2)
+}
+
+type heartbeatResult struct {
+	hb      *HeartbeatResponse
+	err     error
+	elapsed time.Duration
+}
+
+func (a *Agent) runWatchdogLoop(parent context.Context, interval time.Duration) string {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	end := time.Now().Add(a.maxUptime())
+	check := func() string {
+		if ctx.Err() != nil {
 			return "signal"
+		}
+		select {
 		case <-a.exited:
 			return "process_exited"
-		case <-ticker.C:
-			if time.Since(startedAt) >= maxUptime {
-				log.Printf("[agent] hard max uptime (%s) reached; initiating autonomous save-and-exit", maxUptime)
-
-				return "max_uptime_reached"
-			}
-			if time.Now().UnixMilli() >= a.getLeaseExpiresAt() {
-				log.Printf("[agent] funded lease expired locally; initiating autonomous stop")
-				return "lease_expired"
-			}
-			// Check idle auto-stop condition
-			if a.shouldIdleAutoStop(time.Now()) {
-				log.Printf("[agent] server idle for %d minutes with 0 players; initiating idle_auto_stop", a.getIdleAutoStopMinutes())
-
-				return "idle_auto_stop"
-			}
-			hbCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			hb, err := a.heartbeat(hbCtx)
-			cancel()
-			if err != nil {
-				log.Printf("[agent] heartbeat warning: %v", err)
-				continue
-			}
-			if hb.LeaseExpiresAt > a.getLeaseExpiresAt() {
-				a.setLeaseExpiresAt(hb.LeaseExpiresAt)
-			}
-			a.mu.Lock()
-			a.idleAutoStopMinutes = hb.IdleAutoStopMinutes
-			a.mu.Unlock()
-
-			// Execute pending console commands and queue acks for next heartbeat
-			if len(hb.PendingCommands) > 0 {
-				var acks []string
-				for _, pending := range hb.PendingCommands {
-					cleaned := sanitizeCommandForConsole(pending.Command)
-					if cleaned != "" {
-						if !a.sendBounded(ctx, cleaned) {
-							if ctx.Err() != nil {
-								return "signal"
-							}
-							return "process_exited"
-						}
-					}
-					if pending.CommandID != "" {
-						acks = append(acks, pending.CommandID)
-					}
-				}
-				if len(acks) > 0 {
-					a.mu.Lock()
-					a.ackedCommandIDs = append(a.ackedCommandIDs, acks...)
-					a.mu.Unlock()
-				}
-			}
-
-			if hb.DesiredState == "stop" {
-				log.Printf("[agent] received desiredState=stop from control plane")
-				return "requested_stop"
-			}
+		default:
 		}
 		a.mu.Lock()
 		exited := a.mcExited
@@ -832,7 +793,137 @@ func (a *Agent) runWatchdogLoop(ctx context.Context, interval time.Duration) str
 		if exited {
 			return "process_exited"
 		}
+		now := time.Now()
+		if !now.Before(end) {
+			return "max_uptime_reached"
+		}
+		if now.UnixMilli() >= a.getLeaseExpiresAt() {
+			return "lease_expired"
+		}
+		if a.shouldIdleAutoStop(now) {
+			return "idle_auto_stop"
+		}
+		return ""
 	}
+	local := time.NewTicker(min(interval, 100*time.Millisecond))
+	defer local.Stop()
+	next := time.NewTimer(interval)
+	defer next.Stop()
+	responses := make(chan heartbeatResult, 1)
+	commands := make(chan bool, 1)
+	var recent []string
+	failures := 0
+	stopping := false
+	for {
+		if reason := check(); reason != "" {
+			return reason
+		}
+		select {
+		case <-ctx.Done():
+			return "signal"
+		case <-a.exited:
+			return "process_exited"
+		case <-local.C:
+		case <-next.C:
+			go func() {
+				started := time.Now()
+				req, done := context.WithTimeout(ctx, controlBudget)
+				defer done()
+				hb, err := a.heartbeat(req)
+				responses <- heartbeatResult{hb, err, time.Since(started)}
+			}()
+		case result := <-responses:
+			// A late renewal must not resurrect an already expired local lease.
+			if reason := check(); reason != "" {
+				return reason
+			}
+			if result.err != nil {
+				failures++
+				delay := heartbeatDelay(interval, failures)
+				if failures&(failures-1) == 0 {
+					log.Printf("[agent] heartbeat unconfirmed consecutive=%d elapsed_ms=%d timeout=%t retry_ms=%d", failures, result.elapsed.Milliseconds(), errors.Is(result.err, context.DeadlineExceeded), delay.Milliseconds())
+				}
+				next.Reset(delay)
+				continue
+			}
+			if failures > 0 {
+				log.Printf("[agent] heartbeat recovered after=%d elapsed_ms=%d", failures, result.elapsed.Milliseconds())
+			}
+			failures = 0
+			hb := result.hb
+			if hb.LeaseExpiresAt > a.getLeaseExpiresAt() {
+				a.setLeaseExpiresAt(hb.LeaseExpiresAt)
+			}
+			a.mu.Lock()
+			a.idleAutoStopMinutes = hb.IdleAutoStopMinutes
+			a.mu.Unlock()
+			stopping = hb.DesiredState == "stop"
+			if len(hb.PendingCommands) == 0 {
+				if stopping {
+					return "requested_stop"
+				}
+				next.Reset(interval)
+				continue
+			}
+			// Only one batch or HTTP exchange is active. The channel handoff
+			// transfers ownership of recent back to the loop after each batch.
+			go func() { commands <- a.executePending(ctx, hb.PendingCommands, &recent) }()
+		case ok := <-commands:
+			if reason := check(); reason != "" {
+				return reason
+			}
+			if !ok {
+				return "process_exited"
+			}
+			if stopping {
+				return "requested_stop"
+			}
+			next.Reset(interval)
+		}
+	}
+}
+
+// ACKs are retried by heartbeatWithStopReason. Re-ACK redeliveries without
+// repeating side effects; this is a bounded process-local window, not durable.
+func (a *Agent) executePending(ctx context.Context, batch []PendingCommand, recent *[]string) bool {
+	seen := make(map[string]bool, len(*recent))
+	for _, id := range *recent {
+		seen[id] = true
+	}
+	queued := make(map[string]bool)
+	a.mu.Lock()
+	for _, id := range a.ackedCommandIDs {
+		queued[id] = true
+	}
+	a.mu.Unlock()
+	for _, p := range batch {
+		if ctx.Err() != nil {
+			return false
+		}
+		id := p.CommandID
+		if queued[id] {
+			continue
+		}
+		if !seen[id] {
+			if cmd := sanitizeCommandForConsole(p.Command); cmd != "" && !a.sendBounded(ctx, cmd) {
+				return false
+			}
+			if id != "" {
+				seen[id] = true
+				*recent = append(*recent, id)
+				if len(*recent) > 512 {
+					*recent = (*recent)[1:]
+				}
+			}
+		}
+		if id != "" {
+			queued[id] = true
+			a.mu.Lock()
+			a.ackedCommandIDs = append(a.ackedCommandIDs, id)
+			a.mu.Unlock()
+		}
+	}
+	return true
 }
 
 func (a *Agent) enroll(ctx context.Context) (*EnrollResponse, error) {
