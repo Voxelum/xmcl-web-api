@@ -28,7 +28,7 @@ func (w contextWriter) Write(p []byte) (int, error) {
 }
 
 func (a *Agent) stopping(parent context.Context, reason string, failed bool) {
-	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	ctx, cancel := context.WithTimeout(parent, controlBudget)
 	defer cancel()
 	payload := map[string]any{"stopReason": reason}
 	if failed {
@@ -40,14 +40,16 @@ func (a *Agent) stopping(parent context.Context, reason string, failed bool) {
 }
 
 func (a *Agent) finish(reason string, exclude, unsafe bool) (err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute-3*time.Second)
+	outer, release := context.WithTimeout(context.Background(), 20*time.Minute)
+	defer release()
+	ctx, cancel := context.WithTimeout(outer, 20*time.Minute-3*time.Second)
 	defer cancel()
 	notified := make(chan struct{})
 	go func() { defer close(notified); a.stopping(ctx, reason, false) }()
 	defer func() {
 		<-notified
 		if err != nil {
-			a.stopping(context.Background(), reason, true)
+			a.stopping(outer, reason, true)
 		}
 	}()
 	clean, err := a.stopMinecraftGracefully()
@@ -69,6 +71,13 @@ func (a *Agent) finish(reason string, exclude, unsafe bool) (err error) {
 
 // Only Wait (not successful signal delivery) establishes that files are quiescent.
 func (a *Agent) stopMinecraftGracefully() (bool, error) {
+	// At most 2x3s writes + 15s flush + 180s stop + 15s TERM + 10s kill
+	// confirmation, leaving >16m within finish for archive and publication.
+	return a.stopWithGrace(15*time.Second, 3*time.Minute, 15*time.Second)
+}
+
+func (a *Agent) stopWithGrace(flushWait, grace, term time.Duration) (bool, error) {
+	started := time.Now()
 	a.mu.Lock()
 	if a.mcExited {
 		a.mu.Unlock()
@@ -86,23 +95,38 @@ func (a *Agent) stopMinecraftGracefully() (bool, error) {
 		flushed = flushSent
 	case <-a.exited:
 		return false, nil
-	case <-time.After(15 * time.Second):
+	case <-time.After(flushWait):
 	}
 	stopSent := a.sendBounded(context.Background(), "stop")
+	log.Printf("[agent] shutdown flush_sent=%t confirmed=%t stop_sent=%t elapsed_ms=%d grace_ms=%d", flushSent, flushed, stopSent, time.Since(started).Milliseconds(), grace.Milliseconds())
 	select {
 	case <-a.exited:
+		// Wait joined the output copier. Check a late ACK even when both channels are ready.
+		if flushSent && !flushed {
+			select {
+			case <-confirmed:
+				flushed = true
+				log.Print("[agent] shutdown late_flush_confirmed=true")
+			default:
+			}
+		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		return stopSent && flushed && a.mcExitCode != nil && *a.mcExitCode == 0 && a.mcExitErr == "", nil
-	case <-time.After(45 * time.Second):
+	case <-time.After(grace):
 	}
-	_ = a.cmd.Process.Signal(syscall.SIGTERM)
+	err := a.cmd.Process.Signal(syscall.SIGTERM)
+	log.Printf("[agent] shutdown escalation=TERM sent=%t elapsed_ms=%d", err == nil, time.Since(started).Milliseconds())
 	select {
 	case <-a.exited:
 		return false, nil
-	case <-time.After(5 * time.Second):
+	case <-time.After(term):
 	}
-	_ = a.cmd.Process.Kill()
+	a.mu.Lock()
+	err = a.cmd.Process.Kill()
+	a.agentKilled = err == nil
+	a.mu.Unlock()
+	log.Printf("[agent] shutdown escalation=KILL sent=%t elapsed_ms=%d", err == nil, time.Since(started).Milliseconds())
 	select {
 	case <-a.exited:
 		return false, nil

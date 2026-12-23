@@ -66,3 +66,15 @@ Deno.test("slow open records first offsets only; fast opens stay silent", async 
     console.warn = warn;
   }
 });
+
+Deno.test("dedicated POST open labels omit service identifiers", () => {
+  const base = "/v1/dedicated-rental/services/private";
+  assert.equal(readEndpoint("POST", `${base}/stop`), "stop");
+  assert.equal(readEndpoint("POST", `${base}/stop/extra`), undefined);
+  for (const action of ["heartbeat", "ready", "enroll"]) {
+    assert.equal(
+      readEndpoint("POST", `/internal/dedicated-v1/${action}`),
+      action,
+    );
+  }
+});

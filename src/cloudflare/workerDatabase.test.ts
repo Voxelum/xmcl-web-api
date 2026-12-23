@@ -220,6 +220,7 @@ Deno.test("Worker db_open isolates overlapping requests and removes only its own
       driverMs: 0,
       connectStartMs: 0,
       createdMs: 10,
+      connectFailedMs: 40,
     });
     clock = 2000;
     balance.gate.resolve();
@@ -253,6 +254,7 @@ Deno.test("Worker db_open isolates overlapping requests and removes only its own
         failed: true,
         elapsedMs: 40,
         createdMs: 10,
+        connectFailedMs: 40,
       }],
       ["api_read_stage", {
         ...common,

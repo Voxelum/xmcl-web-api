@@ -344,7 +344,7 @@ async function sweepSingleAllocation(
     if (ttlExpired) result.maxTtlStops.push(alloc.allocationId);
     if (leaseExpired) result.expiredLeaseStops.push(alloc.allocationId);
     if (lost) result.heartbeatStops.push(alloc.allocationId);
-    await orchestrator.syncDnsDeleteForService(alloc.serviceId);
+    await orchestrator.syncDnsDeleteForService(alloc.serviceId, alloc.allocationId);
   } else if (canAdvanceStartup && !alloc.ip) {
     const rec = await orchestrator.reconcileAllocation(alloc.allocationId);
     if ("ip" in rec && typeof rec.ip === "string" && rec.ip) {

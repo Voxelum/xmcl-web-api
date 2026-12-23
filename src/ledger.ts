@@ -651,10 +651,13 @@ export class MongoBillingStore implements BillingStore {
   }
 
   async read<T>(callback: (state: BillingState) => T): Promise<T> {
-    await this.ensureStateDocument();
-    const document = documentFrom(
-      await this.collection.findOne({ _id: "billing-state-v1" }),
-    );
+    const filter = { _id: "billing-state-v1" };
+    let raw = await this.collection.findOne(filter);
+    if (raw == null) {
+      await this.ensureStateDocument();
+      raw = await this.collection.findOne(filter);
+    }
+    const document = documentFrom(raw);
     if (!document) throw new Error("Billing state document is unavailable");
     return structuredClone(callback(deserializeState(document.state)));
   }
@@ -677,7 +680,7 @@ export class MongoBillingStore implements BillingStore {
     token: string;
     document: BillingStateDocument;
   }> {
-    await this.ensureStateDocument();
+    let ensured = false;
     const deadline = this.now().getTime() + this.lockWaitMs;
     while (this.now().getTime() < deadline) {
       const token = this.createLockToken();
@@ -704,6 +707,13 @@ export class MongoBillingStore implements BillingStore {
       );
       if (document?.lease?.token === token) {
         return { token, document };
+      }
+      // A miss can mean either contention or an empty collection. Never
+      // upsert with the lease predicate or retry a thrown write.
+      if (!ensured) {
+        ensured = true;
+        await this.ensureStateDocument();
+        continue;
       }
       await sleep(25);
     }

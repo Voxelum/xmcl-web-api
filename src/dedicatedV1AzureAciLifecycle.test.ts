@@ -1,6 +1,7 @@
 import {
   assertEquals,
   assertExists,
+  assertRejects,
 } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { MemoryBillingStore } from "./ledger.ts";
 import { BillingService } from "./billing.ts";
@@ -213,6 +214,7 @@ Deno.test("DedicatedV1 Azure ACI container-env end-to-end lifecycle & orphan swe
     },
     deleteARecord: async (hostname) => {
       dnsEvents.push(`delete:${hostname}`);
+      throw new Error("ambiguous DNS failure");
     },
   };
   let sshCalls = 0;
@@ -338,6 +340,17 @@ Deno.test("DedicatedV1 Azure ACI container-env end-to-end lifecycle & orphan swe
     sizeBytes: 2048,
   });
 
+  // The DNS error must not mask a compute failure. Retrying compute must
+  // not repeat a possibly still in-flight hostname-only DELETE.
+  const failOnce = new DedicatedV1Orchestrator(service, env, {
+    ...deps,
+    fetchImpl: (async (url, init) => {
+      if (init?.method === "DELETE") throw new Error("compute unavailable");
+      return await mockFetch(url, init);
+    }) as typeof fetch,
+  });
+  await assertRejects(() => failOnce.releaseAllocation(alloc.allocationId), Error, "compute unavailable");
+  assertEquals(groups.size, 1);
   const rel = await orch.releaseAllocation(alloc.allocationId);
   assertEquals(rel.confirmedAbsent, true);
   assertEquals(rel.stage, "released");
@@ -347,6 +360,12 @@ Deno.test("DedicatedV1 Azure ACI container-env end-to-end lifecycle & orphan swe
     "delete:azure-camp.staging.xmcl.app",
   ]);
   assertEquals(sshCalls, 0);
+
+  await service.cancelService({ accountId: "acct_aci_1", serviceId: sub.serviceId });
+  await assertRejects(() => service.createService({
+    accountId: "acct_aci_1", offerId: "together-camp-tpe", offerVersion: 1,
+    name: "Another", subdomain: "azure-camp", idempotencyKey: "retry-reuse",
+  }), Error, "subdomain_taken");
 
   // 6. Report unverified groups without assigning deletion rights based on the prefix.
   groups.set("xmcl-d1-orphan-999", {

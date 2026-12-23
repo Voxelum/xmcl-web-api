@@ -10,9 +10,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Additional image tag to publish"
+        description: "Main only: additional production tag. Leave empty for staging."
         required: false
-        default: "latest"
+        type: string
+      staging_sha:
+        description: "Non-main branches only: full expected commit SHA for a staging-only build"
+        required: false
         type: string
 
 permissions:
@@ -25,6 +28,36 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve image tags
+        id: tags
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          STAGING_SHA: ${{ inputs.staging_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || exit 1
+          image=ghcr.io/voxelum/xmcl-dedicated-agent
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            # The expected SHA is part of the input: never publish a moving branch tip by accident.
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/* ]] || exit 1
+            [[ -z "$INPUT_TAG" && "$STAGING_SHA" == "$GITHUB_SHA" ]] || exit 1
+            echo "tags=$image:staging-$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A staging dispatch against the wrong ref must fail, not promote to latest.
+          [[ -z "$STAGING_SHA" && "$INPUT_TAG" != staging-* ]] || exit 1
+          [[ -z "$INPUT_TAG" || "$INPUT_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || exit 1
+          {
+            echo "tags<<EOF"
+            echo "$image:latest"
+            echo "$image:sha-$GITHUB_SHA"
+            if [[ -n "$INPUT_TAG" && "$INPUT_TAG" != latest ]]; then
+              echo "$image:$INPUT_TAG"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -45,22 +78,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Resolve image tags
-        id: tags
-        shell: bash
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          {
-            echo "tags<<EOF"
-            echo "ghcr.io/voxelum/xmcl-dedicated-agent:latest"
-            echo "ghcr.io/voxelum/xmcl-dedicated-agent:sha-${GITHUB_SHA}"
-            if [ -n "${INPUT_TAG}" ] && [ "${INPUT_TAG}" != "latest" ]; then
-              echo "ghcr.io/voxelum/xmcl-dedicated-agent:${INPUT_TAG}"
-            fi
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v6

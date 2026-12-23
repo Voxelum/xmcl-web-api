@@ -436,7 +436,7 @@ Deno.test("P1: console logs/commands, failure reporting, settings, world downloa
   const renew2 = await svc.renewDueServices(now());
   assert.deepEqual(renew2.renewed, []);
 
-  // Cancel service -> marks cancelled & deletes DNS
+  // Cancel service -> releases the name without scheduling DNS deletion
   const cancelRes = await app.request(`/v1/dedicated-rental/services/${created.serviceId}/cancel`, {
     method: "POST",
     headers: { authorization: "Bearer tok" },
@@ -444,8 +444,7 @@ Deno.test("P1: console logs/commands, failure reporting, settings, world downloa
   assert.equal(cancelRes.status, 200);
   const cancelJson = await cancelRes.json();
   assert.equal(cancelJson.status, "cancelled");
-  assert.deepEqual(deletedDns, ["my-camp.play-staging.xmcl.app"]);
-
+  assert.deepEqual(deletedDns, []);
   // Paper & Quilt loader resolution
   const paper = await resolveDedicatedLoader(
     { minecraftVersion: "1.21.1", loaderKind: "paper" },
@@ -616,4 +615,89 @@ Deno.test("past_due auto-reclaim: holds subdomain during 14d window, clears on r
   );
   const dStillPastDue = await svc.getService("acc_d", svcD.serviceId);
   assert.equal(dStillPastDue.service.status, "past_due");
+});
+
+Deno.test("first and repeated cancellation never delete DNS after hostname release", async () => {
+  const store = new MemoryBillingStore();
+  let nowMs = Date.parse("2026-04-15T10:00:00.000Z");
+  const now = () => new Date(nowMs);
+  const billing = new BillingService(store, { currency: "USD", rates: [], now });
+  const svc = new DedicatedRentalV1Service(store, {
+    currency: "USD",
+    now,
+    dnsBaseDomain: "play-staging.xmcl.app",
+  });
+  await fundAccount(billing, "acc_p1", 5000, "topup_p1");
+
+  const deletedDns: string[] = [];
+  const deps: DedicatedV1RuntimeDeps = {
+    now,
+    blob: {
+      presign: (key) => Promise.resolve({ url: `https://blob.test/${key}?sig=ok` }),
+      verifyExact: () => Promise.resolve(true),
+    },
+    dns: {
+      upsertARecord: () => Promise.resolve(),
+      deleteARecord: (hostname) => {
+        deletedDns.push(hostname);
+        return Promise.resolve();
+      },
+    },
+  };
+
+  const app = new Hono<AppEnv>();
+  app.route("/", createDedicatedRentalV1Routes(svc, makeAuthResolver("acc_p1"), deps));
+
+  // Create service with subdomain
+  const createRes = await app.request("/v1/dedicated-rental/services", {
+    method: "POST",
+    headers: {
+      authorization: "Bearer tok",
+      "content-type": "application/json",
+      "idempotency-key": "create_p1",
+    },
+    body: JSON.stringify({
+      offerId: "together-camp-tpe",
+      offerVersion: 1,
+      name: "My Camp",
+      subdomain: "my-camp",
+    }),
+  });
+  assert.equal(createRes.status, 201);
+  const created = await createRes.json();
+
+  // Cancel service -> releases the name without scheduling DNS deletion
+  const cancelRes = await app.request(`/v1/dedicated-rental/services/${created.serviceId}/cancel`, {
+    method: "POST",
+    headers: { authorization: "Bearer tok" },
+  });
+  assert.equal(cancelRes.status, 200);
+  const cancelJson = await cancelRes.json();
+  assert.equal(cancelJson.status, "cancelled");
+  assert.deepEqual(deletedDns, []);
+  nowMs += 1000;
+  const replacement = await app.request("/v1/dedicated-rental/services", {
+    method: "POST",
+    headers: {
+      authorization: "Bearer tok",
+      "content-type": "application/json",
+      "idempotency-key": "reuse_p1",
+    },
+    body: JSON.stringify({
+      offerId: "together-camp-tpe", offerVersion: 1,
+      name: "Replacement", subdomain: "my-camp",
+    }),
+  });
+  assert.equal(replacement.status, 201);
+  assert.notEqual((await replacement.json()).serviceId, created.serviceId);
+  const orch = new DedicatedV1Orchestrator(svc, {} as DedicatedV1RuntimeEnv, deps);
+  await orch.syncDnsDeleteForService(created.serviceId);
+  await orch.syncDnsDeleteForService(created.serviceId, "stale-allocation");
+  const retry = await app.request(`/v1/dedicated-rental/services/${created.serviceId}/cancel`, {
+    method: "POST",
+    headers: { authorization: "Bearer tok" },
+  });
+  assert.equal(retry.status, 200);
+  assert.equal((await retry.json()).updatedAt, cancelJson.updatedAt);
+  assert.deepEqual(deletedDns, []);
 });

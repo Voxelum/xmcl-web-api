@@ -374,3 +374,20 @@ Deno.test("MongoBillingStore tolerates legacy sharedHostingSubscriptions and sha
     legacyWatermarkCount: 1,
   });
 });
+
+Deno.test("existing billing state needs no initialization writes", async () => {
+  const db = new FakeDb();
+  const store = new MongoBillingStore(db);
+  await store.transaction(() => {});
+  const c = db.collectionValue;
+  const update = c.updateOne.bind(c);
+  let writes = 0;
+  c.updateOne = (...args) => {
+    writes++;
+    return update(...args);
+  };
+  await store.read(() => {});
+  assert.equal(writes, 0);
+  await store.transaction(() => {});
+  assert.equal(writes, 1); // commit only, besides findOneAndUpdate
+});

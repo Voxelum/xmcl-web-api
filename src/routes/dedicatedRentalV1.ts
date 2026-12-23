@@ -320,10 +320,8 @@ export function createDedicatedRentalV1Routes(
       accountId: principal.accountId,
       serviceId,
     });
-    if (cancelled.previousHostname) {
-      const orch = orchestratorFor(c, svc, orchestratorDeps);
-      await orch.syncDnsDeleteForService(serviceId);
-    }
+    // Cancellation already released the name. Even the first response may
+    // race a new owner; never schedule a hostname-only delete here.
     return c.json(cancelled.service);
   });
 
@@ -473,6 +471,7 @@ export function createDedicatedRentalV1Routes(
     }
     const svc = await serviceFor(c, injected);
     const updated = await svc.updateServiceSubdomain({
+      reserveDnsCleanup: true,
       accountId: principal.accountId,
       serviceId: c.req.param("serviceId"),
       subdomain: body.subdomain,
@@ -486,10 +485,11 @@ export function createDedicatedRentalV1Routes(
     ) {
       const orch = orchestratorFor(c, svc, orchestratorDeps);
       await orch.syncDnsSubdomainChange({
-        previousHostname: updated.previousHostname,
+        previousHostname: updated.cleanupReserved ? updated.previousHostname : undefined,
         nextHostname: updated.nextHostname,
         ip: alloc.ip,
       });
+      if (updated.cleanupReserved) await svc.finishDnsCleanup(updated.service.serviceId);
     }
     return c.json(updated.service);
   });
@@ -659,15 +659,22 @@ export function createDedicatedRentalV1Routes(
   app.post("/v1/dedicated-rental/services/:serviceId/stop", async (c) => {
     const principal = c.get("xmclPrincipal")!;
     requireAccountWrite(principal.scopes);
-    const svc = await serviceFor(c, injected);
-    const serviceId = c.req.param("serviceId");
-    const allocation = await svc.stopService({
+    const generations = c.req.queries("generation") ?? [];
+    const generation = generations.length ? Number(generations[0]) : undefined;
+    if (generation !== undefined && (generations.length !== 1 ||
+      !/^[1-9]\d*$/.test(generations[0]) || !Number.isSafeInteger(generation))) {
+      throw new AccountError(400, "invalid_generation");
+    }
+    const idempotencyKey = requireIdempotencyKey(c);
+    const svc = await measureDedicated("stop.init", () => serviceFor(c, injected));
+    const allocation = await measureDedicated("stop.commit", () => svc.stopService({
       accountId: principal.accountId,
-      serviceId,
-      idempotencyKey: requireIdempotencyKey(c),
-    });
-    const orch = orchestratorFor(c, svc, orchestratorDeps);
-    await orch.syncDnsDeleteForService(serviceId);
+      serviceId: c.req.param("serviceId"),
+      generation,
+      idempotencyKey,
+    }));
+    // releaseAllocation removes DNS before provider deletion. A replay here could
+    // otherwise delete a newer generation's hostname, or fail after commit.
     return c.json(allocation, 202);
   });
 
@@ -743,9 +750,9 @@ export function createDedicatedRentalV1Routes(
         string,
         unknown
       >;
-      const svc = await serviceFor(c, injected);
+      const svc = await measureDedicated("heartbeat.init", () => serviceFor(c, injected));
       return c.json(
-        await svc.agentHeartbeat(token, {
+        await measureDedicated("heartbeat.commit", () => svc.agentHeartbeat(token, {
           consoleLines: Array.isArray(body.consoleLines)
             ? body.consoleLines.filter((l): l is string =>
               typeof l === "string"
@@ -767,7 +774,7 @@ export function createDedicatedRentalV1Routes(
           stopReason: typeof body.stopReason === "string"
             ? body.stopReason
             : undefined,
-        }),
+        })),
       );
     });
 
@@ -909,3 +916,26 @@ async function serviceFor(
 }
 
 export default createDedicatedRentalV1Routes();
+
+// Per-isolate rate limit. No URLs, request data, identifiers or exception strings.
+let nextDedicatedWarning = 0;
+async function measureDedicated<T>(
+  phase: "stop.init" | "stop.commit" | "heartbeat.init" | "heartbeat.commit",
+  run: () => Promise<T>,
+): Promise<T> {
+  const start = Date.now();
+  let failed = false;
+  try {
+    return await run();
+  } catch (error) {
+    failed = !(error instanceof AccountError);
+    throw error;
+  } finally {
+    const now = Date.now();
+    const elapsedMs = now - start;
+    if ((failed || elapsedMs >= 2000) && now >= nextDedicatedWarning) {
+      nextDedicatedWarning = now + 30000;
+      console.warn("dedicated_latency", { phase, elapsedMs, failed });
+    }
+  }
+}
