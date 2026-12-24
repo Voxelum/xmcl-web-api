@@ -38,4 +38,4 @@ jobs:
           deno-version: v2.x
 
       - name: Run Deno unit and route test suite
-        run: deno test --frozen --allow-env --allow-read src apps
+        run: deno test --frozen --allow-env --allow-read src apps scripts/plus-summary.test.ts

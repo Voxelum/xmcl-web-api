@@ -50,7 +50,7 @@ export async function runTranslationScheduledSweep(
   const translateSource = input.translateSource ?? translateScheduledSource;
   const limit = scheduledLimit(config.TRANSLATION_SCHEDULED_BATCH_LIMIT);
   const apiKeys = parseAgnesApiKeys(config.AGNES_API_KEYS);
-  const due = await store.listDue(now, limit);
+  const due = await store.listDue(now, limit, { omitContent: true });
   const result: TranslationScheduledResult = {
     claimed: 0,
     translated: 0,

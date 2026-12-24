@@ -34,7 +34,11 @@ export interface TranslationRecord extends TranslationKey {
 export interface TranslationStore {
   get(key: TranslationKey): Promise<TranslationRecord | undefined>;
   recordAccess(key: TranslationKey, now?: Date): Promise<TranslationRecord>;
-  listDue(now: Date, limit: number): Promise<TranslationRecord[]>;
+  listDue(
+    now: Date,
+    limit: number,
+    options?: { omitContent?: boolean },
+  ): Promise<TranslationRecord[]>;
   claim(
     record: TranslationRecord,
     leaseToken: string,

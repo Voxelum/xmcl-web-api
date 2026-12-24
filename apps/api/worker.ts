@@ -24,6 +24,9 @@ import { XmclPlusService } from "../../src/xmclPlus.ts";
 import { createDedicatedRentalRuntime } from "../../src/dedicatedRuntime.ts";
 import { runDedicatedV1ScheduledSweep } from "../../src/dedicatedV1Sweeper.ts";
 
+import { enqueueLatest, latestCron } from "../../src/latestSync.ts";
+import { latestWebhook } from "../../src/latestWebhook.ts";
+export { LatestSyncObject } from "../../src/latestSync.ts";
 export { AlertCooldownObject } from "../../src/cloudflare/alertCooldown.ts";
 export { DpopReplayObject } from "../../src/cloudflare/dpopReplay.ts";
 
@@ -38,6 +41,9 @@ async function dispatchApiRequest(
       { error: envError, message: "Worker environment configuration is invalid" },
       { status: 503, headers: { "Cache-Control": "no-store" } },
     );
+  }
+  if (new URL(request.url).pathname === "/hooks/github/latest") {
+    return latestWebhook(request, env.LATEST_WEBHOOK_SECRET, (id) => enqueueLatest(env, id));
   }
   if (isRetiredServicePath(request)) {
     return new Response("This API path has been retired", { status: 410 });
@@ -93,6 +99,7 @@ export default {
             });
             return;
           }
+          ctx.waitUntil(latestCron(env));
           if (
             (env.TRANSLATION_DB || env.AZURE_TRANSLATION_TABLE_URL) &&
             env.AGNES_API_KEYS

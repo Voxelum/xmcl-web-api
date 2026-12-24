@@ -73,12 +73,24 @@ async function fetchBlogFeedManifest(
     inFlightFeed = (async () => {
       const response = await fetch(feedUrl, {
         headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(5000),
       });
       if (!response.ok) {
         throw new Error(`Failed to fetch XMCL blog feed: ${response.status}`);
       }
       const manifest = (await response.json()) as BlogFeedManifest;
-      if (!manifest || typeof manifest !== "object" || !manifest.locales) {
+      if (
+        !manifest?.locales || typeof manifest.locales !== "object" ||
+        Array.isArray(manifest.locales) ||
+        !Object.keys(manifest.locales).length ||
+        !Object.values(manifest.locales).every((items) =>
+          Array.isArray(items) && items.every((item) =>
+            typeof item?.title === "string" && item.title.trim().length > 0 &&
+            typeof item.link === "string" && item.link.trim().length > 0
+          )
+        ) ||
+        (manifest.defaultLocale != null && typeof manifest.defaultLocale !== "string")
+      ) {
         throw new Error("Invalid XMCL blog feed manifest");
       }
       const ts = now();
@@ -88,7 +100,20 @@ async function fetchBlogFeedManifest(
         staleUntil: ts + FEED_STALE_MS,
       };
       return manifest;
-    })().finally(() => {
+    })().catch((error) => {
+      // Back off only with a usable snapshot; never extend its hard expiry.
+      const failedAt = now();
+      const stale = cachedFeed && failedAt < cachedFeed.staleUntil;
+      if (cachedFeed && stale) {
+        cachedFeed.freshUntil = Math.min(failedAt + 60_000, cachedFeed.staleUntil);
+      }
+      console.warn({
+        event: "news.feed.refresh_failed",
+        fallback: stale ? "stale" : "none",
+        errorName: error instanceof Error ? error.name : "UnknownError",
+      });
+      throw error;
+    }).finally(() => {
       inFlightFeed = null;
     });
   }
@@ -101,6 +126,14 @@ async function fetchBlogFeedManifest(
     }
     throw error;
   }
+}
+
+// Bound downstream reuse by the original feed lifetime, including stale responses.
+export function newsCacheControl() {
+  const remaining = Math.max(0, Math.floor(((cachedFeed?.staleUntil ?? 0) - Date.now()) / 1000));
+  if (!remaining) return "no-store";
+  const fresh = Math.min(300, remaining);
+  return `public, max-age=${fresh}, stale-while-revalidate=${remaining - fresh}`;
 }
 
 export async function getNews(

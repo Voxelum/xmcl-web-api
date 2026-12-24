@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { getNews } from "../news.ts";
+import { getNews, newsCacheControl } from "../news.ts";
 import type { AppEnv } from "../types.ts";
 
 export default new Hono<AppEnv>().get("/news", async (c) => {
@@ -13,7 +13,7 @@ export default new Hono<AppEnv>().get("/news", async (c) => {
   try {
     const result = await getNews(locale, limit);
     return c.json(result, 200, {
-      "Cache-Control": "public, max-age=300, stale-while-revalidate=3600",
+      "Cache-Control": newsCacheControl(),
       Vary: "Accept-Language",
     });
   } catch (e) {
