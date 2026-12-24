@@ -1,27 +1,36 @@
 import { Hono } from "hono";
-import { gte, lt } from "semver";
-import { getLatest } from "../latest.ts";
+import { gte, lt, valid } from "semver";
+import { getLatest, LatestUnavailable } from "../latest.ts";
+import { readLatest } from "../latestSnapshot.ts";
 import { getConfig } from "../config.ts";
 import type { AppEnv } from "../types.ts";
 
-export default new Hono<AppEnv>().get("/latest", async (c) => {
-  const includePrerelease = c.req.query("prerelease") !== undefined;
-  const version = c.req.query("version") ?? null;
-  const langs = c.req.header("Accept-Language") ?? null;
-
-  const result = await getLatest(
-    includePrerelease,
-    version,
-    langs,
-    getConfig(c).GITHUB_PAT,
-    {
-      gte,
-      lt,
-    },
-  );
-
-  return c.json(result, 200, {
-    "Cache-Control": "public, max-age=300, stale-while-revalidate=86400",
-    "Vary": "Accept-Language",
+export function latestRoute(read = readLatest) {
+  return new Hono<AppEnv>().get("/latest", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const preview = c.req.query("prerelease");
+    const version = c.req.query("version") ?? null;
+    if (version !== null && !valid(version)) {
+      return c.json({ error: "Invalid version" }, 400);
+    }
+    try {
+      const snapshot = await read(c.env);
+      const result = await getLatest(
+        preview !== undefined &&
+          ["", "true", "1"].includes(preview.toLowerCase()),
+        version,
+        c.req.header("Accept-Language") ?? null,
+        snapshot ? undefined : getConfig(c).GITHUB_PAT,
+        { gte, lt },
+        snapshot,
+      );
+      return c.json(result, 200, { Vary: "Accept-Language" });
+    } catch (error) {
+      const failure = error instanceof LatestUnavailable
+        ? error
+        : new LatestUnavailable(503);
+      return c.json({ error: failure.message }, failure.status);
+    }
   });
-});
+}
+export default latestRoute();

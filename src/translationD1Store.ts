@@ -91,11 +91,22 @@ export class D1TranslationStore implements TranslationStore {
     return row;
   }
 
-  async listDue(now: Date, limit: number): Promise<TranslationRecord[]> {
+  async listDue(
+    now: Date,
+    limit: number,
+    options?: { omitContent?: boolean },
+  ): Promise<TranslationRecord[]> {
     if (limit <= 0) return [];
     const timestamp = now.toISOString();
+    // The sweep reads content only from claim RETURNING *, after winning the lease.
+    const projection = options?.omitContent
+      ? `locale, type, project_id, NULL AS content, content_type, source_hash,
+         status, access_count, first_accessed_at, last_accessed_at, next_process_at,
+         updated_at, last_error, lease_token, lease_expires_at, edge_sync_pending,
+         edge_sync_resume_at`
+      : "*";
     const { results } = await this.db.prepare(`
-      SELECT * FROM translations
+      SELECT ${projection} FROM translations
       WHERE next_process_at <= ? AND ${LEASE_AVAILABLE}
       ORDER BY edge_sync_pending DESC, access_count DESC, next_process_at ASC
       LIMIT ?

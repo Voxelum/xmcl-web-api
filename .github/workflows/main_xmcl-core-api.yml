@@ -150,6 +150,10 @@ jobs:
           fi
 
       - name: Synchronize API staging configuration
+        shell: bash
+        env:
+          XMCL_DISCORD_CLIENT_ID: ${{ secrets.STAGING_XMCL_DISCORD_CLIENT_ID }}
+          XMCL_DISCORD_CLIENT_SECRET: ${{ secrets.STAGING_XMCL_DISCORD_CLIENT_SECRET }}
         run: node scripts/production-worker-config.mjs --env=staging | npx wrangler secret bulk --config apps/api/wrangler.toml --env staging
 
       - name: Synchronize AI staging database
@@ -159,7 +163,7 @@ jobs:
         run: node scripts/production-worker-config.mjs --env=staging --database-only | npx wrangler secret bulk --config apps/signaling/wrangler.toml --env staging
 
       - name: Verify API staging bindings
-        run: npx wrangler secret list --config apps/api/wrangler.toml --env staging | node scripts/production-worker-config.mjs --validate-bindings --surface=api
+        run: npx wrangler secret list --config apps/api/wrangler.toml --env staging | node scripts/production-worker-config.mjs --validate-bindings --surface=api --env=staging
 
       - name: Verify AI staging bindings
         run: npx wrangler secret list --config apps/ai/wrangler.toml --env staging | node scripts/production-worker-config.mjs --validate-bindings --surface=ai
@@ -229,6 +233,10 @@ jobs:
           fi
 
       - name: Synchronize API production configuration
+        shell: bash
+        env:
+          XMCL_DISCORD_CLIENT_ID: ${{ secrets.PRODUCTION_XMCL_DISCORD_CLIENT_ID }}
+          XMCL_DISCORD_CLIENT_SECRET: ${{ secrets.PRODUCTION_XMCL_DISCORD_CLIENT_SECRET }}
         run: node scripts/production-worker-config.mjs --env=production | npx wrangler secret bulk --config apps/api/wrangler.toml --env ""
 
       - name: Synchronize CLOUDFLARE_DNS_API_TOKEN to production API Worker
@@ -241,7 +249,7 @@ jobs:
         run: node scripts/production-worker-config.mjs --env=production --database-only | npx wrangler secret bulk --config apps/signaling/wrangler.toml --env ""
 
       - name: Verify API production bindings
-        run: npx wrangler secret list --config apps/api/wrangler.toml --env "" | node scripts/production-worker-config.mjs --validate-bindings --surface=production-api
+        run: npx wrangler secret list --config apps/api/wrangler.toml --env "" | node scripts/production-worker-config.mjs --validate-bindings --surface=production-api --env=production
 
       - name: Verify AI production bindings
         run: npx wrangler secret list --config apps/ai/wrangler.toml --env "" | node scripts/production-worker-config.mjs --validate-bindings --surface=ai

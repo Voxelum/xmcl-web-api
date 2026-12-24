@@ -234,7 +234,10 @@ Deno.test("D1 edge retry preserves the refresh schedule and takes priority in li
       new Set(["cold", "emptyLease", "nullLease"]),
     );
 
-    const reclaimed = (await store.claim(due[0], "retry-edge", future))!;
+    const [thin] = await store.listDue(t2, 1, { omitContent: true });
+    assert.deepEqual(thin, { ...due[0], content: undefined });
+    const reclaimed = (await store.claim(thin, "retry-edge", future))!;
+    assert.ok(reclaimed.content);
     await store.completeEdgeSync(reclaimed);
     const complete = (await store.get(edge))!;
     assert.equal(complete.status, "ready");

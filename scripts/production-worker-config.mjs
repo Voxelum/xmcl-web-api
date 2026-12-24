@@ -14,6 +14,8 @@ export const REQUIRED_DATABASE_BINDINGS = [
   "MONGODB_NAME",
 ];
 
+const discord = ["XMCL_DISCORD_CLIENT_ID", "XMCL_DISCORD_CLIENT_SECRET"];
+
 export const REQUIRED_API_BINDINGS = [
   ...REQUIRED_DATABASE_BINDINGS,
   "XMCL_MULTIPLAYER_TICKET_SECRET",
@@ -144,6 +146,9 @@ export function workerConfig(environment, targetEnv = "production") {
       if (environment[name]?.trim()) config[name] = environment[name].trim();
     }
   }
+  if (discord.some((name) => environment[name]?.trim())) {
+    for (const name of discord) config[name] = requiredValue(environment, name);
+  }
   const githubPat = environment.GITHUB_PAT?.trim();
   if (githubPat) {
     config.GITHUB_PAT = githubPat;
@@ -167,14 +172,15 @@ export function stagingWorkerConfig(environment) {
   return workerConfig(environment, "staging");
 }
 
-export function validateApiBindingNames(bindings) {
-  validateBindingNames(bindings, REQUIRED_API_BINDINGS, "API");
+export function validateApiBindingNames(bindings, targetEnv = "production") {
+  validateWorkerBindingNames(bindings, "api", targetEnv);
 }
 
-export function validateWorkerBindingNames(bindings, surface) {
+export function validateWorkerBindingNames(bindings, surface, targetEnv) {
+  const production = targetEnv !== undefined && normalizeTargetEnvironment(targetEnv) === "production";
   const requirements = {
-    api: REQUIRED_API_BINDINGS,
-    "production-api": [...REQUIRED_API_BINDINGS, "MOT_V1_AZURE_BLOB_REGION_KEYS_JSON"],
+    api: production ? [...REQUIRED_API_BINDINGS, ...discord] : REQUIRED_API_BINDINGS,
+    "production-api": [...REQUIRED_API_BINDINGS, "MOT_V1_AZURE_BLOB_REGION_KEYS_JSON", ...(production ? discord : [])],
     ai: REQUIRED_AI_BINDINGS,
     signaling: REQUIRED_SIGNALING_BINDINGS,
   };
@@ -328,7 +334,7 @@ async function main() {
     }
     const surface = process.argv.find((value) => value.startsWith("--surface="))
       ?.slice("--surface=".length) ?? "api";
-    validateWorkerBindingNames(bindings, surface);
+    validateWorkerBindingNames(bindings, surface, process.argv.find((arg) => arg.startsWith("--env="))?.slice(6) ?? "production");
     return;
   }
   const targetEnv = process.argv.find((value) => value.startsWith("--env="))

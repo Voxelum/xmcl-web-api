@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { gte, lt } from "semver";
-import { getLatest } from "../latest.ts";
+import { readLatest } from "../latestSnapshot.ts";
+import { getLatest, LatestUnavailable } from "../latest.ts";
 import { getConfig } from "../config.ts";
 import type { AppEnv } from "../types.ts";
 
@@ -10,17 +11,39 @@ const PUBLISHER =
   "CN=SignPath Foundation, O=SignPath Foundation, L=Lewes, S=Delaware, C=US";
 
 // Generates the AppInstaller manifest for the latest stable launcher release.
-export default new Hono<AppEnv>().get("/appinstaller", async (c) => {
-  const origin = new URL(c.req.url).origin;
-  const manifestUri = `${origin}/appinstaller`;
-  const latest = await getLatest(false, null, null, getConfig(c).GITHUB_PAT, {
-    gte,
-    lt,
-  });
-  const tag = latest?.tag_name ?? "v0.0.0";
-  const version = tag.startsWith("v") ? tag.substring(1) : tag;
+export function installerRoute(read = readLatest) {
+  return new Hono<AppEnv>().get("/appinstaller", async (c) => {
+    const origin = new URL(c.req.url).origin;
+    const manifestUri = `${origin}/appinstaller`;
+    c.header("Cache-Control", "no-store");
+    try {
+      const snapshot = await read(c.env);
+      const latest = await getLatest(
+        false,
+        null,
+        null,
+        snapshot ? undefined : getConfig(c).GITHUB_PAT,
+        {
+          gte,
+          lt,
+        },
+        snapshot,
+      );
+      const tag = latest.tag_name;
+      const version = tag.startsWith("v") ? tag.substring(1) : tag;
 
-  const xml = `<?xml version="1.0" encoding="utf-8"?>
+      if (
+        snapshot && (
+          !/^v\d+\.\d+\.\d+$/.test(tag) ||
+          version.split(".").some((part) => Number(part) > 65535) ||
+          !latest.assets.some((asset) =>
+            asset.name === `xmcl-${version}-win32-x64.appx` &&
+            (!("state" in asset) || asset.state === "uploaded")
+          )
+        )
+      ) throw new LatestUnavailable(503);
+
+      const xml = `<?xml version="1.0" encoding="utf-8"?>
 <AppInstaller
     xmlns="http://schemas.microsoft.com/appx/appinstaller/2018"
     Version="${version}.0"
@@ -35,8 +58,15 @@ export default new Hono<AppEnv>().get("/appinstaller", async (c) => {
     </UpdateSettings>
 </AppInstaller>`;
 
-  return c.body(xml, 200, {
-    "Content-Type": "application/appinstaller",
-    "Cache-Control": "public, max-age=300",
+      return c.body(xml, 200, {
+        "Content-Type": "application/appinstaller",
+      });
+    } catch (e) {
+      return c.text(
+        "Manifest unavailable",
+        e instanceof LatestUnavailable ? e.status : 503,
+      );
+    }
   });
-});
+}
+export default installerRoute();

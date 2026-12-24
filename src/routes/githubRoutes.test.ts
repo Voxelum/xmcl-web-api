@@ -32,7 +32,7 @@ Deno.test("GitHub-backed public routes publish bounded cache behavior", async ()
     assert.equal(latest.status, 200);
     assert.equal(
       latest.headers.get("cache-control"),
-      "public, max-age=300, stale-while-revalidate=86400",
+      "no-store",
     );
     assert.equal(latest.headers.get("vary"), "Accept-Language");
 

@@ -94,10 +94,10 @@ Deno.test("GET /news serves localized blog posts from static xmcl.app/blog-feed.
     const app = createApp();
     const ukRes = await app.request("/news?locale=uk-UA");
     assert.equal(ukRes.status, 200);
-    assert.equal(
-      ukRes.headers.get("cache-control"),
-      "public, max-age=300, stale-while-revalidate=3600",
+    const ttl = /^public, max-age=300, stale-while-revalidate=(\d+)$/.exec(
+      ukRes.headers.get("cache-control") ?? "",
     );
+    assert.ok(ttl && Number(ttl[1]) <= 3300);
     assert.equal(ukRes.headers.get("vary"), "Accept-Language");
 
     const ukItems = await ukRes.json();

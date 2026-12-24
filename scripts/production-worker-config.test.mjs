@@ -169,7 +169,7 @@ test("requires the Waffo store and prod environment together in production", () 
 });
 
 test("verifies required bindings after synchronization", () => {
-  const bindings = REQUIRED_API_BINDINGS.map((name) => ({ name }));
+  const bindings = [...REQUIRED_API_BINDINGS, "XMCL_DISCORD_CLIENT_ID", "XMCL_DISCORD_CLIENT_SECRET"].map((name) => ({ name }));
   assert.doesNotThrow(() => validateApiBindingNames(bindings));
   assert.throws(
     () => validateApiBindingNames(bindings.slice(1)),
@@ -233,4 +233,23 @@ test("signaling requires the persistent TURN credential encryption binding", () 
     REQUIRED_SIGNALING_BINDINGS.filter((name) => name !== "XMCL_TURN_CREDENTIAL_KEY").map((name) => ({ name })),
     "signaling",
   ), /XMCL_TURN_CREDENTIAL_KEY/);
+});
+
+test("Discord sync is paired, API-only and required on deployed production", () => {
+  const base = { MONGODB_NAME: "coturn", BILLING_CURRENCY: "USD", BILLING_RATES_JSON: "[]" };
+  const pair = { XMCL_DISCORD_CLIENT_ID: "example", XMCL_DISCORD_CLIENT_SECRET: "fixture" };
+  for (const key of Object.keys(pair)) {
+    assert.throws(() => productionWorkerConfig({ ...base, ...pair, [key]: " " }), new RegExp(key));
+  }
+  assert.deepEqual(productionWorkerConfig({ ...base, ...pair }), { ...base, ...pair });
+  assert.deepEqual(productionDatabaseConfig({ ...base, ...pair }), { MONGODB_NAME: "coturn" });
+  const bindings = REQUIRED_API_BINDINGS.map((name) => ({ name }));
+  validateApiBindingNames(bindings, "staging");
+  assert.throws(() => validateApiBindingNames(bindings), /XMCL_DISCORD_CLIENT_ID/);
+  const workflow = readFileSync(".github/workflows/main_xmcl-core-api.yml", "utf8");
+  for (const env of ["production", "staging"]) {
+    const step = workflow.split(`Synchronize API ${env} configuration`)[1].split("\n\n")[0];
+    for (const key of Object.keys(pair)) assert.ok(step.includes(`${key}: \${{ secrets.${env.toUpperCase()}_${key} }}`));
+    assert.ok(workflow.includes(`--surface=${env === "production" ? "production-api" : "api"} --env=${env}`));
+  }
 });
