@@ -23,6 +23,35 @@ export interface LatestEnv {
   LATEST_GITHUB_TOKEN?: string;
 }
 export const hardAge = 86400000;
+export async function digestLatest(value: string | Uint8Array<ArrayBuffer>) {
+  const bytes = typeof value === "string"
+    ? new TextEncoder().encode(value)
+    : value;
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(
+    new Uint8Array(hash),
+    (b) => b.toString(16).padStart(2, "0"),
+  ).join("");
+}
+async function loadGeneration(env: LatestEnv, key: string) {
+  const kv = env.LATEST_KV!;
+  const head = JSON.parse(await kv.get(key) || "null");
+  if (
+    head?.key !== key || !Number.isSafeInteger(head.verifiedAt) ||
+    head.verifiedAt > Date.now() || Date.now() - head.verifiedAt >= hardAge ||
+    typeof head.digest !== "string" || !/^[a-f0-9]{64}$/.test(head.digest)
+  ) throw new Error("Missing or expired latest pointer");
+  accept(env, key, head.verifiedAt);
+  const content = await kv.get(`${key}:${head.digest}`);
+  if (!content || await digestLatest(content) !== head.digest) {
+    throw new Error("Missing latest content");
+  }
+  return JSON.stringify({
+    ...JSON.parse(content),
+    key,
+    verifiedAt: head.verifiedAt,
+  });
+}
 export function latestKey(env: LatestEnv) {
   const stage = env.XMCL_DEPLOYMENT_ENVIRONMENT;
   if (stage !== "production" && stage !== "staging") {
@@ -88,7 +117,7 @@ export async function readLatest(
         return s;
       }
     } catch { /* Cache API is optional; corrupt entries are misses. */ }
-    const raw = await env.LATEST_KV!.get(key);
+    const raw = await loadGeneration(env, key);
     const s = parse(raw, key);
     accept(env, key, s.verifiedAt);
     if (edge) {

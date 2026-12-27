@@ -1,4 +1,4 @@
-import { valid } from "semver";
+import { prerelease, rcompare, valid } from "semver";
 import type { GithubReleaseItem } from "./latest.ts";
 
 const repo = "voxelum/x-minecraft-launcher";
@@ -15,6 +15,8 @@ export type OriginState = {
   notes: Record<string, string>;
   authenticated: boolean;
   cursor?: number;
+  checkedNotesAt?: number;
+  fetchedAt?: Record<string, number>;
 };
 function check(ok: unknown): asserts ok {
   if (!ok) throw new Error("Invalid latest origin");
@@ -60,7 +62,7 @@ function parse(rows: unknown) {
       return {
         ...fields(
           a,
-          "id url size digest content_type state created_at updated_at download_count label",
+          "id url size digest content_type state created_at updated_at label",
         ),
         name,
         browser_download_url,
@@ -78,7 +80,16 @@ function parse(rows: unknown) {
       prerelease: r.prerelease,
     });
   }
-  return items;
+  return compact(items);
+}
+// Same stable tie order as getLatest. Never strip a page winner in place:
+// a different page can withdraw its winner while this page returns 304.
+function compact(items: GithubReleaseItem[]) {
+  const sorted = [...items].sort((a, b) => rcompare(a.tag_name, b.tag_name));
+  const stable = sorted.find((r) => !r.prerelease && !prerelease(r.tag_name));
+  return items.map((r) =>
+    r === sorted[0] || r === stable ? r : { ...r, assets: [] }
+  );
 }
 async function text(r: Response, limit: number) {
   const reader = r.body?.getReader();
@@ -101,7 +112,7 @@ export async function collectLatest(
   token?: string,
 ) {
   const state: OriginState = { pages: [], notes: {}, authenticated: !!token };
-  const releases: GithubReleaseItem[] = [];
+  let releases: GithubReleaseItem[] = [];
   let requests = 0, notModified = 0;
   let deadline = Infinity;
   async function get(url: string, etag?: string) {
@@ -200,11 +211,7 @@ export async function collectLatest(
   if (state.pages.length > 1) {
     const first = state.pages[0];
     const verified = await readPage(0, first);
-    const identity = (page: Page) =>
-      JSON.stringify(
-        page.items,
-        (key, value) => key === "download_count" ? undefined : value,
-      );
+    const identity = (page: Page) => JSON.stringify(page.items);
     check(
       verified.more === first.more && identity(first) === identity(verified),
     );
@@ -212,6 +219,7 @@ export async function collectLatest(
     releases.splice(0, first.items.length, ...verified.items);
   }
   if (token) check(await publicRepo() === id);
+  releases = compact(releases);
   const size = (x: unknown) =>
     new TextEncoder().encode(JSON.stringify(x)).length;
   let room = max - size(releases) - 4096;
@@ -220,15 +228,22 @@ export async function collectLatest(
   let attempts = 0;
   const tail = Math.max(0, releases.length - 5);
   const cursor = previous?.cursor ?? 0;
-  state.cursor = tail ? (cursor + 10) % tail : 0;
+  const now = Date.now();
+  const last = previous?.checkedNotesAt ?? 0;
+  const scan =
+    notModified !== state.pages.length + Number(state.pages.length > 1) ||
+    !last || now < last || now - last >= 300000;
+  state.checkedNotesAt = scan ? now : last;
+  state.fetchedAt = {};
+  state.cursor = !scan ? cursor : tail ? (cursor + 10) % tail : 0;
   deadline = Date.now() + 15000;
   for (const [index, { tag_name }] of releases.entries()) {
     for (const lang of ["zh", "en"]) {
       const key = `${lang}:${tag_name}`;
       let note = previous?.notes[key];
-      const refresh = index < 5 ||
-        (index - 5 + tail - cursor % tail) % tail < 10;
-      if (refresh) note = undefined;
+      let fetched = previous?.fetchedAt?.[key] ?? now;
+      const refresh = scan && (index < 5 ||
+        (index - 5 + tail - cursor % tail) % tail < 10);
       if (refresh && attempts < 30 && requests < 45 && Date.now() < deadline) {
         attempts++;
         try {
@@ -239,16 +254,18 @@ export async function collectLatest(
           );
           if (r.status === 200) {
             const md = await text(r, 65536);
+            fetched = Date.now();
             note = md.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
-          }
+          } else if (r.status === 404) note = undefined;
         } catch (e) {
           if (e && typeof e === "object" && "retryAfterMs" in e) attempts = 30;
         }
       }
-      if (note) {
+      if (note && fetched <= Date.now() && Date.now() - fetched < 86400000) {
         const cost = size({ [key]: note });
         if (cost <= room) {
           state.notes[key] = note;
+          state.fetchedAt[key] = fetched;
           room -= cost;
         }
       }

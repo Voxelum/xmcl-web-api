@@ -1,5 +1,10 @@
 import { collectLatest, type OriginState } from "./latestOrigin.ts";
-import { hardAge, type LatestEnv, latestKey } from "./latestSnapshot.ts";
+import {
+  digestLatest,
+  hardAge,
+  type LatestEnv,
+  latestKey,
+} from "./latestSnapshot.ts";
 import type { DurableObjectState } from "./cloudflare/types.ts";
 
 export function enabled(env: LatestEnv) {
@@ -23,15 +28,20 @@ export async function latestCron(env: LatestEnv) {
 }
 
 type Storage = DurableObjectState["storage"];
-type Meta = { slot: number; count: number; verifiedAt: number };
+type Meta = {
+  chunks: { slot: number; hash: string }[];
+  verifiedAt: number;
+  digest: string;
+  storedAt: number;
+};
 // Two banks: only switch the manifest after every chunk and KV publication succeeds.
 async function previous(db: Storage, meta?: Meta) {
   if (!meta || Date.now() - meta.verifiedAt >= hardAge) return;
   const decoder = new TextDecoder();
   let raw = "";
-  for (let i = 0; i < meta.count; i++) {
-    const part = await db.get<Uint8Array>(`p:${meta.slot}:${i}`);
-    if (!part) return;
+  for (const [i, ref] of meta.chunks.entries()) {
+    const part = await db.get<Uint8Array<ArrayBuffer>>(`p:${ref.slot}:${i}`);
+    if (!part || await digestLatest(part) !== ref.hash) return;
     raw += decoder.decode(part, { stream: true });
   }
   return JSON.parse(raw + decoder.decode()) as OriginState;
@@ -93,32 +103,72 @@ export class LatestSyncObject {
         return;
       }
       await db.put("after", start + 30000);
-      const meta = await db.get<Meta>("meta");
+      if (!this.env.LATEST_GITHUB_TOKEN?.trim()) {
+        console.warn({ event: "latest.missing_token" });
+        return;
+      }
+      const meta = await db.get<Meta>("manifest-v3");
       if (meta && meta.verifiedAt >= start) return;
       const old = await previous(db, meta);
       const { state, requests, notModified, ...data } = await collectLatest(
         old,
         this.env.LATEST_GITHUB_TOKEN,
       );
-      const value = JSON.stringify({ ...data, key, verifiedAt: start });
+      const value = JSON.stringify(data);
+      const digest = await digestLatest(value);
       const enc = new TextEncoder();
       if (enc.encode(value).length > 8388608 || Date.now() - start > 180000) {
         throw new Error("Snapshot budget");
       }
       const bytes = enc.encode(JSON.stringify(state));
-      const slot = meta?.slot === 1 ? 0 : 1;
-      const count = Math.ceil(bytes.length / chunk);
-      for (let i = 0; i < count; i++) {
-        await db.put(`p:${slot}:${i}`, bytes.slice(i * chunk, (i + 1) * chunk));
+      const chunks: Meta["chunks"] = [];
+      let chunkWrites = 0;
+      for (let i = 0; i * chunk < bytes.length; i++) {
+        const part = bytes.slice(i * chunk, (i + 1) * chunk);
+        const hash = await digestLatest(part);
+        const ref = meta?.chunks[i];
+        if (old && ref?.hash === hash) {
+          chunks.push(ref);
+          continue;
+        }
+        const slot = ref?.slot === 1 ? 0 : 1;
+        await db.put(`p:${slot}:${i}`, part);
+        chunks.push({ slot, hash });
+        chunkWrites++;
       }
-      // Single DO per environment, no parallel publishers or writes from serving paths.
-      await this.env.LATEST_KV.put(key, value, {
-        expiration: Math.floor((start + hardAge) / 1000),
+      // Blobs outlive the last permitted pointer by at least one day. Never
+      // publish an older fallback when a new pointer arrives before its blob.
+      const publishBlob = !old || meta?.digest !== digest ||
+        start - meta.storedAt >= 5 * hardAge ||
+        // One read per unchanged cycle prevents a lost blob from leaving a
+        // continuously revalidated pointer dangling for days.
+        await this.env.LATEST_KV.get(`${key}:${digest}`) !== value;
+      const storedAt = publishBlob ? start : meta!.storedAt;
+      if (publishBlob) {
+        await this.env.LATEST_KV.put(`${key}:${digest}`, value, {
+          expiration: Math.floor((start + 7 * hardAge) / 1000),
+        });
+      }
+      await this.env.LATEST_KV.put(
+        key,
+        JSON.stringify({ key, digest, verifiedAt: start }),
+        {
+          expiration: Math.floor((start + hardAge) / 1000),
+        },
+      );
+      await db.put("manifest-v3", {
+        chunks,
+        digest,
+        storedAt,
+        verifiedAt: start,
       });
-      await db.put("meta", { slot, count, verifiedAt: start });
       await db.put("failures", 0);
       console.log({
         event: "latest.published",
+        chunkWrites,
+        publishBlob,
+        publicBytes: enc.encode(value).length,
+        stateBytes: bytes.length,
         requests,
         notModified,
         complete: data.complete,

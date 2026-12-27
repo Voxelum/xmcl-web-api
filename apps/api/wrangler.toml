@@ -82,6 +82,7 @@ __dirname = "\"/bundle\""
 
 [env.staging.vars]
 XMCL_DEPLOYMENT_ENVIRONMENT = "staging"
+LATEST_MODE = "warm"
 MOT_V1_ENABLED = "true"
 MOT_V1_COMPUTE_PROVIDER = "azure-aci"
 MOT_V1_AZURE_SUBSCRIPTION_ID = "d3076e5f-e198-4e44-a689-837848a5f2be"
@@ -122,6 +123,18 @@ class_name = "DpopReplayObject"
 [[env.staging.migrations]]
 tag = "v1-dpop-replay"
 new_sqlite_classes = ["DpopReplayObject"]
+
+[[env.staging.kv_namespaces]]
+binding = "LATEST_KV"
+id = "3a10229aa9304612b98af611c7b005ce"
+
+[[env.staging.durable_objects.bindings]]
+name = "LATEST_SYNC"
+class_name = "LatestSyncObject"
+
+[[env.staging.migrations]]
+tag = "v2-latest-sync-staging"
+new_sqlite_classes = ["LatestSyncObject"]
 
 # Intentionally shared with production to keep staging simple:
 # Shared Profiles and Translations D1 are low-risk content stores, while

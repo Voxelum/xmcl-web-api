@@ -152,6 +152,8 @@ jobs:
       - name: Synchronize API staging configuration
         shell: bash
         env:
+          LATEST_GITHUB_TOKEN: ${{ secrets.LATEST_GITHUB_TOKEN }}
+          LATEST_WEBHOOK_SECRET: ${{ secrets.LATEST_WEBHOOK_SECRET }}
           XMCL_DISCORD_CLIENT_ID: ${{ secrets.STAGING_XMCL_DISCORD_CLIENT_ID }}
           XMCL_DISCORD_CLIENT_SECRET: ${{ secrets.STAGING_XMCL_DISCORD_CLIENT_SECRET }}
         run: node scripts/production-worker-config.mjs --env=staging | npx wrangler secret bulk --config apps/api/wrangler.toml --env staging
@@ -235,6 +237,8 @@ jobs:
       - name: Synchronize API production configuration
         shell: bash
         env:
+          LATEST_GITHUB_TOKEN: ${{ secrets.LATEST_GITHUB_TOKEN }}
+          LATEST_WEBHOOK_SECRET: ${{ secrets.LATEST_WEBHOOK_SECRET }}
           XMCL_DISCORD_CLIENT_ID: ${{ secrets.PRODUCTION_XMCL_DISCORD_CLIENT_ID }}
           XMCL_DISCORD_CLIENT_SECRET: ${{ secrets.PRODUCTION_XMCL_DISCORD_CLIENT_SECRET }}
         run: node scripts/production-worker-config.mjs --env=production | npx wrangler secret bulk --config apps/api/wrangler.toml --env ""

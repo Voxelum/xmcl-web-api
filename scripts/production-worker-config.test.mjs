@@ -253,3 +253,22 @@ test("Discord sync is paired, API-only and required on deployed production", () 
     assert.ok(workflow.includes(`--surface=${env === "production" ? "production-api" : "api"} --env=${env}`));
   }
 });
+
+test("Latest secrets are optional, API-only and sourced only in the matching environment step", () => {
+  const workflow = readFileSync(".github/workflows/main_xmcl-core-api.yml", "utf8");
+  for (const key of ["LATEST_GITHUB_TOKEN", "LATEST_WEBHOOK_SECRET"]) {
+    const line = `${key}: \${{ secrets.${key} }}`;
+    assert.equal(workflow.split(line).length, 3);
+    for (const staging of [false, true]) {
+      const target = staging ? "staging" : "production";
+      const base = { MONGODB_NAME: staging ? "coturn_staging" : "coturn", BILLING_CURRENCY: "USD", BILLING_RATES_JSON: "[]", GITHUB_PAT: "other", CLOUDFLARE_API_TOKEN: "deployment" };
+      const api = staging ? stagingWorkerConfig : productionWorkerConfig;
+      const database = staging ? stagingDatabaseConfig : productionDatabaseConfig;
+      assert.ok(workflow.split(`Synchronize API ${target} configuration`)[1].split("\n\n")[0].includes(line));
+      assert.equal(api({ ...base, [key]: "  fixture  " })[key], "fixture");
+      assert.equal(database({ ...base, [key]: "fixture" })[key], undefined);
+      assert.equal(key in api({ ...base, [key]: " " }), false);
+      assert.equal(key in api(base), false);
+    }
+  }
+});
