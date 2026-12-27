@@ -149,6 +149,11 @@ export function workerConfig(environment, targetEnv = "production") {
   if (discord.some((name) => environment[name]?.trim())) {
     for (const name of discord) config[name] = requiredValue(environment, name);
   }
+  // Environment-scoped API secrets. Never fall back to GITHUB_PAT or a deployment credential.
+  for (const name of ["LATEST_GITHUB_TOKEN", "LATEST_WEBHOOK_SECRET"]) {
+    const value = environment[name]?.trim();
+    if (value) config[name] = value;
+  }
   const githubPat = environment.GITHUB_PAT?.trim();
   if (githubPat) {
     config.GITHUB_PAT = githubPat;

@@ -39,7 +39,7 @@ Deno.test("page validators, translations and withdrawal", async () => {
     phase++;
     const b = await collectLatest(JSON.parse(JSON.stringify(a.state)));
     assert.deepEqual(a.state, b.state);
-    assert.equal(b.requests, 7);
+    assert.equal(b.requests, 3);
     assert.equal(b.notModified, 3);
     phase++;
     const c = await collectLatest(b.state);
@@ -196,5 +196,80 @@ Deno.test("pagination budget never publishes a partial window", async () => {
     assert.equal(calls, 30);
   } finally {
     globalThis.fetch = original;
+  }
+});
+Deno.test("page winners survive global withdrawal and 304", async () => {
+  const orig = fetch;
+  const row = (tag_name: string, prerelease = false) => ({
+    ...item,
+    tag_name,
+    prerelease,
+    assets: ["a", "b"].map((name) => ({
+      name,
+      download_count: 42,
+      browser_download_url:
+        `https://github.com/voxelum/x-minecraft-launcher/releases/download/${tag_name}/${name}`,
+    })),
+  });
+  let withdrawn = false;
+  try {
+    globalThis.fetch = async (url) => {
+      const page = new URL(String(url)).searchParams.get("page");
+      if (!page) return new Response("note");
+      if (page === "2" && withdrawn) return new Response(null, { status: 304 });
+      return Response.json(
+        page === "1"
+          ? [
+            row(withdrawn ? "v1.0.0" : "v9.0.0"),
+            ...Array(29).fill({ draft: true }),
+          ]
+          : [
+            row("v2.0.0"),
+            row("v4.0.0-beta.1"),
+            row("v3.0.0"),
+            row("v3.5.0", true),
+          ],
+        { headers: { etag: '"page"' } },
+      );
+    };
+    const a = await collectLatest(undefined);
+    assert.deepEqual(a.releases.map((r) => r.assets.length), [2, 0, 0, 0, 0]);
+    assert(!JSON.stringify(a).includes("download_count"));
+    assert.deepEqual(a.state.pages[1].items.map((r) => r.assets.length), [
+      0,
+      2,
+      2,
+      0,
+    ]);
+    withdrawn = true;
+    const b = await collectLatest(a.state);
+    assert.deepEqual(b.releases.map((r) => r.assets.length), [0, 0, 2, 2, 0]);
+    assert.equal(b.releases[1].body, "body");
+  } finally {
+    globalThis.fetch = orig;
+  }
+});
+Deno.test("304 refresh failures never extend note lifetime", async () => {
+  const orig = fetch;
+  let initial = true;
+  try {
+    globalThis.fetch = async (url) =>
+      String(url).includes("raw.githubusercontent.com")
+        ? new Response("hi", { status: initial ? 200 : 503 })
+        : initial
+        ? Response.json([item], { headers: { etag: '"x"' } })
+        : new Response(null, { status: 304 });
+    const a = await collectLatest(undefined);
+    initial = false;
+    a.state.checkedNotesAt = 1;
+    const b = await collectLatest(a.state);
+    assert.equal(b.requests, 3);
+    assert.deepEqual(b.notes, a.notes);
+    assert.deepEqual(b.state.fetchedAt, a.state.fetchedAt);
+    b.state.fetchedAt!["zh:v1.0.0"] = 1;
+    const c = await collectLatest(b.state);
+    assert.deepEqual(c.notes, { "en:v1.0.0": "hi" });
+  } finally {
+    globalThis.fetch = orig;
   }
 });

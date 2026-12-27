@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { latestCron, LatestSyncObject } from "./latestSync.ts";
 import {
+  digestLatest,
   hardAge,
   type LatestEnv,
   latestKey,
@@ -72,6 +73,14 @@ Deno.test("alarm dedupe, single writer, persisted conditional validation, thrott
     await submit("cron");
     assert.equal(await storage.getAlarm(), alarm);
     globalThis.fetch = async (url, init) => {
+      if (String(url).endsWith("/x-minecraft-launcher")) {
+        return Response.json({
+          id: 1,
+          full_name: "Voxelum/x-minecraft-launcher",
+          private: false,
+          visibility: "public",
+        });
+      }
       if (String(url).includes("raw.githubusercontent")) {
         return new Response(null, { status: 404 });
       }
@@ -95,6 +104,10 @@ Deno.test("alarm dedupe, single writer, persisted conditional validation, thrott
         assets: [],
       }], { headers: { etag: '"v1"' } });
     };
+    await object.alarm();
+    assert.equal(requests, 0);
+    env.LATEST_GITHUB_TOKEN = "fixture";
+    time += 30000;
     await Promise.all([object.alarm(), object.alarm()]);
     assert.equal(requests, 1);
     const first = await readLatest(env);
@@ -103,12 +116,26 @@ Deno.test("alarm dedupe, single writer, persisted conditional validation, thrott
     await new LatestSyncObject({ storage }, env).alarm();
     assert.equal((await readLatest(env))?.verifiedAt, time);
     const saved = kv.get(latestKey(env));
+    assert.equal(kv.size, 2);
+    assert.ok(saved && saved.length < 256);
+    assert.ok(![...map.keys()].includes("p:0:0"));
+    const contentKey = latestKey(env) + ":" + JSON.parse(saved).digest;
+    const value = kv.get(contentKey)!;
+    kv.delete(contentKey);
+    await assert.rejects(() => readLatest(env));
+    kv.set(contentKey, value + " ");
+    await assert.rejects(() => readLatest(env));
+    time += 300000;
+    requests = 1; // Repeat a valid 304 with corrupted KV content.
+    await object.alarm();
+    assert.equal(kv.get(contentKey), value);
+    const repaired = kv.get(latestKey(env));
     time += 300000;
     await object.alarm();
     assert.equal(map.get("after"), time + 600000);
     await object.alarm();
     assert.equal(requests, 3);
-    assert.equal(kv.get(latestKey(env)), saved);
+    assert.equal(kv.get(latestKey(env)), repaired);
     time += 600000;
     await object.alarm();
     assert.deepEqual((await readLatest(env))?.releases, []);
@@ -170,7 +197,9 @@ Deno.test("cold serve fails closed, optional edge, isolated stage, absolute TTL,
         }],
       }],
     });
-    kv.set(key, raw);
+    const digest = await digestLatest(raw);
+    kv.set(`${key}:${digest}`, raw);
+    kv.set(key, JSON.stringify({ key, verifiedAt: time, digest }));
     assert.equal(
       (await latest.request("/latest?version=0.5.0", {
         headers: { "Accept-Language": "zh" },
