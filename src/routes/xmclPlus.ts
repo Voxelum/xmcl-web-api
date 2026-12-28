@@ -2,7 +2,11 @@ import { Hono } from "hono";
 import { AccountError } from "../account.ts";
 import { handleAccountError } from "../accountHttp.ts";
 import { getAccountRuntime } from "../accountRuntime.ts";
-import { getBillingRuntime, getWaffoService } from "../billingRuntime.ts";
+import {
+  getBillingRuntime,
+  getPlusOffer,
+  getWaffoService,
+} from "../billingRuntime.ts";
 import type { AccountRuntimeResolver } from "../middleware/xmclAuth.ts";
 import { xmclAuth } from "../middleware/xmclAuth.ts";
 import type { AppEnv } from "../types.ts";
@@ -25,12 +29,7 @@ export function createXmclPlusRoutes(
   app.onError(handleAccountError);
   app.use("/v1/xmcl-plus/*", xmclAuth(["account:read"], resolve));
   app.get("/v1/xmcl-plus/offer", async (c) => {
-    const svc = await serviceFor(c, plus);
-    const waffoSvc = await optionalWaffoFor(c, waffo);
-    const waffoSubscriptionEnabled = waffoSvc
-      ? await waffoSvc.isSubscriptionConfigured().catch(() => false)
-      : false;
-    return c.json(svc.offer({ waffoSubscriptionEnabled }));
+    return c.json(await getPlusOffer(c, plus, waffo));
   });
   app.get("/v1/xmcl-plus/status", async (c) =>
     c.json(

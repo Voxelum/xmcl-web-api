@@ -7,7 +7,11 @@ import type { Db } from "./db.ts";
 import { BillingService } from "./billing.ts";
 import { createDedicatedRentalRuntime } from "./dedicatedRuntime.ts";
 import type { DedicatedRentalV1Service } from "./dedicatedRentalV1.ts";
-import { type CashRate, MongoBillingStore } from "./ledger.ts";
+import {
+  type BillingStore,
+  type CashRate,
+  MongoBillingStore,
+} from "./ledger.ts";
 import { WaffoSdkProvider, WaffoService } from "./waffo.ts";
 import {
   resolveDedicatedAiEscalationsPerPeriod,
@@ -87,8 +91,15 @@ export function createBillingRuntime(
     | "AI_PLUS_FREE_ESCALATIONS_PER_PERIOD"
   >,
 ): BillingRuntime {
+  return billingServices(new MongoBillingStore(db), config);
+}
+
+function billingServices(
+  store: BillingStore,
+  config: Parameters<typeof createBillingRuntime>[1],
+): BillingRuntime {
   const rates = parseRates(config.BILLING_RATES_JSON);
-  const store = new MongoBillingStore(db);
+
   const billing = new BillingService(store, {
     currency: config.BILLING_CURRENCY ?? "USD",
     rates,
@@ -120,13 +131,53 @@ export async function getBillingRuntime(
   return runtime;
 }
 
-export async function getWaffoService(
+export function getWaffoService(
   c: Context<AppEnv>,
 ): Promise<WaffoService> {
+  return resolveWaffo(c);
+}
+
+// Offer projection needs the same validated pricing and provider discovery,
+// but must neither access storage nor cache projection services for writes.
+function storageUnavailable(): never {
+  throw new Error("Offer projection cannot access billing storage");
+}
+const projectionStore: BillingStore = {
+  read: storageUnavailable,
+  transaction: storageUnavailable,
+};
+
+export async function getPlusOffer(
+  c: Context<AppEnv>,
+  plus?: XmclPlusService,
+  waffo?: WaffoService,
+) {
+  let runtime = c.var.billingRuntime;
+  const configured = () =>
+    runtime ??= billingServices(projectionStore, getConfig(c));
+  let service = plus ?? c.var.xmclPlusService;
+  try {
+    service ??= configured().plus;
+  } catch (error) {
+    if (error instanceof AccountError) throw error;
+    throw new AccountError(503, "xmcl_plus_unavailable");
+  }
+  let waffoSubscriptionEnabled = false;
+  try {
+    const provider = waffo ?? c.var.waffoService ??
+      await resolveWaffo(c, configured());
+    waffoSubscriptionEnabled = await provider.isSubscriptionConfigured();
+  } catch {
+    // Optional provider configuration must not disable the direct pass.
+  }
+  return service.offer({ waffoSubscriptionEnabled });
+}
+
+async function resolveWaffo(c: Context<AppEnv>, projection?: BillingRuntime) {
   const existing = c.get("waffoService");
   if (existing) return existing;
   const config = getConfig(c);
-  const runtime = await getBillingRuntime(c);
+  const runtime = projection ?? await getBillingRuntime(c);
   if (
     !config.WAFFO_MERCHANT_ID || !config.WAFFO_PRIVATE_KEY ||
     !config.WAFFO_STORE_ID ||
@@ -137,11 +188,11 @@ export async function getWaffoService(
   }
   let dedicated = c.get("dedicatedRentalV1");
   if (!dedicated && config.MOT_V1_ENABLED === "true") {
-    const db = await c.get("getDb")();
+    const db = projection ? projectionStore : await c.get("getDb")();
     dedicated = createDedicatedRentalRuntime(db, config, {
       currency: config.BILLING_CURRENCY ?? "USD",
     }).service;
-    c.set("dedicatedRentalV1", dedicated);
+    if (!projection) c.set("dedicatedRentalV1", dedicated);
   }
   const service = createWaffoPaymentService(
     runtime.billing,
@@ -154,7 +205,7 @@ export async function getWaffoService(
       dedicated,
     },
   );
-  c.set("waffoService", service);
+  if (!projection) c.set("waffoService", service);
   return service;
 }
 

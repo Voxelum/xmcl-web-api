@@ -1,4 +1,10 @@
-import { OpenTiming, readEndpoint, readStage } from "../readStage.ts";
+import { AccountError } from "../account.ts";
+import {
+  openFailure,
+  OpenTiming,
+  readEndpoint,
+  readStage,
+} from "../readStage.ts";
 import { createMiddleware } from "hono/factory";
 import { type AppConfig, getConfig } from "../config.ts";
 import type { Db, DbFactory } from "../db.ts";
@@ -29,6 +35,14 @@ export function createDbMiddleware(
             () => factory(config, timing),
             timing,
           );
+          if (endpoint === "refresh") {
+            dbPromise = dbPromise.catch((error) => {
+              if (openFailure(error) !== "other") {
+                throw new AccountError(503, "account_unavailable");
+              }
+              throw error;
+            });
+          }
         } else {
           dbPromise = factory(config);
         }

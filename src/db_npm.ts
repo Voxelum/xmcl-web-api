@@ -1,5 +1,5 @@
 // deno-lint-ignore-file no-explicit-any
-import type { OpenTiming } from "./readStage.ts";
+import { OpenDeadlineError, type OpenTiming } from "./readStage.ts";
 import type { AppConfig } from "./config.ts";
 import type { Db, DbFactory, MongoCollection } from "./db.ts";
 
@@ -10,8 +10,6 @@ import type { Db, DbFactory, MongoCollection } from "./db.ts";
  */
 let dbPromise: Promise<Db> | undefined;
 const DB_CONNECT_TIMEOUT_MS = 10_000;
-
-class OpenDeadlineError extends Error {}
 
 function withConnectionTimeout<T>(
   operation: Promise<T>,

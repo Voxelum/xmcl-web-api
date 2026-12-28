@@ -252,6 +252,7 @@ Deno.test("Worker db_open isolates overlapping requests and removes only its own
         ...common,
         endpoint: "services",
         failed: true,
+        failure: "other",
         elapsedMs: 40,
         createdMs: 10,
         connectFailedMs: 40,

@@ -1,5 +1,6 @@
 export function readEndpoint(method: string, path: string) {
   if (method === "POST") {
+    if (path === "/v1/sessions/refresh") return "refresh";
     if (/^\/v1\/dedicated-rental\/services\/[^/]+\/stop$/.test(path)) {
       return "stop";
     }
@@ -14,8 +15,29 @@ export function readEndpoint(method: string, path: string) {
     }
   }
   if (method !== "GET") return;
+  if (path === "/v1/xmcl-plus/offer") return "plusOffer";
+  if (path === "/v1/xmcl-plus/status") return "plusStatus";
+  if (path === "/v1/xmcl-plus/allowances") return "plusAllowances";
   if (path === "/v1/billing/balance") return "balance";
   if (path === "/v1/dedicated-rental/services") return "services";
+}
+
+export class OpenDeadlineError extends Error {}
+
+// Only classify rejections from the DB factory, never subsequent operations.
+export function openFailure(error: unknown) {
+  if (error instanceof OpenDeadlineError) return "deadline";
+  if (error instanceof Error) {
+    switch (error.name) {
+      case "MongoServerSelectionError":
+        return "server_selection";
+      case "MongoNetworkTimeoutError":
+        return "network_timeout";
+      case "MongoNetworkError":
+        return "network";
+    }
+  }
+  return "other";
 }
 
 const openMilestones = [
@@ -61,10 +83,14 @@ export async function readStage<T>(
 ): Promise<T> {
   const start = timing?.start ?? Date.now();
   let failed = true;
+  let failure: ReturnType<typeof openFailure> | undefined;
   try {
     const value = await work();
     failed = false;
     return value;
+  } catch (error) {
+    if (stage === "db_open") failure = openFailure(error);
+    throw error;
   } finally {
     const elapsedMs = Date.now() - start;
     if (endpoint && (failed || elapsedMs >= 2000)) {
@@ -73,6 +99,7 @@ export async function readStage<T>(
         stage,
         failed,
         elapsedMs,
+        ...(failure ? { failure } : {}),
         ...timing?.snapshot(),
       });
     }
