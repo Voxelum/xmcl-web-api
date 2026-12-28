@@ -110,12 +110,15 @@ async function text(r: Response, limit: number) {
 export async function collectLatest(
   previous: OriginState | undefined,
   token?: string,
+  observe?: (stage: string, status?: number) => void,
 ) {
   const state: OriginState = { pages: [], notes: {}, authenticated: !!token };
   let releases: GithubReleaseItem[] = [];
   let requests = 0, notModified = 0;
   let deadline = Infinity;
   async function get(url: string, etag?: string) {
+    const kind = url === api ? "repo" : url.startsWith(api) ? "page" : "notes";
+    observe?.(`${kind}_fetch`);
     const headers = new Headers({
       "User-Agent": "XMCL-Latest",
       "Cache-Control": "no-cache",
@@ -127,11 +130,17 @@ export async function collectLatest(
     requests++;
     const r = await fetch(url, {
       headers,
-      redirect: "error",
+      // workerd supports manual/follow only. Never follow redirects with credentials.
+      redirect: "manual",
       signal: AbortSignal.timeout(
         Math.max(1, Math.min(8000, deadline - Date.now())),
       ),
     });
+    observe?.(`${kind}_http`, r.status);
+    if (r.status >= 300 && r.status < 400 && r.status !== 304) {
+      await r.body?.cancel();
+      throw new Error("Latest redirect refused");
+    }
     if (r.status === 429 || r.status === 403 || r.headers.has("retry-after")) {
       const retry = r.headers.get("retry-after") ?? "";
       const reset = r.headers.get("x-ratelimit-remaining") === "0"
@@ -150,7 +159,9 @@ export async function collectLatest(
   async function publicRepo() {
     const r = await get(api);
     check(r.status === 200);
+    observe?.("repo_decode", r.status);
     const data = JSON.parse(await text(r, 256 * 1024));
+    observe?.("repo_validate", r.status);
     check(
       data.full_name?.toLowerCase() === repo && data.private === false &&
         data.visibility === "public",
@@ -178,7 +189,9 @@ export async function collectLatest(
       };
     } else {
       check(r.status === 200);
+      observe?.("page_decode", r.status);
       const rows = JSON.parse(await text(r, max));
+      observe?.("page_validate", r.status);
       const items = parse(rows);
       const full = rows.length === 30;
       const more = full || next;
@@ -211,6 +224,7 @@ export async function collectLatest(
   if (state.pages.length > 1) {
     const first = state.pages[0];
     const verified = await readPage(0, first);
+    observe?.("page_consistency");
     const identity = (page: Page) => JSON.stringify(page.items);
     check(
       verified.more === first.more && identity(first) === identity(verified),
