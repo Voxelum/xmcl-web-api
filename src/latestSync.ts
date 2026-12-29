@@ -1,4 +1,8 @@
-import { collectLatest, type OriginState } from "./latestOrigin.ts";
+import {
+  collectLatest,
+  LatestDenied,
+  type OriginState,
+} from "./latestOrigin.ts";
 import {
   digestLatest,
   hardAge,
@@ -218,7 +222,18 @@ export class LatestSyncObject {
             ].includes(error.name)
           ? error.name
           : "other",
-        throttled: retry > 0,
+        backoffApplied: retry > 0,
+        throttled: metrics.httpStatus === 429 ||
+          (error instanceof LatestDenied &&
+            (error.denial === "primary" || error.denial === "secondary")),
+        ...(error instanceof LatestDenied
+          ? {
+            denial: error.denial,
+            githubMarker: error.githubMarker,
+            quotaEmpty: error.quotaEmpty,
+            retryHeader: error.retryHeader,
+          }
+          : {}),
         failures: n,
       });
     } finally {

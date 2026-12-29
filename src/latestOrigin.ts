@@ -107,6 +107,56 @@ async function text(r: Response, limit: number) {
     out += decoder.decode(value, { stream: true });
   }
 }
+type Denial = "primary" | "secondary" | "permission" | "policy" | "unknown";
+export class LatestDenied extends Error {
+  constructor(
+    readonly retryAfterMs: number,
+    readonly denial: Denial,
+    readonly githubMarker: boolean,
+    readonly quotaEmpty: boolean,
+    readonly retryHeader: boolean,
+  ) {
+    super("Latest origin denied");
+  }
+}
+
+// Only booleans and fixed categories cross this boundary. Never attach an
+// upstream exception, response, request identifier or arbitrary text.
+async function denied(r: Response, retryAfterMs: number) {
+  const githubMarker = r.headers.has("x-github-request-id") ||
+    r.headers.has("x-github-api-version-selected");
+  const quotaEmpty = r.headers.get("x-ratelimit-remaining") === "0";
+  const retryHeader = r.headers.has("retry-after");
+  let denial: Denial = quotaEmpty ? "primary" : "unknown";
+  if (!quotaEmpty && githubMarker) {
+    if (r.headers.has("x-github-sso")) denial = "policy";
+    else {try {
+        const body = JSON.parse(await text(r, 8192));
+        const message = typeof body?.message === "string" ? body.message : "";
+        if (/secondary rate limit|abuse detection mechanism/i.test(message)) {
+          denial = "secondary";
+        } else if (
+          /ip allow list|ip address .*not allowed|saml|single sign.on|organization .*policy|personal access token.*(?:restricted|forbidden)|blocked by .*policy/i
+            .test(message)
+        ) denial = "policy";
+        else if (
+          /resource not accessible|insufficient permissions|must have .* access|not permitted to access/i
+            .test(message)
+        ) denial = "permission";
+      } catch {
+        /* malformed, oversized or unavailable body: preserve backoff */
+      }}
+  }
+  if (!r.bodyUsed) await r.body?.cancel().catch(() => {});
+  return new LatestDenied(
+    retryAfterMs,
+    denial,
+    githubMarker,
+    quotaEmpty,
+    retryHeader,
+  );
+}
+
 export async function collectLatest(
   previous: OriginState | undefined,
   token?: string,
@@ -147,12 +197,11 @@ export async function collectLatest(
         ? Number(r.headers.get("x-ratelimit-reset")) * 1000 - Date.now()
         : 0;
       const ms = Number(retry) * 1000 || Date.parse(retry) - Date.now();
-      throw Object.assign(new Error("Latest throttled"), {
-        retryAfterMs: Math.max(
-          Number.isFinite(ms) && ms > 0 ? ms : 60000,
-          Number.isFinite(reset) ? reset : 0,
-        ),
-      });
+      const delay = Math.max(
+        Number.isFinite(ms) && ms > 0 ? ms : 60000,
+        Number.isFinite(reset) ? reset : 0,
+      );
+      throw await denied(r, delay);
     }
     return r;
   }
