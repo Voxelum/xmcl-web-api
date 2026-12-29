@@ -229,6 +229,10 @@ export class LatestSyncObject {
         ...(error instanceof LatestDenied
           ? {
             denial: error.denial,
+            detail: error.detail,
+            shape: error.shape,
+            quotaState: error.quotaState,
+            apiVersionMarker: error.apiVersionMarker,
             githubMarker: error.githubMarker,
             quotaEmpty: error.quotaEmpty,
             retryHeader: error.retryHeader,
