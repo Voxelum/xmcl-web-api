@@ -224,3 +224,59 @@ Deno.test("cold serve fails closed, optional edge, isolated stage, absolute TTL,
     else Reflect.deleteProperty(globalThis, "caches");
   }
 });
+
+Deno.test("403 diagnostics are bounded and independent of retry policy", async () => {
+  const fetchBefore = fetch, warn = console.warn;
+  try {
+    for (
+      const [reason, message, extra, marker] of [
+        ["primary", "fixture", { "x-ratelimit-remaining": "0" }, true],
+        ["secondary", "You have exceeded a secondary rate limit", {
+          "retry-after": "120",
+        }, true],
+        [
+          "permission",
+          "Resource not accessible by personal access token",
+          {},
+          true,
+        ],
+        ["policy", "fixture", { "x-github-sso": "private-fixture" }, true],
+        ["unknown", "Resource not accessible", {}, false],
+        ["unknown", "x".repeat(9000), {}, true],
+        ["unknown", "fixture", { "retry-after": "60" }, true],
+      ] as const
+    ) {
+      const { env, object, map, kv } = fixture();
+      env.LATEST_GITHUB_TOKEN = "private-fixture";
+      const logs: Record<string, unknown>[] = [];
+      console.warn = (entry) => logs.push(entry);
+      const headers = new Headers(extra);
+      if (marker) headers.set("x-github-request-id", "private-fixture");
+      globalThis.fetch = async () =>
+        Response.json({ message: message + " private-fixture" }, {
+          status: 403,
+          headers,
+        });
+      const start = Date.now();
+      await object.alarm();
+      assert.equal(logs.length, 1);
+      assert.equal(logs[0].denial, reason);
+      assert.equal(logs[0].githubMarker, marker);
+      assert.equal(logs[0].quotaEmpty, reason === "primary");
+      assert.equal(logs[0].retryHeader, headers.has("retry-after"));
+      assert.equal(
+        logs[0].throttled,
+        ["primary", "secondary"].includes(reason),
+      );
+      assert.ok(Number(map.get("after")) >= start + 60000);
+      assert.equal(kv.size, 0);
+      assert.doesNotMatch(
+        JSON.stringify(logs),
+        /private-fixture|Resource not accessible|secondary rate limit/,
+      );
+    }
+  } finally {
+    globalThis.fetch = fetchBefore;
+    console.warn = warn;
+  }
+});

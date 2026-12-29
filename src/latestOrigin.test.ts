@@ -273,3 +273,32 @@ Deno.test("304 refresh failures never extend note lifetime", async () => {
     globalThis.fetch = orig;
   }
 });
+
+Deno.test("workerd-compatible redirect handling refuses redirects and reports only bounded diagnostics", async () => {
+  const orig = fetch;
+  const events: unknown[] = [];
+  let calls = 0;
+  try {
+    globalThis.fetch = async (_url, init) => {
+      calls++;
+      assert.equal(init?.redirect, "manual");
+      return new Response("private fixture", {
+        status: 302,
+        headers: { location: "https://example.invalid/" },
+      });
+    };
+    await assert.rejects(
+      () =>
+        collectLatest(
+          undefined,
+          "fixture",
+          (stage, status) => events.push([stage, status]),
+        ),
+      /redirect refused/,
+    );
+    assert.equal(calls, 1);
+    assert.deepEqual(events, [["repo_fetch", undefined], ["repo_http", 302]]);
+  } finally {
+    globalThis.fetch = orig;
+  }
+});

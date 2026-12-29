@@ -1,4 +1,8 @@
-import { collectLatest, type OriginState } from "./latestOrigin.ts";
+import {
+  collectLatest,
+  LatestDenied,
+  type OriginState,
+} from "./latestOrigin.ts";
 import {
   digestLatest,
   hardAge,
@@ -92,11 +96,24 @@ export class LatestSyncObject {
       return;
     }
     this.running = true;
+    const start = Date.now();
+    const metrics = {
+      stage: "do_read",
+      httpStatus: undefined as number | undefined,
+      originCalls: 0,
+      chunkWrites: 0,
+      publicBytes: 0,
+      stateBytes: 0,
+    };
+    const observe = (stage: string, status?: number) => {
+      metrics.stage = stage;
+      metrics.httpStatus = status;
+      if (stage.endsWith("_fetch")) metrics.originCalls++;
+    };
     const db = this.state.storage;
     try {
       if (!enabled(this.env) || !this.env.LATEST_KV) return;
       const key = latestKey(this.env);
-      const start = Date.now();
       const after = await db.get<number>("after") ?? 0;
       if (after > start) {
         await db.setAlarm(after);
@@ -113,16 +130,20 @@ export class LatestSyncObject {
       const { state, requests, notModified, ...data } = await collectLatest(
         old,
         this.env.LATEST_GITHUB_TOKEN,
+        observe,
       );
+      observe("budget");
       const value = JSON.stringify(data);
       const digest = await digestLatest(value);
       const enc = new TextEncoder();
-      if (enc.encode(value).length > 8388608 || Date.now() - start > 180000) {
+      metrics.publicBytes = enc.encode(value).length;
+      if (metrics.publicBytes > 8388608 || Date.now() - start > 180000) {
         throw new Error("Snapshot budget");
       }
       const bytes = enc.encode(JSON.stringify(state));
       const chunks: Meta["chunks"] = [];
-      let chunkWrites = 0;
+      metrics.stateBytes = bytes.length;
+      observe("do_chunks");
       for (let i = 0; i * chunk < bytes.length; i++) {
         const part = bytes.slice(i * chunk, (i + 1) * chunk);
         const hash = await digestLatest(part);
@@ -134,10 +155,11 @@ export class LatestSyncObject {
         const slot = ref?.slot === 1 ? 0 : 1;
         await db.put(`p:${slot}:${i}`, part);
         chunks.push({ slot, hash });
-        chunkWrites++;
+        metrics.chunkWrites++;
       }
       // Blobs outlive the last permitted pointer by at least one day. Never
       // publish an older fallback when a new pointer arrives before its blob.
+      observe("kv_read");
       const publishBlob = !old || meta?.digest !== digest ||
         start - meta.storedAt >= 5 * hardAge ||
         // One read per unchanged cycle prevents a lost blob from leaving a
@@ -145,10 +167,12 @@ export class LatestSyncObject {
         await this.env.LATEST_KV.get(`${key}:${digest}`) !== value;
       const storedAt = publishBlob ? start : meta!.storedAt;
       if (publishBlob) {
+        observe("kv_content");
         await this.env.LATEST_KV.put(`${key}:${digest}`, value, {
           expiration: Math.floor((start + 7 * hardAge) / 1000),
         });
       }
+      observe("kv_pointer");
       await this.env.LATEST_KV.put(
         key,
         JSON.stringify({ key, digest, verifiedAt: start }),
@@ -156,6 +180,7 @@ export class LatestSyncObject {
           expiration: Math.floor((start + hardAge) / 1000),
         },
       );
+      observe("do_commit");
       await db.put("manifest-v3", {
         chunks,
         digest,
@@ -165,9 +190,9 @@ export class LatestSyncObject {
       await db.put("failures", 0);
       console.log({
         event: "latest.published",
-        chunkWrites,
+        chunkWrites: metrics.chunkWrites,
         publishBlob,
-        publicBytes: enc.encode(value).length,
+        publicBytes: metrics.publicBytes,
         stateBytes: bytes.length,
         requests,
         notModified,
@@ -185,7 +210,30 @@ export class LatestSyncObject {
       await db.setAlarm(after);
       console.warn({
         event: "latest.refresh_failed",
-        throttled: retry > 0,
+        ...metrics,
+        elapsedMs: Date.now() - start,
+        reason: error instanceof Error &&
+            [
+              "TypeError",
+              "SyntaxError",
+              "TimeoutError",
+              "AbortError",
+              "RangeError",
+            ].includes(error.name)
+          ? error.name
+          : "other",
+        backoffApplied: retry > 0,
+        throttled: metrics.httpStatus === 429 ||
+          (error instanceof LatestDenied &&
+            (error.denial === "primary" || error.denial === "secondary")),
+        ...(error instanceof LatestDenied
+          ? {
+            denial: error.denial,
+            githubMarker: error.githubMarker,
+            quotaEmpty: error.quotaEmpty,
+            retryHeader: error.retryHeader,
+          }
+          : {}),
         failures: n,
       });
     } finally {
