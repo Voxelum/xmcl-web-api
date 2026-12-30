@@ -117,3 +117,34 @@ Deno.test("GET /news serves localized blog posts from static xmcl.app/blog-feed.
     clearNewsCache();
   }
 });
+
+Deno.test("news: cold outage is not cached and transient failure retries", async () => {
+  const original = globalThis.fetch;
+  const clock = Date.now;
+  let now = clock();
+  Date.now = () => now;
+  let calls = 0;
+  clearNewsCache();
+  try {
+    globalThis.fetch = async () => ++calls < 4
+      ? new Response(null, { status: 503 })
+      : Response.json({ locales: { en: [{ title: "ok", link: "/post" }] } });
+    const app = createApp();
+    const first = await app.request("/news");
+    assert.equal(first.status, 503);
+    assert.equal(first.headers.get("cache-control"), "no-store");
+    assert.equal(first.headers.get("retry-after"), "60");
+    assert.deepEqual(await first.json(), { error: "news_feed_unavailable" });
+    now += 4999;
+    assert.equal((await app.request("/news")).status, 503);
+    assert.equal(calls, 2);
+    now++;
+    const next = await app.request("/news");
+    assert.equal((await next.json())[0].title, "ok");
+    assert.equal(calls, 4);
+  } finally {
+    Date.now = clock;
+    globalThis.fetch = original;
+    clearNewsCache();
+  }
+});

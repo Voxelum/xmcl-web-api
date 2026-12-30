@@ -1,5 +1,7 @@
 export function readEndpoint(method: string, path: string) {
   if (method === "POST") {
+    if (path === "/v1/billing/waffo/orders") return "waffoOrders";
+    if (path === "/v1/webhooks/waffo") return "waffoWebhook";
     if (path === "/v1/sessions/refresh") return "refresh";
     if (/^\/v1\/dedicated-rental\/services\/[^/]+\/stop$/.test(path)) {
       return "stop";
@@ -45,6 +47,11 @@ const openMilestones = [
   "driverMs",
   "connectStartMs",
   "heartbeatMs",
+  "heartbeatFailedMs",
+  "poolReadyMs",
+  "checkoutStartMs",
+  "checkoutFailedMs",
+  "checkedOutMs",
   "createdMs",
   "readyMs",
   "connectedMs",

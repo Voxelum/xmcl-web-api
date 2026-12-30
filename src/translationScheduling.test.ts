@@ -4,6 +4,7 @@ import { getHasher } from "./hasher.ts";
 import {
   fetchTranslationSource,
   runTranslationScheduledSweep,
+  scheduledReason,
 } from "./translationScheduling.ts";
 import type {
   TranslationEdgeCache,
@@ -329,4 +330,30 @@ Deno.test("scheduled sweep anchors failure backoff to failure time", async () =>
     fetcher: async () => new Response("failed", { status: 503 }),
   });
   assert.equal(store.failedUntil, "2026-01-01T03:30:00.000Z");
+});
+
+Deno.test("claim busy exposes fixed stage and partial counts without replay", async () => {
+  const store = new ScheduledStore([
+    dueRecord(),
+    dueRecord({ projectId: "second" }),
+  ]);
+  const claim = store.claim.bind(store);
+  let attempts = 0;
+  store.claim = (...args) =>
+    ++attempts === 2
+      ? Promise.reject(new Error("SQLITE_BUSY secret"))
+      : claim(...args);
+  const stages: string[] = [];
+  await assert.rejects(
+    runTranslationScheduledSweep(store, config, {
+      fetcher: async () => new Response(null, { status: 503 }),
+      onStage(stage, counts) {
+        stages.push(`${stage}:${counts?.failed ?? 0}`);
+      },
+    }),
+    (error) => scheduledReason(error) === "busy",
+  );
+  assert.deepEqual(stages, ["keys:0", "list_due:0", "claim:0", "claim:1"]);
+  assert.equal(store.failed, 1);
+  assert.equal(attempts, 2);
 });

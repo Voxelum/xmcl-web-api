@@ -259,3 +259,36 @@ Deno.test("D1 edge retry preserves the refresh schedule and takes priority in li
     close();
   }
 });
+
+Deno.test("unchanged staging skips the body binding and preserves concurrent accesses", async () => {
+  const { db, close } = openTranslationTestDb();
+  try {
+    const store = new D1TranslationStore(db);
+    const row = await store.recordAccess(key, t0);
+    const first = (await store.claim(row, "first", future))!;
+    const content = "x".repeat(100000);
+    await store.putTranslation(first, { ...input, content, nextProcessAt: t1 });
+    const current =
+      (await store.claim((await store.get(key))!, "second", future))!;
+    await store.recordAccess(key, t2);
+    const prepare = db.prepare.bind(db);
+    db.prepare = (sql) => {
+      assert.doesNotMatch(sql, /content\s*=/);
+      return prepare(sql);
+    };
+    await store.stageEdgeSync(current, { ...input, content });
+    db.prepare = prepare;
+    const staged = await store.get(key);
+    assert.equal(staged?.content, content);
+    assert.equal(staged?.accessCount, 2);
+    assert.equal(staged?.edgeSyncPending, true);
+    assert.equal(staged?.leaseToken, "second");
+    await store.completeEdgeSync(current);
+    await assert.rejects(
+      store.stageEdgeSync(current, { ...input, content }),
+      /lost/,
+    );
+  } finally {
+    close();
+  }
+});

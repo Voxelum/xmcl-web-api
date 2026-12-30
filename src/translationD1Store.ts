@@ -191,6 +191,20 @@ export class D1TranslationStore implements TranslationStore {
     record: TranslationRecord,
     input: TranslationInput,
   ): Promise<void> {
+    // The lease owner already read these bytes from RETURNING. Access
+    // increments cannot change content; avoid rebinding large descriptions.
+    if (
+      record.content === input.content &&
+      record.contentType === input.contentType &&
+      record.sourceHash === input.sourceHash
+    ) {
+      return this.updateLeaseOwned(
+        record,
+        "stage unchanged edge sync",
+        "edge_sync_pending = 1, edge_sync_resume_at = ?, last_error = NULL",
+        input.nextProcessAt.toISOString(),
+      );
+    }
     // Keep the processing lease and its schedule, like Azure Table. The owner
     // still has to finalize the KV write, or another sweep can recover at expiry.
     return this.updateLeaseOwned(
