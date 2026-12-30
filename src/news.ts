@@ -32,10 +32,12 @@ interface CachedFeed {
   staleUntil: number;
 }
 
+let retryAfter = 0;
 let cachedFeed: CachedFeed | null = null;
 let inFlightFeed: Promise<BlogFeedManifest> | null = null;
 
 export function clearNewsCache(): void {
+  retryAfter = 0;
   cachedFeed = null;
   inFlightFeed = null;
 }
@@ -69,16 +71,40 @@ async function fetchBlogFeedManifest(
     return cachedFeed.manifest;
   }
 
+  if (current < retryAfter) throw new Error("News feed refresh cooling down");
+
   if (!inFlightFeed) {
+    const started = now();
+    const cacheState = !cachedFeed ? "cold" : current < cachedFeed.staleUntil ? "stale" : "expired";
+    let stage = "fetch";
+    let status: number | undefined;
+    let attempts = 0;
     inFlightFeed = (async () => {
-      const response = await fetch(feedUrl, {
-        headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(5000),
+      const signal = AbortSignal.timeout(5000);
+      const request = async () => {
+        attempts++;
+        stage = "fetch";
+        status = undefined;
+        const response = await fetch(feedUrl, {
+          headers: { Accept: "application/json" }, signal,
+        });
+        status = response.status;
+        if (!response.ok) {
+          stage = "http";
+          await response.body?.cancel();
+          throw new Error(`Failed to fetch XMCL blog feed: ${status}`);
+        }
+        return response;
+      };
+      const response = await request().catch((error) => {
+        // One shared retry only when no usable snapshot exists.
+        if (cacheState === "stale" || signal.aborted || error?.name === "TimeoutError" ||
+          (status !== undefined && ![502, 503, 504].includes(status))) throw error;
+        return request();
       });
-      if (!response.ok) {
-        throw new Error(`Failed to fetch XMCL blog feed: ${response.status}`);
-      }
+      stage = "decode";
       const manifest = (await response.json()) as BlogFeedManifest;
+      stage = "validate";
       if (
         !manifest?.locales || typeof manifest.locales !== "object" ||
         Array.isArray(manifest.locales) ||
@@ -101,14 +127,16 @@ async function fetchBlogFeedManifest(
       };
       return manifest;
     })().catch((error) => {
-      // Back off only with a usable snapshot; never extend its hard expiry.
+      // Suppress sequential cold bursts without caching an error response.
       const failedAt = now();
       const stale = cachedFeed && failedAt < cachedFeed.staleUntil;
+      retryAfter = stale ? 0 : failedAt + 5_000;
       if (cachedFeed && stale) {
         cachedFeed.freshUntil = Math.min(failedAt + 60_000, cachedFeed.staleUntil);
       }
       console.warn({
         event: "news.feed.refresh_failed",
+        cacheState, stage, status, attempts, cooldownMs: stale ? 0 : 5000, elapsedMs: failedAt - started,
         fallback: stale ? "stale" : "none",
         errorName: error instanceof Error ? error.name : "UnknownError",
       });

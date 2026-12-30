@@ -78,3 +78,14 @@ Deno.test("dedicated POST open labels omit service identifiers", () => {
     );
   }
 });
+
+Deno.test("Waffo db_open labels only match exact POST paths", () => {
+  for (const [path, label] of [
+    ["/v1/billing/waffo/orders", "waffoOrders"],
+    ["/v1/webhooks/waffo", "waffoWebhook"],
+  ]) {
+    assert.equal(readEndpoint("POST", path), label);
+    assert.equal(readEndpoint("GET", path), undefined);
+    assert.equal(readEndpoint("POST", `${path}/extra`), undefined);
+  }
+});

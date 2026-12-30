@@ -24,7 +24,7 @@ export default new Hono<AppEnv>().get("/news", async (c) => {
     return c.json(
       { error: "news_feed_unavailable" },
       503,
-      { "Retry-After": "60" },
+      { "Retry-After": "60", "Cache-Control": "no-store" },
     );
   }
 });

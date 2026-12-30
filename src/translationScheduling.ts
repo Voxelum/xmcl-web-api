@@ -33,10 +33,29 @@ export interface TranslationScheduledResult {
   edgeOnly: number;
 }
 
+export function scheduledReason(error: unknown) {
+  if (!(error instanceof Error)) return "unknown";
+  if (
+    /SQLITE_BUSY|database is (?:locked|busy)|D1.*overloaded/i.test(
+      error.message,
+    )
+  ) return "busy";
+  if (/lost its translation lease/.test(error.message)) return "lease_lost";
+  if (/HTTP 429/.test(error.message)) return "rate_limit";
+  if (
+    /timeout|timed out/i.test(error.message) || error.name === "TimeoutError"
+  ) return "timeout";
+  return "other";
+}
+
 export async function runTranslationScheduledSweep(
   store: TranslationStore,
   config: AppConfig,
   input: {
+    onStage?: (
+      stage: "keys" | "list_due" | "claim",
+      counts?: TranslationScheduledResult,
+    ) => void;
     now?: Date;
     clock?: () => Date;
     fetcher?: typeof fetch;
@@ -49,7 +68,9 @@ export async function runTranslationScheduledSweep(
   const fetcher = input.fetcher ?? fetch;
   const translateSource = input.translateSource ?? translateScheduledSource;
   const limit = scheduledLimit(config.TRANSLATION_SCHEDULED_BATCH_LIMIT);
+  input.onStage?.("keys");
   const apiKeys = parseAgnesApiKeys(config.AGNES_API_KEYS);
+  input.onStage?.("list_due");
   const due = await store.listDue(now, limit, { omitContent: true });
   const result: TranslationScheduledResult = {
     claimed: 0,
@@ -63,6 +84,7 @@ export async function runTranslationScheduledSweep(
   };
 
   for (let index = 0; index < due.length; index++) {
+    input.onStage?.("claim", result);
     const candidate = due[index];
     const claimedAt = clock();
     const claimed = await store.claim(
@@ -100,24 +122,28 @@ export async function runTranslationScheduledSweep(
         }
         result.edgeOnly++;
       } catch (error) {
+        result.failed++;
         console.error({
           event: "translation.edge_cache.retry_failed",
           locale: claimed.locale,
           type: claimed.type,
-          errorName: error instanceof Error ? error.name : "UnknownError",
+          reason: scheduledReason(error),
         });
       }
       continue;
     }
 
+    let stage = "source";
     try {
       const source = await fetchTranslationSource(
         claimed,
         config.CURSEFORGE_KEY,
         fetcher,
       );
+      stage = "hash";
       const sourceHash = (await getHasher())(source.body);
       if (claimed.content && claimed.sourceHash === sourceHash) {
+        stage = "refresh";
         const completedAt = clock();
         const refreshAt = nextRefreshAt(claimed, completedAt);
         const edgeValue = {
@@ -152,12 +178,14 @@ export async function runTranslationScheduledSweep(
         continue;
       }
 
+      stage = "provider";
       const content = await translateSource(
         claimed.locale,
         source.body,
         source.contentType,
         apiKeys[index % apiKeys.length],
       );
+      stage = "persist";
       const completedAt = clock();
       const refreshAt = nextRefreshAt(claimed, completedAt);
       const edgeValue = {
@@ -196,6 +224,11 @@ export async function runTranslationScheduledSweep(
       result.translated++;
     } catch (error) {
       result.failed++;
+      console.error({
+        event: "translation.scheduled.item_failed",
+        stage,
+        reason: scheduledReason(error),
+      });
       try {
         await store.fail(
           claimed,
@@ -207,9 +240,7 @@ export async function runTranslationScheduledSweep(
           event: "translation.scheduled.failure_state_write_failed",
           locale: claimed.locale,
           type: claimed.type,
-          errorName: failureError instanceof Error
-            ? failureError.name
-            : "UnknownError",
+          reason: scheduledReason(failureError),
         });
       }
     }
@@ -234,7 +265,7 @@ async function syncEdgeCache(
       event: "translation.edge_cache.sync_failed",
       locale: value.locale,
       type: value.type,
-      errorName: error instanceof Error ? error.name : "UnknownError",
+      reason: scheduledReason(error),
     });
     return false;
   }
@@ -264,7 +295,7 @@ async function finishStagedEdgeSync(
       event: "translation.edge_cache.state_finalize_failed",
       locale: value.locale,
       type: value.type,
-      errorName: error instanceof Error ? error.name : "UnknownError",
+      reason: scheduledReason(error),
     });
   }
 }

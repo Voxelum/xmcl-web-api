@@ -158,6 +158,11 @@ Deno.test("Worker db_open isolates overlapping requests and removes only its own
   });
   const events = [
     "serverHeartbeatSucceeded",
+    "serverHeartbeatFailed",
+    "connectionPoolReady",
+    "connectionCheckOutStarted",
+    "connectionCheckOutFailed",
+    "connectionCheckedOut",
     "connectionCreated",
     "connectionReady",
   ];
@@ -192,26 +197,32 @@ Deno.test("Worker db_open isolates overlapping requests and removes only its own
   MongoClient.prototype.close = async () => {};
   try {
     const balance = await start("/v1/billing/balance?ignored=private");
-    assert.deepEqual(counts(balance.client), [1, 1, 1]);
+    assert.deepEqual(counts(balance.client), [1, 1, 1, 1, 1, 1, 1, 1]);
     clock = 10;
     balance.client.emit("serverHeartbeatSucceeded", payload);
     clock = 20;
     const services = await start("/v1/dedicated-rental/services");
-    assert.deepEqual(counts(services.client), [1, 1, 1]);
+    assert.deepEqual(counts(services.client), [1, 1, 1, 1, 1, 1, 1, 1]);
     assert.notEqual(timings[0], timings[1]);
     const unrelated = () => {};
     services.client.on("connectionReady", unrelated);
     clock = 30;
-    services.client.emit("connectionCreated", payload);
+    services.client.emit("serverHeartbeatSucceeded", payload);
+    services.client.emit("serverHeartbeatFailed", payload);
+    services.client.emit("connectionPoolReady", payload);
+    services.client.emit("connectionCheckOutStarted", payload);
+    services.client.emit("connectionCheckOutFailed", payload);
+
     clock = 40;
     balance.client.emit("connectionCreated", payload);
     clock = 50;
     balance.client.emit("connectionCreated", payload);
     balance.client.emit("connectionReady", payload);
+    balance.client.emit("connectionCheckedOut", payload);
     clock = 60;
     services.gate.reject(failure);
     assert.equal((await services.response).status, 503);
-    assert.deepEqual(counts(services.client), [0, 0, 1]);
+    assert.deepEqual(counts(services.client), [0, 0, 0, 0, 0, 0, 0, 1]);
     assert.deepEqual(services.client.listeners("connectionReady"), [unrelated]);
     services.client.emit("connectionReady", payload);
     services.client.emit("serverHeartbeatSucceeded", payload);
@@ -219,13 +230,17 @@ Deno.test("Worker db_open isolates overlapping requests and removes only its own
       connectorMs: 0,
       driverMs: 0,
       connectStartMs: 0,
-      createdMs: 10,
+      heartbeatMs: 10,
+      heartbeatFailedMs: 10,
+      poolReadyMs: 10,
+      checkoutStartMs: 10,
+      checkoutFailedMs: 10,
       connectFailedMs: 40,
     });
     clock = 2000;
     balance.gate.resolve();
     assert.equal((await balance.response).status, 200);
-    assert.deepEqual(counts(balance.client), [0, 0, 0]);
+    assert.deepEqual(counts(balance.client), [0, 0, 0, 0, 0, 0, 0, 0]);
 
     for (
       const [path, method] of [["/v1/billing/balance", "POST"], [
@@ -234,7 +249,7 @@ Deno.test("Worker db_open isolates overlapping requests and removes only its own
       ]]
     ) {
       const other = await start(path, method);
-      assert.deepEqual(counts(other.client), [0, 0, 0]);
+      assert.deepEqual(counts(other.client), [0, 0, 0, 0, 0, 0, 0, 0]);
       clock += 3000;
       other.gate.resolve();
       assert.equal((await other.response).status, 200);
@@ -254,7 +269,11 @@ Deno.test("Worker db_open isolates overlapping requests and removes only its own
         failed: true,
         failure: "other",
         elapsedMs: 40,
-        createdMs: 10,
+        heartbeatMs: 10,
+        heartbeatFailedMs: 10,
+        poolReadyMs: 10,
+        checkoutStartMs: 10,
+        checkoutFailedMs: 10,
         connectFailedMs: 40,
       }],
       ["api_read_stage", {
@@ -265,6 +284,7 @@ Deno.test("Worker db_open isolates overlapping requests and removes only its own
         heartbeatMs: 10,
         createdMs: 40,
         readyMs: 50,
+        checkedOutMs: 50,
         connectedMs: 2000,
       }],
     ]);

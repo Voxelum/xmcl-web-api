@@ -95,3 +95,26 @@ Deno.test("scheduled translation uses D1 with or without the Azure URL and falls
     close();
   }
 });
+
+Deno.test("scheduled list failure logs only fixed diagnostics", async () => {
+  const original = console.error;
+  const events: unknown[] = [];
+  try {
+    console.error = (event) => events.push(event);
+    await sweep({
+      AGNES_API_KEYS: '["test-key"]',
+      TRANSLATION_DB: {
+        prepare() {
+          throw new Error("D1_ERROR: SQLITE_BUSY secret");
+        },
+      },
+    }, new Date());
+    assert.deepEqual(events, [{
+      event: "translation.scheduled.failed",
+      stage: "list_due",
+      reason: "busy",
+    }]);
+  } finally {
+    console.error = original;
+  }
+});

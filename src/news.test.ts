@@ -19,15 +19,16 @@ Deno.test("news: cold failure, stale backoff, recovery and hard expiry", async (
     };
     const read = () => getNews("en");
     await assert.rejects(read, /503/);
+    time += 5000;
     body = {
       locales: { en: [{ link: "https://example.com/news", title: "old" }] },
     };
     await read();
-    time = 301000;
+    time += 301000;
     body = { locales: { en: {} } };
     assert.equal((await read())[0].title, "old");
     await read();
-    assert.equal(calls, 3);
+    assert.equal(calls, 4);
     time += 60000;
     body = {
       locales: { en: [{ link: "https://example.com/news", title: "new" }] },
@@ -43,6 +44,62 @@ Deno.test("news: cold failure, stale backoff, recovery and hard expiry", async (
   } finally {
     globalThis.fetch = original;
     Date.now = now;
+    clearNewsCache();
+  }
+});
+
+Deno.test("news: distinguish HTTP rejection, decode and invalid manifest without logging payload", async () => {
+  const original = globalThis.fetch;
+  const warn = console.warn;
+  const logs: Array<Record<string, unknown>> = [];
+  clearNewsCache();
+  try {
+    console.warn = (line) => logs.push(line);
+    for (const [response, stage] of [
+      [new Response("private", { status: 403 }), "http"],
+      [new Response("private"), "decode"],
+      [Response.json({ locales: { en: [{ title: "private" }] } }), "validate"],
+    ] as const) {
+      clearNewsCache();
+      globalThis.fetch = async () => response;
+      await assert.rejects(() => getNews("en"));
+      const row = logs.pop()!;
+      assert.equal(row.stage, stage);
+      assert.equal(row.status, response.status);
+      assert.equal(row.attempts, 1);
+      assert.equal(row.cacheState, "cold");
+      assert.ok(!JSON.stringify(row).includes("private"));
+    }
+  } finally {
+    console.warn = warn;
+    globalThis.fetch = original;
+    clearNewsCache();
+  }
+});
+
+Deno.test("news: concurrent cold timeout shares a flight and backs off until recovery", async () => {
+  const original = globalThis.fetch;
+  const clock = Date.now;
+  let time = clock();
+  let calls = 0;
+  clearNewsCache();
+  try {
+    Date.now = () => time;
+    globalThis.fetch = async () => {
+      calls++;
+      throw new DOMException("deadline", "TimeoutError");
+    };
+    const reads = await Promise.allSettled([getNews("en"), getNews("fr")]);
+    assert.ok(reads.every((r) => r.status === "rejected"));
+    assert.equal(calls, 1);
+    await assert.rejects(() => getNews("en"));
+    assert.equal(calls, 1);
+    time += 5000;
+    globalThis.fetch = async () => Response.json({ locales: { en: [] } });
+    assert.deepEqual(await getNews("en"), []);
+  } finally {
+    globalThis.fetch = original;
+    Date.now = clock;
     clearNewsCache();
   }
 });

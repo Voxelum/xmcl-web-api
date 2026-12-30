@@ -1,6 +1,6 @@
 // deno-lint-ignore-file no-explicit-any
 import { getTranslationEdgeCache } from "../../src/translationEdgeCache.ts";
-import { runTranslationScheduledSweep } from "../../src/translationScheduling.ts";
+import { runTranslationScheduledSweep, scheduledReason, type TranslationScheduledResult } from "../../src/translationScheduling.ts";
 import { resolveTranslationStore } from "../../src/translationStore.ts";
 import {
   createCloudflareApp,
@@ -104,6 +104,8 @@ export default {
             (env.TRANSLATION_DB || env.AZURE_TRANSLATION_TABLE_URL) &&
             env.AGNES_API_KEYS
           ) {
+            let stage = "resolve";
+            let counts: TranslationScheduledResult | undefined;
             try {
               const translationStore = resolveTranslationStore(env);
               if (!translationStore) {
@@ -113,6 +115,7 @@ export default {
                 translationStore,
                 env,
                 {
+                  onStage(next, result) { stage = next; counts = result; },
                   now: new Date(controller.scheduledTime),
                   edgeCache: getTranslationEdgeCache(
                     env.TRANSLATION_CACHE,
@@ -126,7 +129,7 @@ export default {
             } catch (error) {
               console.error({
                 event: "translation.scheduled.failed",
-                ...workerErrorFields(error),
+                stage, reason: scheduledReason(error), ...counts,
               });
             }
           }

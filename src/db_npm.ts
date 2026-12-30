@@ -88,10 +88,20 @@ async function connect(
   });
   if (timing) {
     const heartbeat = () => timing.mark("heartbeatMs");
+    const heartbeatFailed = () => timing.mark("heartbeatFailedMs");
+    const poolReady = () => timing.mark("poolReadyMs");
+    const checkoutStart = () => timing.mark("checkoutStartMs");
+    const checkoutFailed = () => timing.mark("checkoutFailedMs");
+    const checkedOut = () => timing.mark("checkedOutMs");
     const created = () => timing.mark("createdMs");
     const ready = () => timing.mark("readyMs");
     try {
       client.once("serverHeartbeatSucceeded", heartbeat);
+      client.once("serverHeartbeatFailed", heartbeatFailed);
+      client.once("connectionPoolReady", poolReady);
+      client.once("connectionCheckOutStarted", checkoutStart);
+      client.once("connectionCheckOutFailed", checkoutFailed);
+      client.once("connectionCheckedOut", checkedOut);
       client.once("connectionCreated", created);
       client.once("connectionReady", ready);
       timing.mark("connectStartMs");
@@ -105,6 +115,11 @@ async function connect(
     } finally {
       // A timed-out handshake can still emit events during deferred cleanup.
       client.off("serverHeartbeatSucceeded", heartbeat);
+      client.off("serverHeartbeatFailed", heartbeatFailed);
+      client.off("connectionPoolReady", poolReady);
+      client.off("connectionCheckOutStarted", checkoutStart);
+      client.off("connectionCheckOutFailed", checkoutFailed);
+      client.off("connectionCheckedOut", checkedOut);
       client.off("connectionCreated", created);
       client.off("connectionReady", ready);
     }
