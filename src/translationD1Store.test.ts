@@ -293,21 +293,52 @@ Deno.test("unchanged staging skips the body binding and preserves concurrent acc
   }
 });
 
-Deno.test("D1 ranks candidates with a covering index before reading records", async () => {
-  const { sql, db, close } = openTranslationTestDb();
-  try {
-    sql.exec(Deno.readTextFileSync(new URL(
-      "../apps/api/migrations/0003_translation_candidates.sql", import.meta.url,
-    )));
-    const store = new D1TranslationStore({ ...db, prepare(query) {
-      const plan = sql.prepare(`EXPLAIN QUERY PLAN ${query}`).all(
-        t0.toISOString(), t0.toISOString(), 5,
-      );
-      assert.match(JSON.stringify(plan), /COVERING INDEX idx_translation_candidates/);
-      return db.prepare(query);
-    } });
-    assert.deepEqual(await store.listDue(t0, 5, { omitContent: true }), []);
-  } finally {
-    close();
-  }
-});
+for (const migrated of [false, true]) {
+  Deno.test(`D1 ranked lease probes with 0003=${migrated}`, async () => {
+    const { sql, db, close } = openTranslationTestDb();
+    try {
+      if (migrated) {
+        sql.exec(Deno.readTextFileSync(new URL(
+          "../apps/api/migrations/0003_translation_candidates.sql",
+          import.meta.url,
+        )));
+      }
+      const seed = new D1TranslationStore(db);
+      for (const projectId of ["a", "b", "edge", "hot", "cold"]) {
+        await seed.recordAccess({ ...key, projectId }, t0);
+      }
+      sql.exec(`UPDATE translations SET access_count = CASE project_id
+        WHEN 'a' THEN 10 WHEN 'b' THEN 9 WHEN 'hot' THEN 8 ELSE 1 END,
+        edge_sync_pending = project_id IN ('a','b','edge')`);
+      sql.prepare(`UPDATE translations SET status='processing', lease_expires_at=?
+        WHERE project_id IN ('a','b')`).run(t1.toISOString());
+      let calls = 0;
+      const store = new D1TranslationStore({
+        ...db,
+        prepare(query) {
+          calls++;
+          const plan = JSON.stringify(sql.prepare(`EXPLAIN QUERY PLAN ${query}`)
+            .all(t0.toISOString(), t0.toISOString(), 2));
+          if (calls !== 4) assert.match(plan, /COVERING INDEX idx_translation(?:_candidates|s_due)/);
+          assert.match(plan, /SEARCH translations USING INTEGER PRIMARY KEY/);
+          return db.prepare(query);
+        },
+      });
+      const ids = async (now: Date) =>
+        (await store.listDue(now, 2, { omitContent: true })).map((r) => r.projectId);
+      assert.deepEqual(await ids(t0), ["edge", "hot"]);
+      assert.deepEqual(await ids(t1), ["a", "b"]);
+      assert.equal(calls, 2);
+      for (let i = 0; i < 34; i++) {
+        await seed.recordAccess({ ...key, projectId: `busy${i}` }, t0);
+      }
+      sql.prepare(`UPDATE translations SET status='processing', lease_expires_at=?,
+        edge_sync_pending=1, access_count=50 WHERE project_id LIKE 'busy%'`)
+        .run(t1.toISOString());
+      assert.deepEqual(await ids(t0), ["edge", "hot"]);
+      assert.equal(calls, 4);
+    } finally {
+      close();
+    }
+  });
+}
