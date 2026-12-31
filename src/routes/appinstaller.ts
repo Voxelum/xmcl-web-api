@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { gte, lt } from "semver";
 import { readLatest } from "../latestSnapshot.ts";
-import { getLatest, LatestUnavailable } from "../latest.ts";
+import { getLatest, latestRetryAfter, LatestUnavailable } from "../latest.ts";
 import { getConfig } from "../config.ts";
 import type { AppEnv } from "../types.ts";
 
@@ -62,6 +62,8 @@ export function installerRoute(read = readLatest) {
         "Content-Type": "application/appinstaller",
       });
     } catch (e) {
+      const retry = latestRetryAfter(e);
+      if (retry) c.header("Retry-After", retry);
       return c.text(
         "Manifest unavailable",
         e instanceof LatestUnavailable ? e.status : 503,

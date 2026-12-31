@@ -1,13 +1,24 @@
-import { githubUpstream } from "./githubUpstream.ts";
+import { githubUpstream, GitHubUpstreamError } from "./githubUpstream.ts";
 import type { readLatest } from "./latestSnapshot.ts";
 import { prerelease, rcompare, valid } from "semver";
 
 export class LatestUnavailable extends Error {
-  constructor(readonly status: 404 | 503) {
+  constructor(readonly status: 404 | 503, readonly retryAt?: number) {
     super(
       status === 404 ? "No compatible release" : "Release service unavailable",
     );
   }
+}
+
+// Advertise only the remaining duration of a locally enforced release cooldown.
+// Never forward raw headers or infer a retry time from arbitrary thrown objects.
+export function latestRetryAfter(error: unknown): string | undefined {
+  if (
+    !(error instanceof LatestUnavailable) || error.status !== 503 ||
+    error.retryAt === undefined || !Number.isSafeInteger(error.retryAt)
+  ) return;
+  const seconds = Math.ceil((error.retryAt - Date.now()) / 1000);
+  if (seconds > 0 && seconds <= 3600) return String(seconds);
 }
 
 export interface GithubReleaseItem {
@@ -142,10 +153,41 @@ export async function getLatest(
 
     return latest;
   } catch (error) {
+    const upstream =
+      stage === "fetch" && !snapshot && error instanceof GitHubUpstreamError
+        ? error
+        : undefined;
+    const cause = upstream &&
+        [
+          "host_cooldown",
+          "entry_cooldown",
+          "capacity",
+          "http",
+          "transport",
+          "timeout",
+          "body",
+        ].includes(upstream.failure)
+      ? upstream.failure
+      : undefined;
     console.error("latest_failed", {
       stage,
+      ...(stage === "fetch"
+        ? {
+          failure: snapshot ? "snapshot_incomplete" : cause ?? "unexpected",
+          ...(upstream && Number.isInteger(upstream.status) &&
+              upstream.status >= 400 && upstream.status <= 599
+            ? { failureStatus: upstream.status }
+            : {}),
+        }
+        : {}),
       ...(status === undefined ? {} : { status }),
     });
+    if (upstream) {
+      throw new LatestUnavailable(
+        503,
+        !cause || cause === "capacity" ? undefined : upstream.retryAt,
+      );
+    }
     if (error instanceof LatestUnavailable) throw error;
     if (["fetch", "http", "decode"].includes(stage)) {
       throw new LatestUnavailable(503);

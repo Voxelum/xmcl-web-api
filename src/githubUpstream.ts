@@ -42,6 +42,14 @@ export class GitHubUpstreamError extends Error {
   constructor(
     readonly status: number,
     readonly retryAt: number,
+    readonly failure:
+      | "host_cooldown"
+      | "entry_cooldown"
+      | "capacity"
+      | "http"
+      | "transport"
+      | "timeout"
+      | "body" = "http",
   ) {
     super("GitHub upstream is temporarily unavailable");
     this.name = "GitHubUpstreamError";
@@ -84,7 +92,11 @@ export class GitHubUpstreamClient {
       if (entry?.response && now < entry.staleUntil) {
         return toResponse(entry.response);
       }
-      throw new GitHubUpstreamError(hostCooldown.status, hostCooldown.until);
+      throw new GitHubUpstreamError(
+        hostCooldown.status,
+        hostCooldown.until,
+        "host_cooldown",
+      );
     }
     if (hostCooldown) this.hostCooldowns.delete(host);
 
@@ -93,6 +105,7 @@ export class GitHubUpstreamClient {
         throw new GitHubUpstreamError(
           503,
           now + DEFAULT_FAILURE_COOLDOWN_MS,
+          "capacity",
         );
       }
       entry = {
@@ -110,6 +123,7 @@ export class GitHubUpstreamClient {
       throw new GitHubUpstreamError(
         entry.failureStatus ?? 503,
         entry.blockedUntil,
+        "entry_cooldown",
       );
     }
 
@@ -147,8 +161,16 @@ export class GitHubUpstreamClient {
         headers,
         signal: AbortSignal.timeout(5_000),
       });
-    } catch {
-      return this.failOrUseStale(entry, options.resource, url, 503);
+    } catch (error) {
+      return this.failOrUseStale(
+        entry,
+        options.resource,
+        url,
+        503,
+        error instanceof Error && error.name === "TimeoutError"
+          ? "timeout"
+          : "transport",
+      );
     }
 
     const now = this.now();
@@ -227,6 +249,7 @@ export class GitHubUpstreamClient {
     resource: GitHubResource,
     url: string,
     status: number,
+    failure: "body" | "timeout" | "transport" = "body",
   ) {
     const blockedUntil = this.now() + DEFAULT_FAILURE_COOLDOWN_MS;
     entry.blockedUntil = blockedUntil;
@@ -238,18 +261,19 @@ export class GitHubUpstreamClient {
       status,
       retryAt: new Date(blockedUntil).toISOString(),
     });
-    return this.staleOrThrow(entry, status, blockedUntil);
+    return this.staleOrThrow(entry, status, blockedUntil, failure);
   }
 
   private staleOrThrow(
     entry: CacheEntry,
     status: number,
     blockedUntil: number,
+    failure: GitHubUpstreamError["failure"] = "http",
   ) {
     if (entry.response && this.now() < entry.staleUntil) {
       return entry.response;
     }
-    throw new GitHubUpstreamError(status, blockedUntil);
+    throw new GitHubUpstreamError(status, blockedUntil, failure);
   }
 
   private evictIfNeeded() {

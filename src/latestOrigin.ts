@@ -108,6 +108,75 @@ async function text(r: Response, limit: number) {
   }
 }
 type Denial = "primary" | "secondary" | "permission" | "policy" | "unknown";
+type Detail =
+  | "none"
+  | "quota"
+  | "secondary"
+  | "sso"
+  | "policy"
+  | "permission"
+  | "user_agent"
+  | "account"
+  | "blocked"
+  | "credentials"
+  | "integration"
+  | "network"
+  | "rate_message"
+  | "legal"
+  | "access"
+  | "rate_abuse"
+  | "token_lifetime";
+type Shape =
+  | "not_read"
+  | "empty"
+  | "unreadable"
+  | "text"
+  | "html"
+  | "json"
+  | "json_message";
+function classify(message: string): [Denial, Detail] {
+  if (/secondary rate limit|abuse detection mechanism/i.test(message)) {
+    return ["secondary", "secondary"];
+  }
+  if (/user.agent/i.test(message)) return ["unknown", "user_agent"];
+  if (/rate limit/i.test(message)) return ["unknown", "rate_message"];
+  if (/ip allow list|ip address|network access/i.test(message)) {
+    return ["policy", "network"];
+  }
+  if (/saml|single sign.on/i.test(message)) return ["policy", "sso"];
+  if (/lifetime|expiration|expires in/i.test(message)) {
+    return ["policy", "token_lifetime"];
+  }
+  if (
+    /organization .*policy|personal access token.*(?:restricted|forbidden)|blocked by .*policy|oauth app access restrictions|organization has (?:enabled|disabled)/i
+      .test(message)
+  ) return ["policy", "policy"];
+  if (
+    /account (?:is |has been )?(?:flagged|suspended|disabled)|verify your email|email address must be verified/i
+      .test(message)
+  ) return ["policy", "account"];
+  if (
+    /resource not accessible|insufficient permissions|must have .* access|not permitted to access/i
+      .test(message)
+  ) return ["permission", "permission"];
+  if (/bad credentials|requires authentication|invalid token/i.test(message)) {
+    return ["permission", "credentials"];
+  }
+  if (/integration|github app/i.test(message)) {
+    return ["unknown", "integration"];
+  }
+  if (/trade controls|legal restrictions|sanctions/i.test(message)) {
+    return ["policy", "legal"];
+  }
+  if (/abuse|spam/i.test(message)) return ["unknown", "rate_abuse"];
+  if (/blocked|suspended|restricted/i.test(message)) {
+    return ["unknown", "blocked"];
+  }
+  if (/forbidden|access denied|access to this|not authorized/i.test(message)) {
+    return ["unknown", "access"];
+  }
+  return ["unknown", "none"];
+}
 export class LatestDenied extends Error {
   constructor(
     readonly retryAfterMs: number,
@@ -115,6 +184,10 @@ export class LatestDenied extends Error {
     readonly githubMarker: boolean,
     readonly quotaEmpty: boolean,
     readonly retryHeader: boolean,
+    readonly detail: Detail,
+    readonly shape: Shape,
+    readonly quotaState: "empty" | "positive" | "absent" | "invalid",
+    readonly apiVersionMarker: boolean,
   ) {
     super("Latest origin denied");
   }
@@ -128,24 +201,36 @@ async function denied(r: Response, retryAfterMs: number) {
   const quotaEmpty = r.headers.get("x-ratelimit-remaining") === "0";
   const retryHeader = r.headers.has("retry-after");
   let denial: Denial = quotaEmpty ? "primary" : "unknown";
+  const remaining = r.headers.get("x-ratelimit-remaining");
+  const quotaState = quotaEmpty
+    ? "empty"
+    : remaining === null
+    ? "absent"
+    : /^[1-9]\d*$/.test(remaining)
+    ? "positive"
+    : "invalid";
+  let detail: Detail = quotaEmpty ? "quota" : "none";
+  let shape: Shape = "not_read";
   if (!quotaEmpty && githubMarker) {
-    if (r.headers.has("x-github-sso")) denial = "policy";
-    else {try {
-        const body = JSON.parse(await text(r, 8192));
-        const message = typeof body?.message === "string" ? body.message : "";
-        if (/secondary rate limit|abuse detection mechanism/i.test(message)) {
-          denial = "secondary";
-        } else if (
-          /ip allow list|ip address .*not allowed|saml|single sign.on|organization .*policy|personal access token.*(?:restricted|forbidden)|blocked by .*policy/i
-            .test(message)
-        ) denial = "policy";
-        else if (
-          /resource not accessible|insufficient permissions|must have .* access|not permitted to access/i
-            .test(message)
-        ) denial = "permission";
+    if (r.headers.has("x-github-sso")) {
+      denial = "policy";
+      detail = "sso";
+    } else if (!r.body) shape = "empty";
+    else {
+      try {
+        const raw = (await text(r, 8192)).trim();
+        shape = !raw ? "empty" : raw.startsWith("<") ? "html" : "text";
+        let message = raw;
+        if (raw.startsWith("{")) {
+          const body = JSON.parse(raw);
+          message = typeof body?.message === "string" ? body.message : "";
+          shape = message ? "json_message" : "json";
+        }
+        [denial, detail] = classify(message);
       } catch {
-        /* malformed, oversized or unavailable body: preserve backoff */
-      }}
+        shape = "unreadable";
+      }
+    }
   }
   if (!r.bodyUsed) await r.body?.cancel().catch(() => {});
   return new LatestDenied(
@@ -154,6 +239,10 @@ async function denied(r: Response, retryAfterMs: number) {
     githubMarker,
     quotaEmpty,
     retryHeader,
+    detail,
+    shape,
+    quotaState,
+    r.headers.has("x-github-api-version-selected"),
   );
 }
 
@@ -173,8 +262,10 @@ export async function collectLatest(
       "User-Agent": "XMCL-Latest",
       "Cache-Control": "no-cache",
     });
-    if (token && url.startsWith(api)) {
-      headers.set("Authorization", `Bearer ${token}`);
+    if (kind !== "notes") {
+      headers.set("Accept", "application/vnd.github+json");
+      headers.set("X-GitHub-Api-Version", "2022-11-28");
+      if (token) headers.set("Authorization", `Bearer ${token}`);
     }
     if (etag) headers.set("If-None-Match", etag);
     requests++;

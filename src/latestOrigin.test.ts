@@ -302,3 +302,59 @@ Deno.test("workerd-compatible redirect handling refuses redirects and reports on
     globalThis.fetch = orig;
   }
 });
+
+Deno.test("repository contract pins JSON and version; denial shape and quota are safe finite labels", async () => {
+  const original = fetch;
+  try {
+    for (
+      const [body, shape, detail, remaining] of [
+        [
+          "Request forbidden by administrative rules. Please make sure your request has a User-Agent header.",
+          "text",
+          "user_agent",
+          null,
+        ],
+        ["<html>blocked</html>", "html", "blocked", "123"],
+        [
+          JSON.stringify({ message: "Your account is suspended" }),
+          "json_message",
+          "account",
+          "123",
+        ],
+        [
+          JSON.stringify({ message: "API rate limit exceeded" }),
+          "json_message",
+          "rate_message",
+          null,
+        ],
+        ["{}", "json", "none", null],
+        ["{", "unreadable", "none", null],
+        ["", "empty", "none", null],
+      ] as const
+    ) {
+      globalThis.fetch = async (url, init) => {
+        assert.equal(
+          String(url),
+          "https://api.github.com/repos/voxelum/x-minecraft-launcher",
+        );
+        const h = new Headers(init?.headers);
+        assert.equal(h.get("accept"), "application/vnd.github+json");
+        assert.equal(h.get("x-github-api-version"), "2022-11-28");
+        assert.equal(h.get("user-agent"), "XMCL-Latest");
+        const headers = new Headers({
+          "x-github-request-id": "private-fixture",
+        });
+        if (remaining) headers.set("x-ratelimit-remaining", remaining);
+        return new Response(body, { status: 403, headers });
+      };
+      await assert.rejects(() => collectLatest(undefined, "fixture"), {
+        shape,
+        detail,
+        quotaState: remaining ? "positive" : "absent",
+        retryAfterMs: 60000,
+      });
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
+});

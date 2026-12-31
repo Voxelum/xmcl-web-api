@@ -1,4 +1,8 @@
-import { githubUpstream } from "./githubUpstream.ts";
+import {
+  githubUpstream,
+  GitHubUpstreamClient,
+  GitHubUpstreamError,
+} from "./githubUpstream.ts";
 import { getLatest } from "./latest.ts";
 import { gte, lt } from "semver";
 
@@ -35,6 +39,7 @@ Deno.test("latest failures preserve rejection and log only bounded stages", asyn
           ["fetch", "http", "decode", "compare", "no_match", "assets"].map(
             (stage) => ["latest_failed", {
               stage,
+              ...(stage === "fetch" ? { failure: "unexpected" } : {}),
               ...(stage === "http" ? { status: 503 } : {}),
             }],
           ),
@@ -191,5 +196,92 @@ Deno.test("snapshot routes use worker bindings, local notes and channel-safe Sem
     assert.equal(calls, 0);
   } finally {
     githubUpstream.fetch = original;
+  }
+});
+
+Deno.test("Latest foreground reports only bounded causes and active cooldowns on both routes", async () => {
+  const old = githubUpstream.fetch, clock = Date.now, log = console.error;
+  let now = 1000000;
+  const events: unknown[][] = [];
+  try {
+    Date.now = () => now;
+    console.error = (...args) => events.push(args);
+    const endpoints = [route, installerRoute()];
+    async function check(status: number, retry: string | null) {
+      for (const [i, app] of endpoints.entries()) {
+        const r = await app.request(i ? "/appinstaller" : "/latest");
+        assert.equal(r.status, status);
+        assert.equal(r.headers.get("retry-after"), retry);
+        assert.equal(r.headers.get("cache-control"), "no-store");
+        assert.doesNotMatch(await r.text(), /private-fixture/);
+      }
+    }
+    for (
+      const [kind, expected] of [
+        ["timeout", "entry_cooldown"],
+        ["transport", "entry_cooldown"],
+        ["body", "entry_cooldown"],
+        ["http", "host_cooldown"],
+      ] as const
+    ) {
+      let calls = 0;
+      const client = new GitHubUpstreamClient(
+        async () => {
+          calls++;
+          if (kind === "http") {
+            return new Response("private-fixture", {
+              status: 429,
+              headers: { "Retry-After": "60" },
+            });
+          }
+          if (kind === "body") {
+            return new Response(
+              new ReadableStream({
+                start(c) {
+                  c.error(new Error("private-fixture"));
+                },
+              }),
+            );
+          }
+          if (kind === "timeout") {
+            throw new DOMException("private-fixture", "TimeoutError");
+          }
+          throw new Error("private-fixture");
+        },
+        () => now,
+        { warn() {} },
+      );
+      githubUpstream.fetch = client.fetch.bind(client);
+      await check(503, "60");
+      now += 1501;
+      await check(503, "59");
+      assert.equal(calls, 1);
+      assert.deepEqual(
+        events.splice(0).map((e) => (e[1] as { failure: string }).failure),
+        [kind, expected, expected, expected],
+      );
+    }
+    for (
+      const error of [
+        new Error("private-fixture"),
+        { retryAt: now + 5000 },
+        new GitHubUpstreamError(503, now + 60000, "capacity"),
+        ...[now, now - 1, now + 3600001, NaN, Infinity].map((at) =>
+          new GitHubUpstreamError(503, at)
+        ),
+      ]
+    ) {
+      githubUpstream.fetch = async () => {
+        throw error;
+      };
+      await check(503, null);
+    }
+    githubUpstream.fetch = async () => Response.json([]);
+    await check(404, null);
+    assert.doesNotMatch(JSON.stringify(events), /private-fixture/);
+  } finally {
+    githubUpstream.fetch = old;
+    Date.now = clock;
+    console.error = log;
   }
 });
