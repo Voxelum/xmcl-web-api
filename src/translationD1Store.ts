@@ -107,9 +107,13 @@ export class D1TranslationStore implements TranslationStore {
       : "*";
     const { results } = await this.db.prepare(`
       SELECT ${projection} FROM translations
-      WHERE next_process_at <= ? AND ${LEASE_AVAILABLE}
+      WHERE rowid IN (
+        SELECT rowid FROM translations
+        WHERE next_process_at <= ? AND ${LEASE_AVAILABLE}
+        ORDER BY edge_sync_pending DESC, access_count DESC, next_process_at ASC
+        LIMIT ?
+      )
       ORDER BY edge_sync_pending DESC, access_count DESC, next_process_at ASC
-      LIMIT ?
     `).bind(timestamp, timestamp, limit).all<TranslationRow>();
     return results.map(fromRow);
   }

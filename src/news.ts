@@ -85,7 +85,12 @@ async function fetchBlogFeedManifest(
         attempts++;
         stage = "fetch";
         status = undefined;
+        // Share successful public feed fetches across cold Worker isolates.
+        const edge = feedUrl === XMCL_BLOG_FEED_URL ? {
+          cf: { cacheEverything: true, cacheTtlByStatus: { "200": 60, "201-599": -1 } },
+        } : {};
         const response = await fetch(feedUrl, {
+          ...edge,
           headers: { Accept: "application/json" }, signal,
         });
         status = response.status;
