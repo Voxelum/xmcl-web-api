@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { gte, lt, valid } from "semver";
-import { getLatest, LatestUnavailable } from "../latest.ts";
+import { getLatest, latestRetryAfter, LatestUnavailable } from "../latest.ts";
 import { readLatest } from "../latestSnapshot.ts";
 import { getConfig } from "../config.ts";
 import type { AppEnv } from "../types.ts";
@@ -29,6 +29,8 @@ export function latestRoute(read = readLatest) {
       const failure = error instanceof LatestUnavailable
         ? error
         : new LatestUnavailable(503);
+      const retry = latestRetryAfter(failure);
+      if (retry) c.header("Retry-After", retry);
       return c.json({ error: failure.message }, failure.status);
     }
   });
