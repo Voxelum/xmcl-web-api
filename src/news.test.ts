@@ -12,6 +12,7 @@ Deno.test("news: cold failure, stale backoff, recovery and hard expiry", async (
     Date.now = () => time;
     globalThis.fetch = (_, init) => {
       assert.ok(init?.signal);
+      assert.deepEqual((init as any).cf.cacheTtlByStatus, { "200": 60, "201-599": -1 });
       calls++;
       return Promise.resolve(
         body ? Response.json(body) : new Response(null, { status: 503 }),

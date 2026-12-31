@@ -292,3 +292,22 @@ Deno.test("unchanged staging skips the body binding and preserves concurrent acc
     close();
   }
 });
+
+Deno.test("D1 ranks candidates with a covering index before reading records", async () => {
+  const { sql, db, close } = openTranslationTestDb();
+  try {
+    sql.exec(Deno.readTextFileSync(new URL(
+      "../apps/api/migrations/0003_translation_candidates.sql", import.meta.url,
+    )));
+    const store = new D1TranslationStore({ ...db, prepare(query) {
+      const plan = sql.prepare(`EXPLAIN QUERY PLAN ${query}`).all(
+        t0.toISOString(), t0.toISOString(), 5,
+      );
+      assert.match(JSON.stringify(plan), /COVERING INDEX idx_translation_candidates/);
+      return db.prepare(query);
+    } });
+    assert.deepEqual(await store.listDue(t0, 5, { omitContent: true }), []);
+  } finally {
+    close();
+  }
+});
