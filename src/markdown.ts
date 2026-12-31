@@ -12,13 +12,13 @@ export function splitMarkdownIfLengthLargerThanWindow(
   let currentSection = "";
   for (const section of sections) {
     if (currentSection.length + section.length > windowSize) {
-      result.push(currentSection);
+      if (currentSection) result.push(currentSection);
       currentSection = section;
     } else {
       currentSection += section;
     }
   }
-  result.push(currentSection);
+  if (currentSection) result.push(currentSection);
   return result;
 }
 
