@@ -12,7 +12,8 @@ Deno.test("news: cold failure, stale backoff, recovery and hard expiry", async (
     Date.now = () => time;
     globalThis.fetch = (_, init) => {
       assert.ok(init?.signal);
-      assert.deepEqual((init as any).cf.cacheTtlByStatus, { "200": 60, "201-599": -1 });
+      assert.equal(init.cache, "no-store");
+      assert.ok(!("cf" in init));
       calls++;
       return Promise.resolve(
         body ? Response.json(body) : new Response(null, { status: 503 }),
@@ -101,6 +102,29 @@ Deno.test("news: concurrent cold timeout shares a flight and backs off until rec
   } finally {
     globalThis.fetch = original;
     Date.now = clock;
+    clearNewsCache();
+  }
+});
+
+Deno.test("news: cached upstream responses never extend the original hour", async () => {
+  const original = globalThis.fetch;
+  const clock = Date.now;
+  let time = 0;
+  Date.now = () => time;
+  try {
+    for (const [key, value] of [["cf-cache-status", "STALE"], ["cf-cache-status", "UPDATING"], ["cf-cache-status", "HIT"], ["age", "1"]]) {
+      clearNewsCache();
+      time = 0;
+      globalThis.fetch = async () => Response.json({ locales: { en: [{ title: time ? "cached" : "original", link: "https://example.org" }] } }, { headers: time ? { [key]: value } : {} });
+      await getNews("en");
+      time = 3599999;
+      assert.equal((await getNews("en"))[0].title, "original");
+      time++;
+      await assert.rejects(() => getNews("en"), /freshness/);
+    }
+  } finally {
+    Date.now = clock;
+    globalThis.fetch = original;
     clearNewsCache();
   }
 });

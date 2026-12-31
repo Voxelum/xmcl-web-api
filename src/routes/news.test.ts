@@ -148,3 +148,73 @@ Deno.test("news: cold outage is not cached and transient failure retries", async
     clearNewsCache();
   }
 });
+
+Deno.test("news: validated edge snapshots survive isolate loss but not hard expiry or corruption", async () => {
+  const original = globalThis.fetch;
+  const clock = Date.now;
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  const work: Promise<unknown>[] = [];
+  let now = clock();
+  let stored = "";
+  let writes = 0;
+  let calls = 0;
+  let broken = false;
+  const app = createApp((app) => app.use("*", async (c, next) => {
+    c.set("waitUntil", (task) => { work.push(task); });
+    await next();
+  }));
+  clearNewsCache();
+  try {
+    Date.now = () => now;
+    Object.defineProperty(globalThis, "caches", { configurable: true, value: {
+      open: async () => ({
+        match: async () => {
+          if (broken) throw new Error("cache offline");
+          return stored ? new Response(stored) : undefined;
+        },
+        put: async (_key: string, response: Response) => {
+          if (broken) throw new Error("cache offline");
+          writes++;
+          stored = await response.text();
+        },
+      }),
+    } });
+    const good = () => Response.json({ locales: {
+      en: [{ title: "hello", link: "/en" }], fr: [{ title: "salut", link: "/fr" }],
+    } });
+    globalThis.fetch = async () => ++calls === 1 ? good() : new Response(null, { status: 503 });
+    assert.equal((await app.request("/news")).status, 200);
+    await Promise.all(work);
+    assert.equal(writes, 1);
+    clearNewsCache();
+    assert.equal((await (await app.request("/news?locale=fr")).json())[0].title, "salut");
+    assert.equal(calls, 1);
+    clearNewsCache();
+    now += 3599000;
+    const stale = await app.request("/news?locale=en");
+    assert.equal((await stale.json())[0].title, "hello");
+    assert.equal(stale.headers.get("cache-control"), "public, max-age=1, stale-while-revalidate=0");
+    assert.equal(calls, 2);
+    now += 1000;
+    for (const payload of [stored, "bad", JSON.stringify({ savedAt: now, manifest: { locales: { en: [null] } } }),
+      JSON.stringify({ savedAt: now + 1, manifest: { locales: { en: [] } } })]) {
+      clearNewsCache();
+      stored = payload;
+      const unavailable = await app.request("/news");
+      assert.equal(unavailable.status, 503);
+      assert.equal(unavailable.headers.get("cache-control"), "no-store");
+    }
+    assert.equal(writes, 1);
+    clearNewsCache();
+    broken = true;
+    globalThis.fetch = async () => good();
+    assert.equal((await app.request("/news")).status, 200);
+    await Promise.all(work);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "caches", descriptor);
+    else Reflect.deleteProperty(globalThis, "caches");
+    globalThis.fetch = original;
+    Date.now = clock;
+    clearNewsCache();
+  }
+});

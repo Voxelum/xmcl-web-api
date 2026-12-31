@@ -105,6 +105,22 @@ export class D1TranslationStore implements TranslationStore {
          updated_at, last_error, lease_token, lease_expires_at, edge_sync_pending,
          edge_sync_resume_at`
       : "*";
+    // Keep the top-K sort bounded even with a full batch of active leases.
+    // Only rerank with the full predicate if the probe cannot fill the batch.
+    const probe = limit + 32;
+    const { results: candidates } = await this.db.prepare(`
+      SELECT ${projection}, ${LEASE_AVAILABLE} AS available FROM translations
+      WHERE rowid IN (
+        SELECT rowid FROM translations WHERE next_process_at <= ?
+        ORDER BY edge_sync_pending DESC, access_count DESC, next_process_at ASC
+        LIMIT ?
+      )
+      ORDER BY edge_sync_pending DESC, access_count DESC, next_process_at ASC
+    `).bind(timestamp, timestamp, probe).all<TranslationRow & { available: number }>();
+    const eligible = candidates.filter((row) => row.available);
+    if (eligible.length >= limit || candidates.length < probe) {
+      return eligible.slice(0, limit).map(fromRow);
+    }
     const { results } = await this.db.prepare(`
       SELECT ${projection} FROM translations
       WHERE rowid IN (
