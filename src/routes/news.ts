@@ -11,7 +11,7 @@ export default new Hono<AppEnv>().get("/news", async (c) => {
   const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 10;
 
   try {
-    const result = await getNews(locale, limit);
+    const result = await getNews(locale, limit, undefined, c.get("waitUntil"));
     return c.json(result, 200, {
       "Cache-Control": newsCacheControl(),
       Vary: "Accept-Language",

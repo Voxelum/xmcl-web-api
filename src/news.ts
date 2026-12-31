@@ -62,29 +62,106 @@ export function resolveNewsLocale(
   return available.get(defaultLocale.toLowerCase()) ?? availableLocales[0] ?? defaultLocale;
 }
 
+function validateFeed(manifest: BlogFeedManifest) {
+  if (
+    !manifest?.locales || typeof manifest.locales !== "object" ||
+    Array.isArray(manifest.locales) ||
+    !Object.keys(manifest.locales).length ||
+    !Object.values(manifest.locales).every((items) =>
+      Array.isArray(items) && items.every((item) =>
+        typeof item?.title === "string" && item.title.trim().length > 0 &&
+        typeof item.link === "string" && item.link.trim().length > 0
+      )
+    ) ||
+    (manifest.defaultLocale != null && typeof manifest.defaultLocale !== "string")
+  ) {
+    throw new Error("Invalid XMCL blog feed manifest");
+  }
+}
+
+type Defer = (work: Promise<unknown>) => void;
+const snapshotKey = "https://api.xmcl.app/__news/validated-v1";
+
+// A separate named cache keeps validated data independent of fetch's HTTP cache.
+async function boundedSnapshot(now: () => number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      readSnapshot(now),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Snapshot lookup timed out")), 250);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readSnapshot(now: () => number): Promise<CachedFeed | null> {
+  const cache = await caches.open("news-v1");
+  const response = await cache.match(snapshotKey);
+  if (!response || response.status !== 200) return null;
+  const { savedAt, manifest } = await response.json() as { savedAt: number; manifest: BlogFeedManifest };
+  const time = now();
+  if (!Number.isSafeInteger(savedAt) || savedAt > time || time >= savedAt + FEED_STALE_MS) return null;
+  validateFeed(manifest);
+  return { manifest, freshUntil: savedAt + FEED_FRESH_MS, staleUntil: savedAt + FEED_STALE_MS };
+}
+
+async function saveSnapshot(manifest: BlogFeedManifest, savedAt: number) {
+  const cache = await caches.open("news-v1");
+  await cache.put(snapshotKey, Response.json({ savedAt, manifest }, {
+    headers: { "Cache-Control": `public, max-age=${FEED_STALE_MS / 1000}` },
+  }));
+}
+
 async function fetchBlogFeedManifest(
   feedUrl = XMCL_BLOG_FEED_URL,
   now: () => number = Date.now,
+  defer?: Defer,
 ): Promise<BlogFeedManifest> {
   const current = now();
   if (cachedFeed && current < cachedFeed.freshUntil) {
     return cachedFeed.manifest;
   }
 
-  if (current < retryAfter) throw new Error("News feed refresh cooling down");
+  if (current < retryAfter) {
+    const error = new Error("News feed refresh cooling down");
+    error.name = "NewsCooldownError";
+    throw error;
+  }
 
   if (!inFlightFeed) {
     const started = now();
     const cacheState = !cachedFeed ? "cold" : current < cachedFeed.staleUntil ? "stale" : "expired";
+    let snapshot = "disabled";
+    let edgeStatus = "unknown";
     let stage = "fetch";
     let status: number | undefined;
     let attempts = 0;
     inFlightFeed = (async () => {
+      const shared = defer && feedUrl === XMCL_BLOG_FEED_URL && typeof caches !== "undefined";
+      if (shared && cacheState !== "stale") {
+        try {
+          const entry = await boundedSnapshot(now);
+          snapshot = !entry ? "miss" : now() < entry.freshUntil ? "fresh" : "stale";
+          if (entry) {
+            cachedFeed = entry;
+            if (snapshot === "fresh") {
+              console.info({ event: "news.feed.snapshot_hit", snapshot });
+              return entry.manifest;
+            }
+          }
+        } catch {
+          snapshot = "invalid_or_error";
+        }
+      }
       const signal = AbortSignal.timeout(5000);
       const request = async () => {
         attempts++;
         stage = "fetch";
         status = undefined;
+        edgeStatus = "unknown";
         // Share successful public feed fetches across cold Worker isolates.
         const edge = feedUrl === XMCL_BLOG_FEED_URL ? {
           cf: { cacheEverything: true, cacheTtlByStatus: { "200": 60, "201-599": -1 } },
@@ -94,6 +171,8 @@ async function fetchBlogFeedManifest(
           headers: { Accept: "application/json" }, signal,
         });
         status = response.status;
+        const cf = response.headers.get("cf-cache-status")?.toUpperCase() ?? "";
+        edgeStatus = /^(HIT|MISS|DYNAMIC|BYPASS|EXPIRED|STALE|REVALIDATED|UPDATING)$/.test(cf) ? cf : "unknown";
         if (!response.ok) {
           stage = "http";
           await response.body?.cancel();
@@ -103,33 +182,26 @@ async function fetchBlogFeedManifest(
       };
       const response = await request().catch((error) => {
         // One shared retry only when no usable snapshot exists.
-        if (cacheState === "stale" || signal.aborted || error?.name === "TimeoutError" ||
+        if (snapshot === "stale" || cacheState === "stale" || signal.aborted || error?.name === "TimeoutError" ||
           (status !== undefined && ![502, 503, 504].includes(status))) throw error;
         return request();
       });
       stage = "decode";
       const manifest = (await response.json()) as BlogFeedManifest;
       stage = "validate";
-      if (
-        !manifest?.locales || typeof manifest.locales !== "object" ||
-        Array.isArray(manifest.locales) ||
-        !Object.keys(manifest.locales).length ||
-        !Object.values(manifest.locales).every((items) =>
-          Array.isArray(items) && items.every((item) =>
-            typeof item?.title === "string" && item.title.trim().length > 0 &&
-            typeof item.link === "string" && item.link.trim().length > 0
-          )
-        ) ||
-        (manifest.defaultLocale != null && typeof manifest.defaultLocale !== "string")
-      ) {
-        throw new Error("Invalid XMCL blog feed manifest");
-      }
+      validateFeed(manifest);
       const ts = now();
       cachedFeed = {
         manifest,
         freshUntil: ts + FEED_FRESH_MS,
         staleUntil: ts + FEED_STALE_MS,
       };
+      if (shared) {
+        console.info({ event: "news.feed.refreshed", snapshot, edgeStatus });
+        defer(saveSnapshot(manifest, ts).catch(() => {
+          console.warn({ event: "news.feed.snapshot_write_failed" });
+        }));
+      }
       return manifest;
     })().catch((error) => {
       // Suppress sequential cold bursts without caching an error response.
@@ -141,7 +213,7 @@ async function fetchBlogFeedManifest(
       }
       console.warn({
         event: "news.feed.refresh_failed",
-        cacheState, stage, status, attempts, cooldownMs: stale ? 0 : 5000, elapsedMs: failedAt - started,
+        snapshot, edgeStatus, cacheState, stage, status, attempts, cooldownMs: stale ? 0 : 5000, elapsedMs: failedAt - started,
         fallback: stale ? "stale" : "none",
         errorName: error instanceof Error ? error.name : "UnknownError",
       });
@@ -173,8 +245,9 @@ export async function getNews(
   locale: string | null | undefined,
   limit = 10,
   feedUrl = XMCL_BLOG_FEED_URL,
+  defer?: Defer,
 ): Promise<NewsItem[]> {
-  const manifest = await fetchBlogFeedManifest(feedUrl);
+  const manifest = await fetchBlogFeedManifest(feedUrl, Date.now, defer);
   const availableLocales = Object.keys(manifest.locales);
   if (availableLocales.length === 0) {
     return [];

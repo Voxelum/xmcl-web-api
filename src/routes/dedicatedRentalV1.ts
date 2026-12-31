@@ -165,7 +165,15 @@ export function createDedicatedRentalV1Routes(
   app.use("/v1/dedicated-rental/*", xmclAuth(["account:read"], resolve));
 
   app.get("/v1/dedicated-rental/offers", async (c) => {
-    const svc = await serviceFor(c, injected);
+    // The catalog depends only on validated configuration. Never put this
+    // storage-free service into the context used by stateful routes.
+    const svc = injected ?? c.var.dedicatedRentalV1 ??
+      createDedicatedRentalRuntime({
+        read() { throw new Error("Catalog cannot read billing state"); },
+        transaction() { throw new Error("Catalog cannot mutate billing state"); },
+      }, resolveRuntimeEnv(c), {
+        currency: getConfig(c).BILLING_CURRENCY ?? "USD",
+      }).service;
     const catalog = svc.listOffers();
     const clientCountry = resolveClientCountry(c);
     const recommendedRegionCode = recommendDedicatedV1Region({

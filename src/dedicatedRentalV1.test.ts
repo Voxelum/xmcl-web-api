@@ -969,3 +969,47 @@ Deno.test("Dedicated V1 diagnostics: agent failed/diagnostics routes, post-relea
   assert.equal(afterBody.diagnostics.exitCode, 1);
   assert.equal(afterBody.diagnostics.crashReports[0]?.name, "crash-startup.txt");
 });
+
+Deno.test("Dedicated configured catalog skips Mongo after auth; services still open it", async () => {
+  const previous = Deno.env.get("MOT_V1_ENABLED");
+  let opens = 0;
+  const app = new Hono<AppEnv>();
+  app.use(async (c, next) => {
+    c.set("getDb", () => {
+      opens++;
+      return Promise.reject(new AccountError(503, "database_unavailable"));
+    });
+    await next();
+    assert.equal(c.var.dedicatedRentalV1, undefined);
+  });
+  const resolve = () =>
+    Promise.resolve({
+      sessions: {
+        verify: () => Promise.resolve({ scopes: ["account:read"] }),
+      },
+    }) as unknown as ReturnType<typeof import("./accountRuntime.ts").getAccountRuntime>;
+  app.route("/", createDedicatedRentalV1Routes(undefined, resolve));
+  const headers = { authorization: "Bearer fixture", "CF-IPCountry": "DE" };
+  const path = "/v1/dedicated-rental/offers";
+  try {
+    Deno.env.set("MOT_V1_ENABLED", "false");
+    assert.equal((await app.request(path, { headers })).status, 404);
+    Deno.env.set("MOT_V1_ENABLED", "true");
+    assert.equal((await app.request(path)).status, 401);
+    const response = await app.request(path, { headers }, {
+      MOT_V1_DNS_BASE_DOMAIN: "offers.example.test",
+    });
+    assert.equal(response.status, 200);
+    const catalog = await response.json();
+    assert.equal(catalog.dnsBaseDomain, "offers.example.test");
+    assert.equal(catalog.recommendedRegionCode, "ger-frankfurt-1");
+    assert.equal(catalog.offers.length, DEFAULT_DEDICATED_V1_OFFERS.length);
+    assert.equal(opens, 0);
+    const services = await app.request("/v1/dedicated-rental/services", { headers });
+    assert.equal(services.status, 503);
+    assert.equal(opens, 1);
+  } finally {
+    if (previous === undefined) Deno.env.delete("MOT_V1_ENABLED");
+    else Deno.env.set("MOT_V1_ENABLED", previous);
+  }
+});
