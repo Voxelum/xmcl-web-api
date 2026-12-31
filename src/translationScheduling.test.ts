@@ -38,6 +38,7 @@ function dueRecord(
 class ScheduledStore implements TranslationStore {
   translated?: string;
   completed = 0;
+  failure?: string;
   failed = 0;
   claimedUntil: string[] = [];
   failedUntil?: string;
@@ -94,6 +95,7 @@ class ScheduledStore implements TranslationStore {
     return Promise.resolve();
   }
   fail(_record: TranslationRecord, _error: string, nextProcessAt: Date) {
+    this.failure = _error;
     this.failed++;
     this.failedUntil = nextProcessAt.toISOString();
     return Promise.resolve();
@@ -403,5 +405,55 @@ Deno.test("scheduled provider checks HTTP before parsing non-JSON bodies", async
     }
   } finally {
     globalThis.fetch = original;
+  }
+});
+
+Deno.test("scheduled chunk failures redact diagnostics and preserve committed content and hash", async () => {
+  const original = globalThis.fetch;
+  const log = console.error;
+  const logs: unknown[] = [];
+  console.error = (...args) => logs.push(args);
+  const success = { choices: [{ message: { content: " translated " } }] };
+  try {
+    for (
+      const [bad, reason] of [
+        [{ error: { message: "private timeout" } }, "provider_error"],
+        [
+          { choices: [{ message: { content: null } }], detail: "private" },
+          "provider_invalid_response",
+        ],
+        [{ choices: [{ message: { content: "  " } }] }, "provider_empty"],
+      ] as const
+    ) {
+      let calls = 0;
+      globalThis.fetch = async () =>
+        Response.json(++calls === 1 ? success : bad);
+      const record = dueRecord({ content: "old", sourceHash: "old-hash" });
+      const store = new ScheduledStore([record]);
+      await runTranslationScheduledSweep(store, config, {
+        fetcher: async () =>
+          Response.json({ body: "x".repeat(14999) + "\n## next" }),
+      });
+      assert.equal(calls, 2);
+      assert.equal(store.failure, reason);
+      assert.equal(store.translated, undefined);
+      assert.equal(store.completed, 0);
+      assert.equal(record.content, "old");
+      assert.equal(record.sourceHash, "old-hash");
+      assert.equal(JSON.stringify(logs).includes("private"), false);
+    }
+    globalThis.fetch = async () => Response.json(success);
+    assert.equal(
+      await translateScheduledSource(
+        "fr",
+        " ".repeat(15000) + "\n## next",
+        "text/markdown",
+        "test",
+      ),
+      " ".repeat(15000) + "\n translated ",
+    );
+  } finally {
+    globalThis.fetch = original;
+    console.error = log;
   }
 });

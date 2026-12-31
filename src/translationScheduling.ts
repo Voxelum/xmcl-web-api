@@ -64,6 +64,9 @@ export function scheduledReason(error: unknown, stage?: string) {
   if (stage === "provider" && error instanceof Error) {
     if (error instanceof ProviderStatusError) return error.reason;
     // Parse failures can include arbitrary response snippets. Classify first.
+    if (error.message === "translation provider failed") {
+      return "provider_error";
+    }
     if (error instanceof SyntaxError) return "provider_invalid_json";
     if (error.message.startsWith("Unexpected chat response:")) {
       return "provider_invalid_response";
@@ -271,7 +274,7 @@ export async function runTranslationScheduledSweep(
       try {
         await store.fail(
           claimed,
-          error instanceof Error ? error.message : String(error),
+          scheduledReason(error, stage),
           new Date(clock().getTime() + RETRY_MS),
         );
       } catch (failureError) {
@@ -401,7 +404,7 @@ export async function translateScheduledSource(
     checkProviderResponse,
   );
   if (typeof result === "object") {
-    throw new Error(result.error.message || "translation provider failed");
+    throw new Error("translation provider failed");
   }
   if (!result.trim()) {
     throw new Error("translation provider returned no content");
