@@ -162,12 +162,9 @@ async function fetchBlogFeedManifest(
         stage = "fetch";
         status = undefined;
         edgeStatus = "unknown";
-        // Share successful public feed fetches across cold Worker isolates.
-        const edge = feedUrl === XMCL_BLOG_FEED_URL ? {
-          cf: { cacheEverything: true, cacheTtlByStatus: { "200": 60, "201-599": -1 } },
-        } : {};
+        // Only validated snapshots may be reused across isolates.
         const response = await fetch(feedUrl, {
-          ...edge,
+          cache: "no-store",
           headers: { Accept: "application/json" }, signal,
         });
         status = response.status;
@@ -177,6 +174,12 @@ async function fetchBlogFeedManifest(
           stage = "http";
           await response.body?.cancel();
           throw new Error(`Failed to fetch XMCL blog feed: ${status}`);
+        }
+        if (status !== 200 || /^(STALE|UPDATING|HIT)$/.test(edgeStatus) ||
+          !/^0+$/.test(response.headers.get("age") ?? "0")) {
+          stage = "freshness";
+          await response.body?.cancel();
+          throw new Error("Unconfirmed news feed freshness");
         }
         return response;
       };
