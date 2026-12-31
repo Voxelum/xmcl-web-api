@@ -26,6 +26,7 @@ export async function translate(
   checkResponse?: (response: Response) => void,
 ) {
   const process = async (t: string, prom: string) => {
+    if (checkResponse && !t.trim()) return t;
     const resp = await chat({
       key,
       messages: [
@@ -41,6 +42,26 @@ export async function translate(
         },
       ],
     }, checkResponse);
+    if (checkResponse) {
+      if (!resp || typeof resp !== "object") {
+        throw new Error("Unexpected chat response: invalid body");
+      }
+      if ("error" in resp) {
+        const message = resp.error?.message;
+        throw new Error(
+          typeof message === "string" &&
+            /\brate limit(?:ed|ing)?\b/i.test(message)
+            ? "Rate limited"
+            : "translation provider failed",
+        );
+      }
+      if (
+        !Array.isArray(resp.choices) ||
+        typeof resp.choices[0]?.message?.content !== "string"
+      ) {
+        throw new Error("Unexpected chat response: invalid choices");
+      }
+    }
     if ("error" in resp) {
       return resp;
     }
@@ -62,6 +83,9 @@ export async function translate(
     }
     if (content.startsWith(locale)) {
       content = content.substring(locale.length);
+    }
+    if (checkResponse && !content.trim()) {
+      throw new Error("translation provider returned no content");
     }
     return content;
   };
