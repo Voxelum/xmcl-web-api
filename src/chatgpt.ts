@@ -42,7 +42,10 @@ export interface ChatOptions {
   [key: string]: any; // Additional parameters
 }
 
-export const chat = ({ messages, api, model, key, ...rest }: ChatOptions) => {
+export const chat = (
+  { messages, api, model, key, ...rest }: ChatOptions,
+  checkResponse?: (response: Response) => void,
+) => {
   if (!key) throw new Error("Agnes API key is required");
   return fetch(
     api ?? "https://apihub.agnes-ai.com/v1/chat/completions",
@@ -58,6 +61,9 @@ export const chat = ({ messages, api, model, key, ...rest }: ChatOptions) => {
       }, rest)),
     },
   )
-    .then((resp) => resp.json())
+    .then((resp) => {
+      checkResponse?.(resp);
+      return resp.json();
+    })
     .then((s) => s as ChatGPTChatBody | ChatGPTError);
 };

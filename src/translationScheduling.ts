@@ -33,7 +33,46 @@ export interface TranslationScheduledResult {
   edgeOnly: number;
 }
 
-export function scheduledReason(error: unknown) {
+class ProviderStatusError extends Error {
+  constructor(
+    readonly reason:
+      | "rate_limit"
+      | "provider_auth"
+      | "provider_5xx"
+      | "provider_http_other",
+  ) {
+    super(reason);
+  }
+}
+
+function checkProviderResponse(response: Response) {
+  if (response.ok) return;
+  void response.body?.cancel().catch(() => {});
+  const status = response.status;
+  throw new ProviderStatusError(
+    status === 429
+      ? "rate_limit"
+      : status === 401 || status === 403
+      ? "provider_auth"
+      : status >= 500 && status < 600
+      ? "provider_5xx"
+      : "provider_http_other",
+  );
+}
+
+export function scheduledReason(error: unknown, stage?: string) {
+  if (stage === "provider" && error instanceof Error) {
+    if (error instanceof ProviderStatusError) return error.reason;
+    // Parse failures can include arbitrary response snippets. Classify first.
+    if (error instanceof SyntaxError) return "provider_invalid_json";
+    if (error.message.startsWith("Unexpected chat response:")) {
+      return "provider_invalid_response";
+    }
+    if (error.message === "translation provider returned no content") {
+      return "provider_empty";
+    }
+    if (/\brate limit(?:ed|ing)?\b/i.test(error.message)) return "rate_limit";
+  }
   if (!(error instanceof Error)) return "unknown";
   if (
     /SQLITE_BUSY|database is (?:locked|busy)|D1.*overloaded/i.test(
@@ -227,7 +266,7 @@ export async function runTranslationScheduledSweep(
       console.error({
         event: "translation.scheduled.item_failed",
         stage,
-        reason: scheduledReason(error),
+        reason: scheduledReason(error, stage),
       });
       try {
         await store.fail(
@@ -354,7 +393,13 @@ export async function translateScheduledSource(
   contentType: TranslationContentType,
   apiKey: string,
 ) {
-  const result = await translate(locale, source, contentType, apiKey);
+  const result = await translate(
+    locale,
+    source,
+    contentType,
+    apiKey,
+    checkProviderResponse,
+  );
   if (typeof result === "object") {
     throw new Error(result.error.message || "translation provider failed");
   }
