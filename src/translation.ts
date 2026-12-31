@@ -23,6 +23,7 @@ export async function translate(
   text: string,
   textType: "text/markdown" | "text/html",
   key: string | undefined,
+  checkResponse?: (response: Response) => void,
 ) {
   const process = async (t: string, prom: string) => {
     const resp = await chat({
@@ -39,7 +40,7 @@ export async function translate(
           content: `Translate following text into ${locale}:\n${t}`,
         },
       ],
-    });
+    }, checkResponse);
     if ("error" in resp) {
       return resp;
     }

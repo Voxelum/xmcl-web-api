@@ -5,6 +5,7 @@ import {
   fetchTranslationSource,
   runTranslationScheduledSweep,
   scheduledReason,
+  translateScheduledSource,
 } from "./translationScheduling.ts";
 import type {
   TranslationEdgeCache,
@@ -356,4 +357,51 @@ Deno.test("claim busy exposes fixed stage and partial counts without replay", as
   assert.deepEqual(stages, ["keys:0", "list_due:0", "claim:0", "claim:1"]);
   assert.equal(store.failed, 1);
   assert.equal(attempts, 2);
+});
+
+Deno.test("provider diagnostics use fixed reasons before matching response snippets", () => {
+  const parse = new SyntaxError("HTTP 429 database is locked");
+  assert.equal(scheduledReason(parse, "provider"), "provider_invalid_json");
+  assert.equal(scheduledReason(new SyntaxError(), "source"), "other");
+  assert.equal(
+    scheduledReason(new Error("Unexpected chat response: timeout"), "provider"),
+    "provider_invalid_response",
+  );
+  assert.equal(
+    scheduledReason(
+      new Error("translation provider returned no content"),
+      "provider",
+    ),
+    "provider_empty",
+  );
+  assert.equal(
+    scheduledReason(new Error("Rate limited"), "provider"),
+    "rate_limit",
+  );
+  assert.equal(scheduledReason(new Error("Rate limited"), "source"), "other");
+});
+
+Deno.test("scheduled provider checks HTTP before parsing non-JSON bodies", async () => {
+  const original = globalThis.fetch;
+  try {
+    for (
+      const [status, reason] of [
+        [429, "rate_limit"],
+        [502, "provider_5xx"],
+        [401, "provider_auth"],
+        [403, "provider_auth"],
+        [400, "provider_http_other"],
+        [200, "provider_invalid_json"],
+      ] as const
+    ) {
+      globalThis.fetch = () =>
+        Promise.resolve(new Response("not json", { status }));
+      await assert.rejects(
+        translateScheduledSource("fr", "hello", "text/markdown", "test"),
+        (error) => scheduledReason(error, "provider") === reason,
+      );
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
 });
