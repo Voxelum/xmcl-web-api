@@ -35,7 +35,10 @@ const LEASE_AVAILABLE = "(status != 'processing' OR lease_expires_at IS NULL " +
 const CLEAR_LEASE = "lease_token = NULL, lease_expires_at = NULL";
 
 export class D1TranslationStore implements TranslationStore {
-  constructor(private readonly db: D1Database) {}
+  constructor(
+    private readonly db: D1Database,
+    private readonly strictLease = false,
+  ) {}
 
   async get(key: TranslationKey): Promise<TranslationRecord | undefined> {
     const row = await this.db.prepare(
@@ -116,7 +119,9 @@ export class D1TranslationStore implements TranslationStore {
         LIMIT ?
       )
       ORDER BY edge_sync_pending DESC, access_count DESC, next_process_at ASC
-    `).bind(timestamp, timestamp, probe).all<TranslationRow & { available: number }>();
+    `).bind(timestamp, timestamp, probe).all<
+      TranslationRow & { available: number }
+    >();
     const eligible = candidates.filter((row) => row.available);
     if (eligible.length >= limit || candidates.length < probe) {
       return eligible.slice(0, limit).map(fromRow);
@@ -275,11 +280,17 @@ export class D1TranslationStore implements TranslationStore {
     const { success, meta } = await this.db.prepare(`
       UPDATE translations SET ${assignments}, updated_at = ?
       WHERE ${MATCH_KEY} AND status = 'processing' AND lease_token = ?
+      ${
+      this.strictLease
+        ? `AND julianday(lease_expires_at) > julianday('now') AND source_hash IS ?`
+        : ""
+    }
     `).bind(
       ...values,
       new Date().toISOString(),
       ...keyValues(record),
       record.leaseToken,
+      ...(this.strictLease ? [record.sourceHash ?? null] : []),
     ).run();
     if (!success) throw new Error(`D1 ${operation} failed`);
     if (meta?.changes !== 1) throw lostLease();
